@@ -165,6 +165,12 @@ class Service:
         with self.db.read() as conn:
             return recall(conn, line(scope, "scope"), query, **options)
 
+    def browse(self, *, scope=None, query="", kinds=None, limit=50, include_expired=False):
+        from .search import browse
+        with self.db.read() as conn:
+            return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
+                          include_expired=include_expired)
+
     def timeline(self, *, mid=None, scope=None, kind=None, limit=50):
         if (mid is None) == (scope is None) or (mid is not None and kind is not None):
             invalid("指定 mid 或 scope 二者之一，kind 仅可配合 scope")
@@ -201,9 +207,9 @@ class Service:
             invalid("同步条数须在 1..100000")
         return Sync(self).run(check=check, limit=limit, mid=mid)
 
-    def resolve(self, conflict_id, use):
+    def resolve(self, conflict_id, use, *, expected_vid=None):
         from .sync import Sync
-        return Sync(self).resolve(conflict_id, use)
+        return Sync(self).resolve(conflict_id, use, expected_vid=expected_vid)
 
     def conflicts(self):
         with self.db.read() as conn:

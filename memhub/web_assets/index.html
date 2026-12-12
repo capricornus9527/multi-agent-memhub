@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN" data-app-mode="{{APP_MODE}}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MemHub · 记忆管理台</title>
+  <link rel="icon" href="/assets/icon.ico">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true">
+    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></symbol>
+    <symbol id="sync-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 6.5h7M17.5 3v7"/></symbol>
+    <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4q0-1-1-1H4Q3 3 3 4v10q0 1 1 1h1"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></symbol>
+  </svg>
+  <aside>
+    <div class="brand"><img src="/assets/icon.ico" alt="" width="36" height="36">MemHub</div>
+    <nav aria-label="管理台">
+      <button data-page="browse" aria-current="page"><svg><use href="#book"/></svg>记忆浏览</button>
+      <button data-page="sync"><svg><use href="#sync-icon"/></svg>同步与冲突<span id="badge" hidden></span></button>
+      <button data-page="platforms"><svg><use href="#grid"/></svg>平台接入</button>
+    </nav>
+    <footer>
+      <div class="row"><svg><use href="#db"/></svg>本地数据库<span id="online"></span></div>
+      <div id="stats">正在连接…</div>
+    </footer>
+  </aside>
+  <main>
+    <header class="row">
+      <h1 id="heading">记忆浏览</h1>
+      <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg>刷新</button>
+    </header>
+    <section id="browse">
+      <div class="filters">
+        <div class="search row">
+          <svg><use href="#search"/></svg>
+          <input id="query" type="text" maxlength="512" aria-label="搜索记忆" placeholder="搜索标题、正文或标签…">
+          <button class="plain" id="clear" aria-label="清空搜索" hidden>×</button>
+        </div>
+        <select id="scope" aria-label="作用域"><option value="">全部作用域</option></select>
+        <label class="switch"><input id="expired" type="checkbox"><span></span>包含已过期</label>
+      </div>
+      <div class="row types"><div id="kinds" class="row"></div><small class="push" id="count"></small></div>
+      <div class="split" id="results">
+        <div id="list" class="stack" aria-label="记忆列表"></div>
+        <article id="reader" class="card"></article>
+      </div>
+      <div class="card empty" id="empty" hidden>
+        <svg class="illustration" viewBox="0 0 164 112" aria-hidden="true">
+          <ellipse cx="82" cy="59" rx="78" ry="49" fill="#eef7f5" stroke="none"/>
+          <g stroke="#52a69d" fill="white" stroke-width="2">
+            <rect x="47" y="21" width="66" height="76" rx="8" transform="rotate(-14 80 59)" fill="#c7ece5"/>
+            <rect x="52" y="17" width="66" height="76" rx="8" transform="rotate(7 85 55)"/>
+            <path d="m70 35 28 3m-30 9 38 5m-39 6 32 4m-34 7 19 2" stroke-width="4"/>
+            <circle cx="115" cy="78" r="13" stroke="#0f766e" stroke-width="5"/>
+            <path d="m125 88 12 12" stroke="#0f766e" stroke-width="6"/>
+            <path d="M29 30h10m-5-5v10m95-10h12m-6-6v12"/>
+          </g>
+        </svg>
+        <h2 id="emptyTitle"></h2><p id="emptyHint"></p><button id="emptyAction"></button>
+      </div>
+    </section>
+    <section id="sync" class="stack" hidden>
+      <div class="card row wrap">
+        <div><h2 id="syncSummary"></h2><p class="hint" id="views"></p></div>
+        <div class="row push wrap">
+          <button id="check">检查同步（只预览）</button>
+          <button class="primary" id="apply"><svg><use href="#sync-icon"/></svg>立即同步</button>
+        </div>
+      </div>
+      <div id="report" class="card" hidden></div>
+      <details id="pending" class="card"></details>
+      <div id="conflicts" class="stack"></div>
+    </section>
+    <section id="platforms" hidden>
+      <div class="split">
+        <div>
+          <div id="groups"></div>
+          <button class="wide" id="add"><svg><use href="#plus"/></svg>新增平台</button>
+          <p class="hint">需要接入其他平台？也可以直接告诉 AI 平台名称和配置要求。</p>
+        </div>
+        <article class="card" id="preview"></article>
+      </div>
+    </section>
+  </main>
+  <dialog id="modal" aria-labelledby="modalTitle">
+    <form id="modalForm">
+      <h2 id="modalTitle"></h2>
+      <div id="modalBody"></div>
+      <p id="modalError" role="alert"></p>
+      <div class="row end"><button type="button" id="cancel">取消</button>
+        <button class="primary" id="submit">确认</button></div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

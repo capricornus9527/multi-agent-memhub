@@ -33,9 +33,17 @@ def parser(json_errors=False):
     command("doctor", "检查运行环境和 SQLite 能力")
     command("verify", "核对数据库、版本链和索引")
     command("rebuild-index", "重建双路 FTS")
-    command("config", "仅生成项目内接入片段").add_argument("action", choices=["generate"])
+    p = command("config", "仅生成项目内接入片段")
+    p.add_argument("action", choices=["generate"])
+    targets = p.add_mutually_exclusive_group()
+    targets.add_argument("--platform", dest="platform_ids", action="append")
+    targets.add_argument("--all", dest="all_platforms", action="store_true")
     command("mcp", "启动 stdio 服务").add_argument("--agent", default="user", help="默认操作者")
-    command("web", "启动只读审阅页").add_argument("--port", default=0, type=int)
+    command("launcher", "生成项目内快捷方式").add_argument("--name", default="MemHub 管理台")
+    p = command("web", "启动本地管理台")
+    p.add_argument("--port", default=0, type=int)
+    p.add_argument("--open", action="store_true", help="在默认浏览器中打开")
+    p.add_argument("--app", action="store_true", help="初始化数据库并打开独立窗口，关窗后自动退出")
     p = command("recall", "检索项目记忆")
     p.add_argument("--scope", required=True)
     p.add_argument("--query", default="")
@@ -110,12 +118,16 @@ def doctor(hub):
 def dispatch(command, root, **params):
     root = project_path(root)
     if command == "config":
-        return generate(root)
-    # 审阅服务全生命周期只通过只读 URI 访问已初始化的数据库。
-    hub = Service(root, initialize=command != "web")
+        return generate(root, platform_ids=params.get("platform_ids"),
+                        all_platforms=params.get("all_platforms", False))
+    if command == "launcher":
+        from .launcher import create_shortcut
+        return create_shortcut(root, **params)
+    hub = Service(root, initialize=command != "web" or params.get("app", False))
     if command == "web":
         from .web import serve
-        return serve(hub, params["port"])
+        return serve(hub, params["port"], open_browser=params.get("open", False),
+                     app_mode=params.get("app", False))
     if command == "mcp":
         from .mcp_server import run
         return run(hub, agent=params["agent"])
@@ -139,7 +151,13 @@ def main(argv=None):
         args = vars(parser("--json" in argv).parse_args(argv))
         as_json = args.pop("json")
         result = dispatch(**args)
-    except (HubError, sqlite3.Error, OSError) as exc:
+    except Exception as exc:
+        if sys.stderr is None:
+            from .launcher import notify_error
+            notify_error("MemHub 启动失败", str(exc))
+            return 2
+        if not isinstance(exc, (HubError, sqlite3.Error, OSError)):
+            raise
         err = exc if isinstance(exc, HubError) else HubError("IO_ERROR", str(exc))
         print(compact(err.as_dict()), file=sys.stderr)
         return 2

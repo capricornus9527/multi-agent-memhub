@@ -93,4 +93,3 @@ CREATE TABLE IF NOT EXISTS md_conflict(
     resolution TEXT
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS md_open ON md_conflict(mid) WHERE resolved_at IS NULL;
-PRAGMA user_version=3;

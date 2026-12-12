@@ -1,7 +1,7 @@
 from pathlib import Path
-import json
 
 from .models import HubError
+
 
 def _strip_extended(path: Path) -> Path:
     text = str(path)
@@ -24,23 +24,6 @@ def project_path(path):
     return resolved
 
 
-def generate(root=ROOT) -> dict:
-    directory = project_path(root / "integrations")
-    directory.mkdir(parents=True, exist_ok=True)
-    # Windows 盘符统一小写，JSON 和 TOML 均以基本字符串转义反斜线。
-    command = str(PYTHON)
-    command = command[:1].lower() + command[1:]
-    script = str(ENTRY)
-    args = ["-B", "-u", "-X", "utf8", script[:1].lower() + script[1:], "mcp"]
-
-    def server(agent):
-        return {"command": command, "args": [*args, "--agent", agent]}
-
-    ag = project_path(directory / "antigravity.json")
-    codex = project_path(directory / "codex.toml")
-    ag.write_text(json.dumps({"mcpServers": {"memhub": server("antigravity")}},
-                             indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    codex.write_text("[mcp_servers.memhub]\n" + "".join(
-        f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in server("codex").items()
-    ), encoding="utf-8")
-    return {"files": [str(ag), str(codex)]}
+def generate(root=ROOT, *, platform_ids=None, all_platforms=False) -> dict:
+    from .platforms import generate_configs
+    return generate_configs(root, platform_ids=platform_ids, all_platforms=all_platforms)

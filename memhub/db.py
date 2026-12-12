@@ -11,6 +11,8 @@ import weakref
 from .config import LOCK_TIMEOUT, WAL_LIMIT, project_path
 from .models import HubError, fault
 
+SCHEMA_VERSION = 3
+
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
 
@@ -85,7 +87,6 @@ def _upgrade_v3(conn):
         conn.execute(f"""CREATE TRIGGER memory_space_{event} BEFORE {event} ON memory
             WHEN length(trim(NEW.scope,char({spaces})))=0 OR length(trim(NEW.slot,char({spaces})))=0
             BEGIN SELECT RAISE(ABORT,'blank scope or slot'); END""")
-    conn.execute("PRAGMA user_version=3")
 
 
 class Database:
@@ -101,6 +102,8 @@ class Database:
         self.directory.mkdir(parents=True, exist_ok=True)
         with self.write() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
             if not version:
                 sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
                 conn.executescript(sql)
@@ -108,8 +111,9 @@ class Database:
                 if version == 1:
                     conn.execute("ALTER TABLE md_state ADD COLUMN header_vid INTEGER REFERENCES version(vid)")
                 _upgrade_v3(conn)
-            elif version != 3:
+            else:
                 raise HubError("SCHEMA_VERSION", f"不支持的数据库版本 {version}")
+            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     @contextmanager
     def read(self):

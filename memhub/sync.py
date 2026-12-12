@@ -12,6 +12,7 @@ import uuid
 from .db import file_lock
 from .markdown import digest, fields, header, parse, relative_path, render, render_index
 from .models import HubError, fault, now
+from .service import _check_vid
 
 _replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
 _replace.argtypes = [wintypes.LPCWSTR] * 3 + [wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p]
@@ -54,6 +55,25 @@ def _flush(temp, data):
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
+
+
+def parse_conflict_snapshot(row, conflict, *, conn=None):
+    """预览和裁决共用冻结时的可信基线，不能从文件头反推。"""
+    base_vid = conflict["base_vid"]
+    if type(base_vid) is not int or base_vid <= 0:
+        return None, "缺少可信基线版本"
+    if conn is not None and conn.execute("SELECT 1 FROM version WHERE mid=? AND vid=?",
+                                         (row["mid"], base_vid)).fetchone() is None:
+        return None, "基线版本不存在或不属于当前记忆"
+    text = conflict["file_text"]
+    if text is None or text == "":
+        return None, "缺少文件快照或快照为空"
+    if text.startswith("base64:"):
+        return None, "文件快照不是 UTF-8 文本"
+    try:
+        return parse(text.encode("utf-8"), row, base_vid), None
+    except (HubError, UnicodeError) as exc:
+        return None, str(exc)
 
 
 def _merge(base, db, file):
@@ -190,6 +210,11 @@ class Sync:
         try:
             _flush(temp, data)
             with self.db.write() as conn:
+                # 同步锁不阻止其他写者追加版本。裁决必须在登记意图的事务中核对待发布版本。
+                if conflict_id is not None and conn.execute(
+                        "SELECT 1 FROM current_version WHERE mid=? AND vid=?",
+                        (row["mid"], row["vid"])).fetchone() is None:
+                    raise HubError("VERSION_CONFLICT", "裁决期间数据库版本已更新，请重新核对")
                 # 重建已删除的视图时也需要可重试的待办，不能覆盖并发提交的更新。
                 conn.execute("INSERT INTO md_outbox(mid,vid) VALUES(?,?) ON CONFLICT(mid) DO NOTHING",
                              (row["mid"], row["vid"]))
@@ -345,30 +370,37 @@ class Sync:
                     self.report[field] = conn.execute(query, (mid, mid)).fetchone()[0]
             return self.report
 
-    def resolve(self, id, use):
-        if type(id) is not int or not 0 < id < 2**63:
+    def resolve(self, conflict_id, use, *, expected_vid=None):
+        if type(conflict_id) is not int or not 0 < conflict_id < 2**63:
             raise HubError("INVALID_ARGUMENT", "冲突 ID 必须为正整数")
         if use not in ("db", "file"):
             raise HubError("INVALID_ARGUMENT", "use 必须为 db 或 file")
         with file_lock(self.lock):
             with self.db.read() as conn:
                 conflict = conn.execute("SELECT * FROM md_conflict WHERE id=? AND resolved_at IS NULL",
-                                        (id,)).fetchone()
-            if conflict is None:
-                raise HubError("NOT_FOUND", "未找到待处理冲突")
-            row = self._row(conflict["mid"])
-            if row["recovering"]:
-                raise HubError("SYNC_PENDING", "存在未完成发布，请先运行 sync --apply")
+                                        (conflict_id,)).fetchone()
+                if conflict is None:
+                    raise HubError("NOT_FOUND", "未找到待处理冲突")
+                row = conn.execute(_ROWS + " WHERE m.mid=?", (conflict["mid"],)).fetchone()
+                if expected_vid is not None:
+                    _check_vid(expected_vid)
+                    if expected_vid != row["vid"]:
+                        raise HubError("VERSION_CONFLICT", f"当前 vid 为 {row['vid']}，请先重读")
+                if row["recovering"]:
+                    raise HubError("SYNC_PENDING", "存在未完成发布，请先运行 sync --apply")
+                if use == "file":
+                    values, error = parse_conflict_snapshot(row, conflict, conn=conn)
             raw = _read(self._safe(relative_path(row)))
             if raw is not None and digest(raw) != conflict["file_hash"]:
                 self._conflict(row, raw, "冲突登记后文件再次改变", digest(raw))
                 raise HubError("MD_CONFLICT", "文件再次改变，已冻结新快照，请重新检查冲突")
             if use == "file":
                 # 普通冲突取文件，替换竞态取恢复槽中已保存的原文。
-                values = parse(conflict["file_text"].encode(), row, conflict["base_vid"])
+                if error is not None:
+                    raise HubError("INVALID_MD", error)
                 if values != fields(row):
                     row = self._human(row, values)
-            if not self._publish(row, raw, conflict_id=id, resolution=use):
+            if not self._publish(row, raw, conflict_id=conflict_id, resolution=use):
                 raise HubError("MD_CONFLICT", "解决时又发生人工保存，请重新检查冲突")
             self._index()
-            return {"id": id, "mid": row["mid"], "vid": row["vid"], "resolution": use}
+            return {"id": conflict_id, "mid": row["mid"], "vid": row["vid"], "resolution": use}

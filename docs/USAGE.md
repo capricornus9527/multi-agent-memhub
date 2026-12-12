@@ -11,7 +11,18 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 & $py -B -u -X utf8 hub.py config generate
 ```
 
-`init` 可重复执行。命令默认以 `hub.py` 所在目录为根，独立测试可在子命令前加 `--root <项目内目录>`。运行 `config generate` 只生成 [antigravity.json](../integrations/antigravity.json) 和 [codex.toml](../integrations/codex.toml)。前者提供 `mcpServers.memhub` 对象，后者提供 `[mcp_servers.memhub]` 表。接入时各客户端使用其中的 `command` 和 `args` 启动自己的进程，共用绝对路径指向的同一项目。生成命令不启用客户端、不改全局配置。
+`init` 可重复执行。命令默认以 `hub.py` 所在目录为根，可在子命令前加 `--root <项目内目录>`。无选项的 `config generate` 固定按原始定义生成 [antigravity.json](../integrations/antigravity.json) 和 [codex.toml](../integrations/codex.toml)，忽略平台偏好。此时 `--root` 仅改变导出位置，生成的命令仍指向默认库。**隔离实例请使用管理台或指定平台导出**，片段会显式带上数据根目录。
+
+### 平台接入
+
+在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。
+
+```powershell
+& $py -B -u -X utf8 hub.py config generate --platform codex --platform dsh
+& $py -B -u -X utf8 hub.py config generate --all
+```
+
+`--platform` 可重复，与 `--all` 互斥。两者都使用当前平台设置。展开「调整平台设置」可保存偏好、恢复预置平台或删除自定义平台。仅差异和自定义项写入 `integrations/platforms.json`，重置或删除不会清理已导出文件。
 
 `hub.py mcp --agent <name>` 设置该服务进程的默认操作者，缺省为 `user`。生成的两个片段分别附带 `--agent antigravity` 和 `--agent codex`。写工具显式提供的 `actor` 优先，Markdown 人工导入仍记为 `human`。这个名字只标记来源，不提供身份认证。跨进程重试若默认身份不同，须显式沿用首次写入的 `actor`。
 
@@ -60,7 +71,18 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 `limit` 默认 10，范围 1..100。`budget_mode` 默认为 `utf8_bytes`，也可用 `estimated_tokens`。`token_budget` 默认 4096，范围 256..65536。响应中的 `used_budget` 等于所选单位的 `utf8_bytes` 或 `estimated_tokens`，二者均含统计字段本身，计费对象是紧凑 JSON 文本，不计传输帧。`omitted_count` 仅计算 limit 内因预算省略的整条记录。若最后一条正文被截断或有记录被省略，`truncated` 为 true。小预算下可返回空数组。
 
-## 审阅、同步和恢复
+## 管理台、同步和恢复
+
+```powershell
+& $py -B -u -X utf8 hub.py launcher
+& $py -B -u -X utf8 hub.py web --app
+```
+
+第一条命令在指定根目录生成 **MemHub 管理台.lnk**，可用 `--name` 自定名称。双击快捷方式与第二条命令效果相同，自动初始化数据库并优先使用 Edge 或 Chrome 独立窗口，找不到时回退到默认浏览器。最后一个窗口关闭后默认等待 3 秒，刷新重连可继续使用。启动后 30 秒未连接会自动退出，正在执行的写入会先完成。
+
+普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选仅用于查找。
+
+在「记忆浏览」按作用域、类型、关键词和有效期筛选，选择记忆查看完整正文、复制 Markdown 路径或展开时间线比较版本。新增和修改记忆沿用智能体工具、命令行或 Markdown 编辑。进入「同步与冲突」先检查预览，再应用同步。裁决前核对数据库与文件快照，若版本已更新，页面会刷新并要求重新确认。
 
 ```powershell
 & $py -B -u -X utf8 hub.py web --port 0
@@ -68,8 +90,6 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 & $py -B -u -X utf8 hub.py sync --apply --json
 & $py -B -u -X utf8 hub.py conflicts list --json
 ```
-
-审阅页只绑定 `127.0.0.1`。令牌每次启动重新生成，持有完整地址即可审阅本机整个库。作用域筛选用于查找，不能用作不同用户间的权限隔离。点击标题查看逐版差异，展开状态栏可看待同步与未解决冲突。审阅页没有写入口。
 
 在 `views/INDEX.md` 按作用域和类型定位文件。索引是自动生成的 Windows 只读文件。单条文件只编辑一级标题、标签行和两条正文标记之间的内容。保留顶部注释、受控元数据、空行和独立标记行。支持 UTF-8、BOM、LF 与 CRLF。删除文件后应用同步会重新导出，数据库不会删除。
 

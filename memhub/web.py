@@ -1,145 +1,490 @@
-"""仅面向本机的审阅界面。无静态文件服务、无写路由、无外部资源。"""
+"""仅监听本机的 MemHub 管理台。启动令牌只用于换取端口独立的会话。"""
+from contextlib import contextmanager
 import difflib
-from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import re
 import secrets
-from urllib.parse import parse_qs, urlencode, urlsplit
+import select
+import socket
+import sys
+import threading
+from time import monotonic
+from urllib.parse import parse_qsl
 
-from .models import KINDS, HubError, compact
+from . import launcher, platforms
+from .db import SCHEMA_VERSION
+from .markdown import relative_path
+from .models import HubError, compact, invalid
+from .sync import parse_conflict_snapshot
 
-_STYLE = """
-body {max-width: 68rem; margin: 3rem auto; padding: 0 1.4rem; color: #173632;
-      background: #f4f6f3; font: 16px/1.65 system-ui, sans-serif}
-h1,h2,h3 {line-height: 1.3} h2 {margin-top: 2rem} a {color: #08685d}
-form,aside,article {background: white; border: 1px solid #dfE6df; border-radius: .7rem;
-                    padding: 1rem 1.3rem; margin: .9rem 0; overflow-wrap: anywhere}
-form {display: flex; gap: .7rem; align-items: end; flex-wrap: wrap}
-input,select,button {display:block; font: inherit; padding: .4rem; border: 1px solid #9ab4ae;
-                     border-radius: .3rem; background: white}
-button {background: #095d54; padding-inline: 1.4rem; color: white; cursor: pointer}
-small,summary {color: #44665f} pre {white-space: pre-wrap; overflow-wrap: anywhere}
-details pre {background: #edf4ef; padding: 1rem; border-left: .2rem solid #1a7c70}
-"""
+_ASSETS = Path(__file__).with_name("web_assets")
+_TYPES = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+          "icon.ico": "image/x-icon"}
+_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+        "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+_STATUS = {
+    "INVALID_ARGUMENT": 400, "FORBIDDEN": 403, "NOT_FOUND": 404, "METHOD_NOT_ALLOWED": 405,
+    "LENGTH_REQUIRED": 411, "PAYLOAD_TOO_LARGE": 413, "UNSUPPORTED_MEDIA_TYPE": 415,
+    "INVALID_MD": 422, "LOCK_TIMEOUT": 503, "DB_BUSY": 503, "STOPPING": 503,
+    "VERSION_CONFLICT": 409, "MD_CONFLICT": 409, "SLOT_CONFLICT": 409,
+    "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409,
+}
 
 
-def _diff(old, new):
+def _paths(hub, item):
+    path = relative_path(item)
+    item.update(md_rel_path=path.as_posix(), md_abs_path=str(hub.root / "views" / path))
+
+
+def _diff(old, new, source, target):
     def lines(item):
-        return [item["title"], "tags: " + ", ".join(item["tags"]),
-                "importance: " + str(item["importance"]), "expires_at: " + str(item["expires_at"]),
-                "", *item["body"].split("\n")]
-    return "\n".join(difflib.unified_diff(lines(old), lines(new), fromfile=f"v{old['vid']}",
-                                          tofile=f"v{new['vid']}", lineterm=""))
+        result = [item["title"], "标签 " + ", ".join(item["tags"])]
+        if "importance" in old and "importance" in new:
+            result.extend([f"权重 {item['importance']}", f"有效期 {item['expires_at'] or '长期'}"])
+        return [*result, "", *item["body"].split("\n")]
+
+    return "\n".join(difflib.unified_diff(lines(old), lines(new), source, target, lineterm=""))
 
 
-def _render(hub, token, args):
-    scope = args.get("scope", "")
-    kind = args.get("kind", "")
-    query = args.get("query", "")
-    mid = args.get("mid", "")
+def _overview(server):
+    hub = server.hub
     with hub.db.read() as conn:
-        scopes = [r[0] for r in conn.execute("SELECT DISTINCT scope FROM memory ORDER BY scope")]
-        conflicts = [dict(r) for r in conn.execute(
-            "SELECT id,mid,reason,created_at FROM md_conflict WHERE resolved_at IS NULL ORDER BY id")]
-        pending = [dict(r) for r in conn.execute("SELECT mid,vid FROM md_outbox ORDER BY vid")]
-    if not scope:
-        scope = scopes[0] if scopes else "global"
+        scopes = [dict(row) for row in conn.execute(
+            "SELECT scope, count(*) AS count FROM memory GROUP BY scope ORDER BY scope")]
+        kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
+        versions, conflicts, pending = conn.execute("""
+            SELECT (SELECT count(*) FROM version),
+                   (SELECT count(*) FROM md_conflict WHERE resolved_at IS NULL),
+                   (SELECT count(*) FROM md_outbox)
+        """).fetchone()
+    return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds,
+                conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
+                app_mode=server.auto_exit, csrf_token=server.csrf_token)
 
-    def link(**values):
-        return escape("/?" + urlencode(dict(token=token, **values)))
 
-    def options(values, selected):
-        return "".join(f'<option value="{escape(v)}"{" selected" if v == selected else ""}>'
-                       f'{escape(v)}</option>' for v in values)
+def _memories(hub, args):
+    if args.keys() - {"scope", "kind", "query", "limit", "include_expired"}:
+        invalid("未知筛选项")
+    limit, expired = args.get("limit", "50"), args.get("include_expired", "0")
+    if not re.fullmatch("[0-9]{1,3}", limit) or expired not in ("0", "1"):
+        invalid("limit 须为 1..100，include_expired 须为 0 或 1")
+    data = hub.browse(scope=args.get("scope"), query=args.get("query", ""),
+                      kinds=[args["kind"]] if "kind" in args else None,
+                      limit=int(limit), include_expired=expired == "1")
+    for item in data["items"]:
+        _paths(hub, item)
+    return data
 
-    page = [f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>MemHub · 记忆审阅</title><style>{_STYLE}</style><body>
-<h1>共享记忆 <small>只读审阅</small></h1>
-<form action="/" method="get"><input type="hidden" name="token" value="{escape(token)}">
-<label>作用域<input name="scope" list="scopes" value="{escape(scope)}"></label>
-<datalist id="scopes">{options(scopes, scope)}</datalist>
-<label>类型<select name="kind"><option value="">全部</option>{options(KINDS, kind)}</select></label>
-<label>关键词<input name="query" maxlength="512" value="{escape(query)}"></label>
-<button>检索</button></form>
-<aside><details><summary>冲突 {len(conflicts)} · 待同步 {len(pending)}</summary>
-<h3>md_conflict</h3><pre>{escape(compact(conflicts))}</pre>
-<h3>md_outbox</h3><pre>{escape(compact(pending))}</pre></details></aside>"""]
-    if mid:
-        rows = hub.timeline(mid=mid, limit=1000)["items"]
-        page.append(f'<h2>版本时间线</h2><a href="{link(scope=scope, kind=kind, query=query)}">返回检索</a>')
-    else:
-        rows = hub.recall(scope, query, kinds=[kind] if kind else None,
-                          token_budget=65536, limit=50)["items"]
-        page.append("<h2>当前记忆</h2>")
-    for i, row in enumerate(rows):
-        href = link(scope=scope, kind=kind, query=query, mid=row["mid"])
-        context = [row["scope"], row["kind"], row["slot"] or "", *row["tags"],
-                   row["created_at"], row.get("actor"), row.get("reason")]
-        page.append(f'<article><small>{escape(" · ".join(v for v in context if v))}</small>'
-                    f'<h3><a href="{href}">{escape(row["title"])}</a> · v{row["vid"]}</h3>'
-                    f'<pre>{escape(row["body"])}</pre>')
-        if mid and i + 1 < len(rows):
-            page.append("<details open><summary>与上版差异</summary>"
-                        f"<pre>{escape(_diff(rows[i + 1], row))}</pre></details>")
-        page.append("</article>")
-    if not rows:
-        page.append("<p>没有匹配的记忆。</p>")
-    page.append("</body></html>")
-    return "".join(page).encode("utf-8")
+
+def _timeline(hub, mid):
+    data = hub.timeline(mid=mid, limit=1000)
+    items = data["items"]
+    if not items:
+        raise HubError("NOT_FOUND", "记忆不存在")
+    for item in items:
+        _paths(hub, item)
+        item["diff"] = ""
+    for new, old in zip(items, items[1:]):
+        new["diff"] = _diff(old, new, f"v{old['vid']}", f"v{new['vid']}")
+    return data
+
+
+def _conflicts(hub):
+    # 在同一快照里取冻结记录和当前版本。磁盘上的编辑可能已再次变化。
+    with hub.db.read() as conn:
+        pending = [dict(row) for row in conn.execute("""
+            SELECT o.*, m.scope, m.kind, v.title FROM md_outbox o
+            JOIN memory m USING(mid) JOIN version v ON v.vid=o.vid ORDER BY o.vid
+        """)]
+        items = []
+        for record in conn.execute("SELECT * FROM md_conflict WHERE resolved_at IS NULL ORDER BY id"):
+            conflict = dict(record)
+            memory = dict(conn.execute("SELECT * FROM memory WHERE mid=?", (record["mid"],)).fetchone())
+            _paths(hub, memory)
+            current = dict(conn.execute("SELECT * FROM current_version WHERE mid=?",
+                                        (record["mid"],)).fetchone())
+            current["tags"] = json.loads(current.pop("tags_json"))
+            values, error = parse_conflict_snapshot(memory, conflict, conn=conn)
+            diff = _diff(current, values, f"v{current['vid']}", "Markdown") if values else ""
+            items.append(dict(id=record["id"], memory=memory, current=current, conflict=conflict,
+                              base_vid=record["base_vid"], db_advanced=current["vid"] != record["db_vid"],
+                              can_use_file=values is not None, file_fields=values, file_parse_error=error,
+                              file_text=record["file_text"], diff=diff))
+    return dict(items=items, pending=pending)
+
+
+def _write(hub, route, key, body):
+    if route == "sync":
+        if set(body) != {"check"} or type(body["check"]) is not bool:
+            invalid("check 必须为布尔值")
+        return hub.sync(check=body["check"])
+    if route == "resolve":
+        vid = body.get("expected_vid")
+        if set(body) != {"expected_vid", "use"} or type(vid) is not int or vid <= 0:
+            invalid("须提供 use 和正整数 expected_vid")
+        return hub.resolve(int(key), body["use"], expected_vid=vid)
+    if route == "platforms":
+        if body.keys() - {"id", "name", "format", "category", "server_name", "agent", "notes"}:
+            invalid("未知平台字段")
+        return platforms.save_platform(body, root=hub.root)
+    if route == "export":
+        if body.keys() - {"format"} or ("format" in body and body["format"] not in platforms.FORMATS):
+            invalid("导出格式无效")
+        return platforms.export_platform(key, fmt=body.get("format"), root=hub.root)
+    if body:
+        invalid("操作不接受额外参数")
+    if route == "reset":
+        return platforms.reset_platform(key, root=hub.root)
+    if route == "delete":
+        return platforms.delete_platform(key, root=hub.root)
+    raise HubError("NOT_FOUND", "未知操作")
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout):
+        super().__init__(("127.0.0.1", port), _Handler)
+        self.hub = hub
+        self.origin = f"http://127.0.0.1:{self.server_port}"
+        self.token = self.launch_token = secrets.token_urlsafe(32)
+        self.session_token = secrets.token_urlsafe(32)
+        self.csrf_token = secrets.token_urlsafe(32)
+        self.cookie_name = f"memhub_session_{self.server_port}"
+        self.url = f"{self.origin}/?token={self.token}"
+        self.auto_exit = auto_exit
+        self.idle_grace = idle_grace
+        self.condition = threading.Condition()
+        self.stop_event = threading.Event()
+        self.active_clients = self.active_writes = 0
+        self.serving = False
+        self.stopping = self.ever_connected = False
+        self.idle_deadline = None
+        self.startup_deadline = monotonic() + startup_timeout
+        if auto_exit:
+            threading.Thread(target=self._monitor, daemon=True, name="MemHub-lifecycle").start()
+
+    def serve_forever(self, poll_interval=0.1):
+        # 保持 WAL 共享索引打开，避免最后一个读者退出后下次 GET 重建 -shm。
+        # 退出读事务，不钉住旧快照，也不阻碍写连接执行 PASSIVE 检查点。
+        with self.hub.db.read() as conn:
+            conn.execute("PRAGMA user_version").fetchone()
+            conn.execute("ROLLBACK")
+            with self.condition:
+                self.serving = True
+                self.condition.notify_all()
+            super().serve_forever(poll_interval)
+
+    def _monitor(self):
+        with self.condition:
+            while not self.stopping:
+                deadline = self.idle_deadline if self.ever_connected else self.startup_deadline
+                if not self.serving or self.active_clients or self.active_writes or deadline is None:
+                    self.condition.wait()
+                elif (remaining := deadline - monotonic()) > 0:
+                    self.condition.wait(remaining)
+                else:
+                    self.stopping = True
+                    self.stop_event.set()
+                    break
+            else:
+                return
+        # shutdown 等待 serve_forever 返回，不得占用生命周期锁。
+        self.shutdown()
+
+    @contextmanager
+    def activity(self, *, client=False):
+        with self.condition:
+            if self.stopping:
+                raise HubError("STOPPING", "管理台正在关闭")
+            if client:
+                self.active_clients += 1
+                self.ever_connected = True
+                self.idle_deadline = None
+            else:
+                self.active_writes += 1
+            self.condition.notify_all()
+        try:
+            yield
+        finally:
+            with self.condition:
+                if client:
+                    self.active_clients -= 1
+                    if not self.active_clients:
+                        self.idle_deadline = monotonic() + self.idle_grace
+                else:
+                    self.active_writes -= 1
+                self.condition.notify_all()
+
+    def server_close(self):
+        with self.condition:
+            self.stopping = True
+            self.stop_event.set()
+            self.condition.notify_all()
+            self.condition.wait_for(lambda: not self.active_writes)
+        super().server_close()
+
+
+_ROUTES = {
+    "/": ("index", "GET"),
+    "/api/overview": ("overview", "GET"),
+    "/api/memories": ("memories", "GET"),
+    "/api/conflicts": ("conflicts", "GET"),
+    "/api/lifecycle": ("lifecycle", "GET"),
+    "/api/platforms": ("platforms", "GET, POST"),
+    "/api/sync": ("sync", "POST"),
+}
+_DYNAMIC = (
+    (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
+    (r"/api/conflicts/([0-9]{1,19})/resolve", "resolve", "POST"),
+    (r"/api/platforms/([^/]+)/reset", "reset", "POST"),
+    (r"/api/platforms/([^/]+)/export", "export", "POST"),
+    (r"/api/platforms/([^/]+)", "delete", "DELETE"),
+)
+
+
+def _route(path):
+    if path in _ROUTES:
+        return (*_ROUTES[path], None)
+    if path.startswith("/assets/") and path[8:] in _TYPES:
+        return "asset", "GET", path[8:]
+    for pattern, route, methods in _DYNAMIC:
+        if match := re.fullmatch(pattern, path):
+            return route, methods, match[1]
+    raise HubError("NOT_FOUND", "路径不存在")
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            invalid("参数不能重复")
+        result[key] = value
+    return result
+
+
+def _matches(value, token):
+    return value.isascii() and secrets.compare_digest(value, token)
+
+
+def _forbidden():
+    raise HubError("FORBIDDEN", "请求来源或会话无效，请通过启动地址打开管理台")
 
 
 class _Handler(BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, *args):
-        # 默认请求日志会记录 URL 中的令牌。
         pass
 
-    def do_GET(self):
-        host = f"127.0.0.1:{self.server.server_port}"
-        if (self.headers.get_all("Host") != [host]
-                or self.headers.get_all("Origin") not in (None, ["http://" + host])):
-            self.send_error(403)
-            return
-        try:
-            url = urlsplit(self.path)
-            args = parse_qs(url.query, max_num_fields=12, keep_blank_values=True,
-                            encoding="utf-8", errors="strict")
-            if (url.scheme or url.netloc or url.path != "/" or url.fragment
-                    or any(len(values) != 1 for values in args.values())):
-                self.send_error(400)
-                return
-            token = args.get("token", [""])[0]
-            if not secrets.compare_digest(token.encode(), self.server.token.encode()):
-                self.send_error(403)
-                return
-            content = _render(self.server.hub, token, {k: v[0] for k, v in args.items()})
-        except (ValueError, HubError):
-            self.send_error(400)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(content)))
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                         "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", _CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def _send(self, status, body=b"", mime=None, headers=None):
+        self.send_response(status)
+        if mime:
+            self.send_header("Content-Type", mime)
+        if status != 204:
+            self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(content)
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data, status=200, headers=None):
+        self._send(status, compact(data).encode(), "application/json; charset=utf-8", headers)
+
+    def _authorize(self, writing):
+        server = self.server
+        cookies = self.headers.get_all("Cookie", [])
+        if len(cookies) != 1:
+            _forbidden()
+        values = [part.strip().partition("=")[2] for part in cookies[0].split(";")
+                  if part.strip().partition("=")[0] == server.cookie_name]
+        if len(values) != 1 or not _matches(values[0], server.session_token):
+            _forbidden()
+        if writing:
+            csrf = self.headers.get_all("X-MemHub-CSRF", [])
+            if len(csrf) != 1 or not _matches(csrf[0], server.csrf_token):
+                _forbidden()
+
+    def _body(self, optional):
+        if "Transfer-Encoding" in self.headers:
+            invalid("不支持 Transfer-Encoding")
+        lengths = self.headers.get_all("Content-Length", [])
+        if not lengths:
+            raise HubError("LENGTH_REQUIRED", "缺少 Content-Length")
+        if len(lengths) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
+            invalid("Content-Length 无效")
+        digits = lengths[0].lstrip("0") or "0"
+        if len(digits) > 5 or int(digits) > 65536:
+            raise HubError("PAYLOAD_TOO_LARGE", "请求体超过 64 KiB")
+        size = int(digits)
+        types = self.headers.get_all("Content-Type", [])
+        if len(types) > 1:
+            invalid("Content-Type 不能重复")
+        if not types or self.headers.get_content_type() != "application/json":
+            raise HubError("UNSUPPORTED_MEDIA_TYPE", "仅接受 application/json")
+        if not size and optional:
+            return {}
+        raw = self.rfile.read(size)
+        if len(raw) != size:
+            invalid("请求体不完整")
+        try:
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
+                              parse_constant=lambda _: invalid("非法 JSON 数值"))
+            if not isinstance(body, dict):
+                invalid("请求体必须是 JSON 对象")
+            compact(body).encode("utf-8")  # 拒绝孤立代理码点和溢出为无穷大的数值。
+        except (ValueError, RecursionError):
+            invalid("JSON 无效")
+        return body
+
+    def _lifecycle(self):
+        server = self.server
+        if not server.auto_exit:
+            self._send(204)
+            return
+        with server.activity(client=True):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b": connected\n\n")
+            ping = monotonic() + 15
+            while not server.stop_event.is_set():
+                if select.select([self.connection], [], [], 0.25)[0]:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        break
+                    # SSE 为单向流，不接受后续管线请求。
+                    break
+                if monotonic() >= ping:
+                    self.wfile.write(b": ping\n\n")
+                    ping = monotonic() + 15
+
+    def _get(self, route, key, args):
+        server = self.server
+        hub = server.hub
+        if route == "index":
+            page = (_ASSETS / "index.html").read_text("utf-8")
+            page = page.replace("{{APP_MODE}}", "true" if server.auto_exit else "false")
+            self._send(200, page.encode(), "text/html; charset=utf-8")
+        elif route == "lifecycle":
+            self._lifecycle()
+        else:
+            if route == "overview":
+                data = _overview(server)
+            elif route == "memories":
+                data = _memories(hub, args)
+            elif route == "timeline":
+                data = _timeline(hub, key)
+            elif route == "conflicts":
+                data = _conflicts(hub)
+            elif route == "platforms":
+                data = {"items": platforms.list_platforms(hub.root)}
+            else:
+                raise HubError("NOT_FOUND", "路径不存在")
+            self._json({"ok": True, "data": data})
+
+    def _dispatch(self):
+        server = self.server
+        origins = self.headers.get_all("Origin", [])
+        writing = self.command in ("POST", "DELETE")
+        if self.headers.get_all("Host") != [f"127.0.0.1:{server.server_port}"]:
+            _forbidden()
+        if (writing or origins) and origins != [server.origin]:
+            _forbidden()
+        path, _, query = self.path.partition("?")
+        if not path.startswith("/") or "#" in self.path or self.headers.defects:
+            invalid("请求格式无效")
+        route, allow, key = _route(path)
+        if self.command not in allow.split(", "):
+            self.allow = allow
+            raise HubError("METHOD_NOT_ALLOWED", "该路径不支持此方法")
+        try:
+            if re.search(r"%(?![a-fA-F0-9]{2})", query):
+                invalid("查询参数编码无效")
+            args = _unique(parse_qsl(query, keep_blank_values=True, strict_parsing=True,
+                                     errors="strict", max_num_fields=8))
+        except ValueError:
+            invalid("查询参数无效")
+        if route == "index" and set(args) == {"token"}:
+            if not _matches(args["token"], server.launch_token):
+                _forbidden()
+            cookie = f"{server.cookie_name}={server.session_token}; Path=/; HttpOnly; SameSite=Strict"
+            self._send(303, headers={"Location": "/", "Set-Cookie": cookie})
+            return
+        if route == "asset":
+            self._send(200, (_ASSETS / key).read_bytes(), _TYPES[key])
+            return
+        self._authorize(writing)
+        if args and route != "memories":
+            invalid("不支持额外查询参数")
+        if writing:
+            with server.activity():
+                body = self._body(route in ("reset", "delete", "export"))
+                data = _write(server.hub, route, key, body)
+                self._json({"ok": True, "data": data})
+        else:
+            self._get(route, key, args)
+
+    def _handle(self):
+        try:
+            self._dispatch()
+            return
+        except HubError as exc:
+            status = _STATUS.get(exc.code, 500)
+            code, message = exc.code, exc.message
+        except (ConnectionError, TimeoutError):
+            return
+        except Exception:
+            status = 500
+        if status == 500:
+            code, message = "INTERNAL_ERROR", "管理台处理请求失败"
+        headers = {"Allow": self.allow} if status == 405 else None
+        error = dict(code=code, message=message, retryable=status == 503)
+        try:
+            self._json({"ok": False, "error": error}, status, headers)
+        except (ConnectionError, TimeoutError):
+            pass
+
+    do_GET = do_POST = do_DELETE = _handle
+
+    def send_error(self, code, message=None, explain=None):
+        # 标准库对没有 do_* 的方法默认发送 HTML 501，统一交给路由生成 405 和 Allow。
+        if code == 501:
+            self._handle()
+        else:
+            super().send_error(code, message, explain)
 
 
-def make_server(hub, port=0):
-    if not 0 <= port <= 65535:
-        raise HubError("INVALID_ARGUMENT", "端口须在 0..65535")
+def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0):
+    if type(port) is not int or not 0 <= port <= 65535:
+        invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
         raise HubError("NOT_FOUND", "请先执行 init")
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
-    httpd.hub = hub
-    httpd.token = secrets.token_urlsafe(32)
-    httpd.url = f"http://127.0.0.1:{httpd.server_port}/?token={httpd.token}"
-    return httpd
+    with hub.db.read() as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < SCHEMA_VERSION:
+            raise HubError("NOT_FOUND", "请先执行 init 初始化或升级数据库")
+        if version > SCHEMA_VERSION:
+            invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
+    return _Server(hub, port, auto_exit, idle_grace, startup_timeout)
 
 
-def serve(hub, port):
-    with make_server(hub, port) as httpd:
-        print(httpd.url, flush=True)
-        httpd.serve_forever()
+def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
+          startup_timeout=30.0, opener=None):
+    with make_server(hub, port, auto_exit=app_mode, idle_grace=idle_grace,
+                     startup_timeout=startup_timeout) as server:
+        if sys.stdout is not None:
+            print(server.url, flush=True)
+        if open_browser or app_mode:
+            result = (opener or launcher.open_window)(server.url, app_mode=app_mode)
+            if isinstance(result, dict) and result.get("opened") is False:
+                raise HubError("IO_ERROR", "无法打开浏览器，请检查默认浏览器设置")
+        server.serve_forever()

@@ -1,0 +1,886 @@
+"""管理台后端、平台片段及 Windows 启动器，所有写操作只在隔离根执行。"""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import subprocess
+import threading
+import tomllib
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode, urlsplit
+
+from memhub import cli, launcher, platforms, sync, web
+from memhub.models import HubError
+from memhub.search import browse
+from memhub.service import Service
+from memhub.sync import parse_conflict_snapshot
+from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment, isolated
+from tests.test_interfaces import request, start_server
+
+
+class BrowseTests(HubCase):
+    def test_scopes_expiry_and_full_fields(self):
+        body = "正文" * 13000 + "尾部"
+        first = self.hub.record("__all__", "fact", "needle", body, actor="甲",
+                                reason="验证长文本", tags=["测试"], sync=False)
+        self.hub.record("项目", "pitfall", "needle", "内容", sync=False)
+        self.hub.record("global", "fact", "needle", "过期", sync=False,
+                        expires_at="2000-01-01T00:00:00Z")
+        old = self.hub.record("项目", "fact", "needle", "旧", sync=False)
+        latest = self.hub.supersede(old["mid"], old["vid"], title="其他", body="新", sync=False)
+        for query, count in (("", 3), ("needle", 2)):
+            with self.subTest(query=query), patch("memhub.db.sqlite3.connect",
+                                                  wraps=sqlite3.connect) as connect:
+                result = self.hub.browse(query=query)
+                connect.assert_called_once_with(self.hub.db.path.as_uri() + "?mode=ro",
+                                                uri=True, autocommit=True)
+                self.assertEqual(result["total_matched"], count)
+                self.assertEqual({r["scope"] for r in result["items"]}, {"项目", "__all__"})
+                row, = self.hub.browse(query=query, scope="__all__")["items"]
+                self.assertEqual(row["vid"], first["vid"])
+                self.assertEqual((row["body"], row["actor"], row["reason"], row["tags"]),
+                                 (body, "甲", "验证长文本", ["测试"]))
+                self.assertEqual(self.hub.browse(query=query, scope="global")["items"], [])
+                expired, = self.hub.browse(query=query, scope="global", include_expired=True)["items"]
+                self.assertEqual(expired["body"], "过期")
+                self.assertEqual(self.hub.browse(query=query, include_expired=True,
+                                                 limit=1)["total_matched"], count + 1)
+        self.assertEqual(self.hub.browse(limit=1)["items"][0]["vid"], latest["vid"])
+        hit, = self.hub.browse(query="needle", kinds=["pitfall"])["items"]
+        self.assertEqual(hit["scope"], "项目")
+        with self.hub.db.read() as conn:
+            for clock, count in (("1999-12-31T23:59:59Z", 1), ("2000-01-01T00:00:00Z", 0)):
+                self.assertEqual(browse(conn, scope="global", reference_time=clock)["total_matched"],
+                                 count)
+
+    def test_unified_rrf_and_exact_total_beyond_recall_candidates(self):
+        for i in range(205):
+            self.hub.record(str(i % 3), "fact", "alpha", "beta", sync=False)
+        result = self.hub.browse(query="alpha beta", limit=2)
+        self.assertEqual(result["total_matched"], 205)
+        self.assertEqual([item["vid"] for item in result["items"]], [205, 204])
+        self.assertEqual(self.hub.browse(query="absent"), {"items": [], "total_matched": 0})
+
+    def test_invalid_filters(self):
+        for options in (dict(scope=" "), dict(query="a" * 513), dict(kinds=["other"]),
+                        dict(limit=True), dict(limit=101), dict(include_expired=1)):
+            with self.subTest(options=options), self.assertRaises(HubError) as exc:
+                self.hub.browse(**options)
+            self.assertEqual(exc.exception.code, "INVALID_ARGUMENT")
+
+
+class ConflictTests(HubCase):
+    def setUp(self):
+        super().setUp()
+        first = self.hub.record("测试", "fact", "标题", "original")
+        self.mid = first["mid"]
+        self.path, = (self.root / "views").glob("*/*/*.md")
+        self.path.write_bytes(self.path.read_bytes().replace(b"original", b"file"))
+        self.hub.supersede(self.mid, first["vid"], body="db", sync=False)
+        self.assertEqual(self.hub.sync(check=True)["new_conflicts"], 1)
+        self.assertEqual(self.hub.conflicts()["items"], [])
+        self.assertEqual(self.hub.sync()["conflicts"], 1)
+        self.conflict, = self.hub.conflicts()["items"]
+        self.cid = self.conflict["id"]
+        self.current = self.hub.timeline(mid=self.mid)["items"][0]
+
+    def test_concurrent_commit_before_db_resolution_intent(self):
+        self._check_publish_race("db")
+
+    def test_concurrent_commit_after_human_version(self):
+        self._check_publish_race("file")
+
+    def _check_publish_race(self, use):
+        original = self.path.read_bytes()
+        flush = sync._flush
+        other = Service(self.root, initialize=False)
+
+        def advance(temp, data):
+            flush(temp, data)
+            # 此时已选定待发布版本（采用文件时已追加人工版本），尚未登记发布意图。
+            current = other.timeline(mid=self.mid)["items"][0]
+            self.assertEqual(current["body"], use)
+            pool.submit(other.supersede, self.mid, current["vid"], body="并发更新",
+                        sync=False).result(timeout=5)
+
+        with ThreadPoolExecutor(1) as pool, patch("memhub.sync._flush", side_effect=advance):
+            with self.assertRaises(HubError) as exc:
+                self.hub.resolve(self.cid, use, expected_vid=self.current["vid"])
+        self.assertEqual(exc.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertFalse(list(self.path.parent.glob("*.tmp")))
+        self.assertEqual(self.hub.conflicts()["items"], [self.conflict])
+        with self.hub.db.read() as conn:
+            self.assertIsNone(conn.execute("SELECT * FROM md_intent").fetchone())
+            pending = conn.execute("SELECT vid FROM md_outbox WHERE mid=?", (self.mid,)).fetchone()
+            latest = conn.execute("SELECT vid,body FROM current_version WHERE mid=?", (self.mid,)).fetchone()
+            self.assertEqual(tuple(latest), (pending[0], "并发更新"))
+
+    def test_snapshot_requires_positive_integer_base(self):
+        for base in (0, -1, True, "1", 1.5):
+            with self.subTest(base=base):
+                text = self.conflict["file_text"].replace(f"base={self.conflict['base_vid']}", f"base={base}")
+                forged = dict(self.conflict, base_vid=base, file_text=text)
+                fields, error = parse_conflict_snapshot(self.current, forged)
+                self.assertIsNone(fields)
+                self.assertTrue(error)
+
+    def test_invalid_snapshots_stay_frozen(self):
+        base = self.conflict["base_vid"]
+        forged = self.conflict["file_text"].replace(f"base={base}", "base=None")
+        for vid, text in ((None, forged), (base, None), (base, ""), (base, "base64:/w=="),
+                          (base, "损坏"), (base, forged)):
+            with self.subTest(vid=vid, text=text):
+                with self.hub.db.write() as conn:
+                    conn.execute("UPDATE md_conflict SET base_vid=?, file_text=? WHERE id=?",
+                                 (vid, text, self.cid))
+                conflict, = self.hub.conflicts()["items"]
+                values, error = parse_conflict_snapshot(self.current, conflict)
+                self.assertIsNone(values)
+                self.assertTrue(error)
+                with self.assertRaises(HubError) as exc:
+                    self.hub.resolve(self.cid, "file")
+                self.assertEqual(exc.exception.code, "INVALID_MD")
+                self.assertEqual(self.hub.conflicts()["items"], [conflict])
+                self.assertEqual(self.hub.timeline(mid=self.mid)["items"][0], self.current)
+        self.hub.resolve(self.cid, "db", expected_vid=self.current["vid"])
+        self.assertIn("\ndb\n", self.path.read_text("utf-8"))
+
+    def test_stale_preview_and_valid_resolution(self):
+        values, error = parse_conflict_snapshot(self.current, self.conflict)
+        self.assertIsNone(error)
+        self.assertEqual(values["body"], "file")
+        old = self.current["vid"]
+        new = self.hub.supersede(self.mid, old, body="更新", sync=False)
+        for use in ("file", "db"):
+            for vid in (True, -1, 0, "1", old):
+                with self.subTest(use=use, vid=vid), self.assertRaises(HubError) as exc:
+                    self.hub.resolve(self.cid, use, expected_vid=vid)
+                self.assertEqual(exc.exception.code,
+                                 "VERSION_CONFLICT" if vid == old else "INVALID_ARGUMENT")
+        self.assertEqual(self.hub.conflicts()["items"], [self.conflict])
+        self.hub.resolve(self.cid, "file", expected_vid=new["vid"])
+        self.assertEqual(self.hub.conflicts()["items"], [])
+        self.assertEqual(self.hub.browse()["items"][0]["body"], "file")
+
+
+class IsolatedCLI(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(isolated()))
+
+    def run_cli(self, *args, error=None):
+        proc = subprocess.run([PYTHON, *FLAGS, ENTRY, "--root", self.root, *args, "--json"],
+                              cwd=ROOT, env=environment(self.root), capture_output=True,
+                              encoding="utf-8", timeout=30)
+        if error:
+            self.assertEqual(proc.returncode, 2, proc)
+            self.assertEqual(json.loads(proc.stderr)["error"]["code"], error)
+            return
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def powershell(self, script, **variables):
+        encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+        proc = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive",
+                               "-EncodedCommand", encoded], env=dict(environment(self.root), **variables),
+                              cwd=self.root, capture_output=True, encoding="utf-8", timeout=20,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+
+class LauncherTests(IsolatedCLI):
+    def test_real_shortcut_and_icon(self):
+        self.root /= "含 空格 ' # % 与中文"
+        self.root.mkdir()
+        result = self.run_cli("launcher")
+        link = self.root / "MemHub 管理台.lnk"
+        self.assertEqual(Path(result["shortcut"]), link)
+        self.assertEqual(list(self.root.iterdir()), [link])
+        actual = self.powershell("""
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK)
+            $s | Select-Object TargetPath, Arguments, WorkingDirectory, IconLocation | ConvertTo-Json
+        """, TEST_LINK=str(link))
+        target = PYTHON.with_name("pythonw.exe")
+        args = subprocess.list2cmdline([*FLAGS, str(ENTRY), "--root", str(self.root), "web", "--app"])
+        self.assertEqual(Path(actual["TargetPath"]), target)
+        self.assertEqual(Path(result["target"]), target)
+        self.assertEqual(actual["Arguments"], args)
+        self.assertEqual(result["arguments"], args)
+        self.assertEqual(Path(actual["WorkingDirectory"]), self.root)
+        icon = ROOT / "memhub" / "web_assets" / "icon.ico"
+        self.assertEqual(Path(actual["IconLocation"].rsplit(",", 1)[0]), icon)
+        data = icon.read_bytes()
+        reserved, kind, count = struct.unpack_from("<3H", data)
+        self.assertEqual((reserved, kind), (0, 1))
+        self.assertGreater(count, 0)
+        for i in range(count):
+            size, offset = struct.unpack_from("<II", data, 6 + i * 16 + 8)
+            self.assertTrue(data[offset:offset + size].startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertLessEqual(offset + size, len(data))
+
+    def test_invalid_names_and_escape(self):
+        for name in ("", ".", "..", "../a", "a\\b", "C:test", 'a"b', "a*", "a?", "a|", "a>",
+                     "a<", "a.", "a ", "a\n", "a\x7f", "CON.txt", "aux", "nUl", "PRN", "com1", "lPt9.x"):
+            with self.subTest(name=name), self.assertRaises(HubError) as exc:
+                launcher.create_shortcut(self.root, name=name)
+            self.assertEqual(exc.exception.code, "INVALID_ARGUMENT")
+        with self.assertRaises(HubError):
+            launcher.create_shortcut(ROOT.parent)
+        self.run_cli("launcher", "--name", "..\\escape", error="INVALID_ARGUMENT")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_browser_priority_and_fallback(self):
+        edge = self.root / "Microsoft/Edge/Application/msedge.exe"
+        chrome = self.root / "Google/Chrome/Application/chrome.exe"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}, clear=True), \
+                patch("memhub.launcher.shutil.which", return_value=None):
+            self.assertIsNone(launcher.find_app_browser())
+            for exe in (chrome, edge):
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+                self.assertEqual(launcher.find_app_browser(), exe)
+            start = Mock(side_effect=[OSError("Edge 不可用"), None])
+            fallback = Mock()
+            result = launcher.open_window("http://127.0.0.1:12345/", popen=start, webbrowser_open=fallback)
+            self.assertEqual([Path(c.args[0][0]) for c in start.call_args_list], [edge, chrome])
+            self.assertEqual(result["browser"], str(chrome))
+            fallback.assert_not_called()
+        url = "http://127.0.0.1:12345/"
+        start, fallback = Mock(), Mock(return_value=True)
+        launcher.open_window(url, browser_finder=lambda: edge, popen=start, webbrowser_open=fallback)
+        start.assert_called_once_with([str(edge), "--app=" + url, "--window-size=1220,820"])
+        fallback.assert_not_called()
+        start.side_effect = OSError
+        for app, finder in ((True, lambda: chrome), (True, lambda: None), (False, self.fail)):
+            result = launcher.open_window(url, app_mode=app, browser_finder=finder, popen=start,
+                                          webbrowser_open=fallback)
+            self.assertTrue(result["opened"])
+            fallback.assert_called_once_with(url)
+            fallback.reset_mock()
+
+    def test_web_compatibility_and_windowless_errors(self):
+        with patch("memhub.web.serve", return_value=None) as serve:
+            for flags in ([], ["--open"], ["--app"]):
+                self.assertEqual(cli.main(["--root", str(self.root), "web", *flags]), 0)
+                hub, port = serve.call_args.args
+                self.assertEqual(port, 0)
+                self.assertEqual(hub.db.path.exists(), "--app" in flags)
+                self.assertEqual(serve.call_args.kwargs,
+                                 {"open_browser": "--open" in flags, "app_mode": "--app" in flags})
+        with patch("memhub.launcher.ctypes.windll.user32.MessageBoxW") as popup:
+            launcher.notify_error("标题", "消息")
+            popup.assert_not_called()
+            with patch("sys.stderr", None):
+                self.assertEqual(cli.main(["--root", str(self.root), "web", "--port", "-1"]), 2)
+            popup.assert_called_once()
+
+    def test_web_rejects_old_and_future_schema_without_writing(self):
+        hub = Service(self.root)
+        for version, code in ((2, "NOT_FOUND"), (99, "INVALID_ARGUMENT")):
+            with self.subTest(version=version):
+                with hub.db.write() as conn:
+                    conn.execute(f"PRAGMA user_version={version}")
+                with patch.object(hub.db, "write", side_effect=AssertionError), self.assertRaises(HubError) as exc:
+                    with web.make_server(hub):
+                        self.fail("不兼容的数据库不能启动管理台")
+                self.assertEqual(exc.exception.code, code)
+                if version == 2:
+                    self.assertIn("init", str(exc.exception))
+                with hub.db.read() as conn:
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], version)
+
+    def test_web_startup_requires_initialized_database(self):
+        hub = Service(self.root, initialize=False)
+        with patch("memhub.db.sqlite3.connect", wraps=sqlite3.connect) as connect:
+            for empty_file in (False, True):
+                if empty_file:
+                    hub.db.directory.mkdir()
+                    hub.db.path.touch()
+                with self.assertRaises(HubError) as exc:
+                    with web.make_server(hub):
+                        self.fail("未初始化数据库不能启动服务")
+                self.assertEqual(exc.exception.code, "NOT_FOUND")
+                self.assertEqual(hub.db.path.exists(), empty_file)
+            self.assertTrue(connect.called)
+            for call in connect.call_args_list:
+                self.assertEqual(call.args[0], hub.db.path.as_uri() + "?mode=ro")
+                self.assertTrue(call.kwargs["uri"])
+
+
+class PlatformTests(IsolatedCLI):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.root / "integrations"
+        self.registry = self.directory / "platforms.json"
+
+    def test_lock_free_read_and_previews(self):
+        with patch("memhub.platforms.file_lock", side_effect=AssertionError):
+            cards = platforms.list_platforms(self.root)
+            self.assertFalse(self.directory.exists())
+            self.assertEqual([c["id"] for c in cards], ["antigravity", "codex", "dsh", "workbuddy"])
+            self.assertEqual([c["category"] for c in cards], ["builtin"] * 2 + ["reserved"] * 2)
+            for card in cards:
+                self.assertTrue(card["builtin"])
+                self.assertFalse(card["customized"])
+                self.assertFalse(card["exported"]["exists"])
+                self.assertEqual(tuple(card["previews"]), platforms.FORMATS)
+            self.directory.mkdir()
+            self.registry.write_text('{"overrides":{"dsh":{"agent":"other"}}}', encoding="utf-8")
+            before = self.registry.stat()
+            dsh = platforms.list_platforms(self.root)[2]
+            self.assertEqual(dsh["agent"], "other")
+            self.assertTrue(dsh["customized"])
+            self.assertEqual(list(self.directory.iterdir()), [self.registry])
+            self.assertEqual(self.registry.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_templates_and_literal_powershell(self):
+        root = self.root / "中文 '‘’‚‛ $x"
+        agent = "a'b‘c’d‚e‛f;$x"
+        card = platforms.save_platform(dict(id="demo", name="示例", server_name="other",
+                                            agent=agent, format="cli"), root=root)
+        previews = card["previews"]
+        json_server = json.loads(previews["mcp_json"])["mcpServers"]["other"]
+        toml_server = tomllib.loads(previews["mcp_toml"])["mcp_servers"]["other"]
+        self.assertEqual(json_server, toml_server)
+        self.assertEqual(json_server["command"], PYTHON.drive.lower() + str(PYTHON)[2:])
+        args = json_server["args"]
+        self.assertEqual(args[:5], [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:]])
+        self.assertEqual(args[5], "--root")
+        self.assertEqual(Path(args[6]), root)
+        self.assertEqual(args[7:], ["mcp", "--agent", agent])
+        ps = previews["cli"]
+        self.assertIn("a''b‘‘c’’d‚‚e‛‛f;$x", ps)
+        for command in ("record", "handoff", "sync", "recall"):
+            cmd, = [s for s in ps.splitlines() if f" {command} " in s]
+            self.assertEqual(cmd.startswith("# "), command != "recall")
+            self.assertIn("& $py -B -u -X utf8 $hub --root ", cmd)
+        result = platforms.export_platform("demo", root=root)
+        path = Path(result["path"])
+        self.assertEqual(path, root / "integrations/demo.ps1")
+        self.assertTrue(path.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(path.read_text("utf-8-sig"), ps)
+        # 由本机 PowerShell 解析字面量，不执行模板中的 MemHub 命令。
+        actual = self.powershell("""
+            $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+            $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:TEST_PS,
+                [ref]$null, [ref]$null)
+            $s = $ast.EndBlock.Statements
+            @($s.Count, $s[2].Right.Expression.Value, $s[3].PipelineElements[0].CommandElements[7].Value) |
+                ConvertTo-Json
+        """, TEST_PS=str(path))
+        self.assertEqual(actual[:2], [4, agent])
+        self.assertEqual(Path(actual[2]), root)
+        self.assertTrue(platforms.list_platforms(root)[-1]["exported"]["exists"])
+        override = platforms.export_platform("demo", root=root, fmt="mcp_toml")
+        self.assertEqual(Path(override["path"]).read_text("utf-8"), previews["mcp_toml"])
+        card = platforms.list_platforms(root)[-1]
+        self.assertEqual(card["exported_formats"], {"mcp_json": False, "mcp_toml": True, "cli": True})
+        self.assertEqual(card["exported"]["format"], "cli")
+
+    def test_differences_reset_and_delete(self):
+        platforms.save_platform(dict(id="codex", format="cli"), root=self.root)
+        platforms.save_platform(dict(id="dsh", name="预留"), root=self.root)
+        platforms.save_platform(dict(id="local", name="本机"), root=self.root)
+        card = platforms.save_platform(dict(id="local", notes="说明"), root=self.root)
+        self.assertFalse(card["builtin"])
+        self.assertEqual((card["name"], card["agent"], card["category"]), ("本机", "local", "custom"))
+        data = json.loads(self.registry.read_text("utf-8"))
+        self.assertEqual(data["overrides"], {"codex": {"format": "cli"}, "dsh": {"name": "预留"}})
+        local, = data["custom"]
+        self.assertEqual(local["notes"], "说明")
+        self.assertFalse({"previews", "builtin", "customized", "exported"} & local.keys())
+        for func, key in ((platforms.delete_platform, "dsh"), (platforms.reset_platform, "local"),
+                          (platforms.reset_platform, "antigravity")):
+            with self.assertRaises(HubError):
+                func(key, root=self.root)
+        for key in ("codex", "dsh"):
+            self.assertFalse(platforms.reset_platform(key, root=self.root)["customized"])
+        platforms.delete_platform("local", root=self.root)
+        self.assertEqual(json.loads(self.registry.read_text("utf-8")), {"overrides": {}, "custom": []})
+        with self.assertRaises(HubError) as exc:
+            platforms.export_platform("local", root=self.root)
+        self.assertEqual(exc.exception.code, "NOT_FOUND")
+
+    def test_reserved_and_invalid_fields(self):
+        for key in (*platforms.RESERVED_NAMES, "../x", "UPPER", "-bad", "a" * 49, "", "a.b"):
+            with self.subTest(key=key), self.assertRaises(HubError):
+                platforms.save_platform(dict(id=key, name="测试"), root=self.root)
+        for agent in ("", "-x", "a b", " a", "a\x7f", "a\nb", "\0", "a" * 65):
+            with self.subTest(agent=agent), self.assertRaises(HubError):
+                platforms.save_platform(dict(id="codex", agent=agent), root=self.root)
+        for item in (dict(name=""), dict(name="a\nb"), dict(format="yaml"),
+                     dict(server_name="a.b"), dict(notes="a" * 501)):
+            with self.assertRaises(HubError):
+                platforms.save_platform(dict(id="dsh", **item), root=self.root)
+        self.assertFalse(self.registry.exists())
+
+    def test_cli_legacy_and_selected_platforms(self):
+        for key in ("antigravity", "codex"):
+            platforms.save_platform(dict(id=key, format="cli", agent="changed", server_name="alt"),
+                                    root=self.root)
+        platforms.save_platform(dict(id="demo", name="示例"), root=self.root)
+        result = self.run_cli("config", "generate")
+        ag, codex = map(Path, result["files"])
+        self.assertEqual([ag.name, codex.name], ["antigravity.json", "codex.toml"])
+        for key, config in (("antigravity", json.loads(ag.read_text("utf-8"))["mcpServers"]),
+                            ("codex", tomllib.loads(codex.read_text("utf-8"))["mcp_servers"])):
+            self.assertEqual(config, {"memhub": {
+                "command": PYTHON.drive.lower() + str(PYTHON)[2:],
+                "args": [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:], "mcp", "--agent", key]}})
+        result = self.run_cli("config", "generate", "--platform", "codex", "--platform", "demo")
+        ps, demo = map(Path, result["files"])
+        self.assertEqual([ps.name, demo.name], ["codex.ps1", "demo.json"])
+        self.assertIn("'changed'", ps.read_text("utf-8-sig"))
+        self.assertIn("--root", demo.read_text("utf-8"))
+        result = self.run_cli("config", "generate", "--all")
+        self.assertCountEqual([Path(f).name for f in result["files"]],
+                              ["antigravity.ps1", "codex.ps1", "dsh.json", "workbuddy.json", "demo.json"])
+        self.run_cli("config", "generate", "--platform", "demo", "--all", error="INVALID_ARGUMENT")
+        self.assertFalse((self.root / "data").exists())
+
+    def test_concurrent_writes_and_failed_replace(self):
+        def write(i):
+            platforms.save_platform(dict(id=f"demo{i}", name=f"平台{i}"), root=self.root)
+            platforms.export_platform("codex", root=self.root)
+            return len(platforms.list_platforms(self.root))
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            counts = list(pool.map(write, range(8)))
+        self.assertEqual(max(counts), 12)
+        data = json.loads(self.registry.read_text("utf-8"))
+        self.assertEqual({p["id"] for p in data["custom"]}, {f"demo{i}" for i in range(8)})
+        toml = self.directory / "codex.toml"
+        self.assertEqual(toml.read_text("utf-8"),
+                         platforms.list_platforms(self.root)[1]["previews"]["mcp_toml"])
+        with patch("memhub.platforms.os.replace", side_effect=OSError):
+            with self.assertRaises(OSError):
+                platforms.delete_platform("demo0", root=self.root)
+        self.assertEqual(json.loads(self.registry.read_text("utf-8")), data)
+        self.assertTrue((self.directory / ".platforms.lock").exists())
+        self.assertFalse(list(self.directory.glob("*.tmp")))
+
+
+class WebCase(HubCase):
+    def start(self, **options):
+        self.server, self.thread = start_server(self, **options)
+        self.origin = "http://" + urlsplit(self.server.url).netloc
+        status, headers, _ = request(self.server.url)
+        self.assertEqual(status, 303)
+        self.auth = {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+        overview = self.api("/api/overview")
+        self.assertEqual(overview["csrf_token"], self.server.csrf_token)
+        self.assertEqual(overview["app_mode"], options.get("auto_exit", False))
+        self.write_headers = {**self.auth, "Origin": self.origin, "X-MemHub-CSRF": overview["csrf_token"],
+                              "Content-Type": "application/json"}
+
+    def api(self, path, payload=None, *, method=None, status=200):
+        method = method or ("GET" if payload is None else "POST")
+        auth = self.auth if method == "GET" else self.write_headers
+        body = None if payload is None else json.dumps(payload).encode()
+        actual, headers, raw = request(self.server.url, target=path, method=method, headers=auth, body=body)
+        self.assertEqual(actual, status, (path, raw[:300]))
+        self.assertEqual(headers.get_content_type(), "application/json")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        result = json.loads(raw)
+        self.assertIs(result["ok"], status == 200)
+        if result["ok"]:
+            return result["data"]
+        error = result["error"]
+        self.assertTrue(error["code"])
+        self.assertTrue(error["message"])
+        self.assertIs(type(error["retryable"]), bool)
+        return error
+
+
+class WebSecurityTests(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_cookie_isolation_and_no_token_auth_for_api(self):
+        other, _ = start_server(self)
+        status, headers, _ = request(other.url)
+        self.assertEqual(status, 303)
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        self.assertNotEqual(self.server.cookie_name, other.cookie_name)
+        self.assertNotEqual(self.server.session_token, other.session_token)
+        self.assertNotEqual(self.server.csrf_token, other.csrf_token)
+        path = "/api/overview"
+        for server, foreign in ((self.server, cookie), (other, self.auth["Cookie"])):
+            with self.subTest(server=server.server_port):
+                for bad in ({}, {"Cookie": foreign}, {"Cookie": f"{server.cookie_name}=wrong"},
+                            {"X-MemHub-Token": server.token}):
+                    self.assertEqual(request(server.url, target=path, headers=bad)[0], 403)
+                self.assertEqual(request(server.url, target=path + "?token=" + server.token)[0], 403)
+                both = {"Cookie": cookie + "; " + self.auth["Cookie"]}
+                status, _, body = request(server.url, target=path, headers=both)
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["data"]["csrf_token"], server.csrf_token)
+
+    def test_unique_headers_and_same_origin(self):
+        host = urlsplit(self.server.url).netloc
+        for method, path in (("GET", "/api/overview"), ("POST", "/api/sync"),
+                             ("DELETE", "/api/platforms/demo")):
+            # 鉴权在读取正文前完成，避免 Windows 端对已拒绝的请求继续发送正文。
+            headers = {"Host": host, **self.write_headers, "Content-Length": "0"}
+            changes = {"Host": (None, "localhost:1234", host),
+                       "Origin": ("null", "https://other.invalid", self.origin),
+                       "Cookie": (None, self.server.cookie_name + "=bad", self.auth["Cookie"],
+                                  self.auth["Cookie"] + "; " + self.auth["Cookie"])}
+            if method != "GET":
+                changes["Origin"] += (None,)
+                changes["X-MemHub-CSRF"] = (None, "bad", self.server.csrf_token)
+            for key, values in changes.items():
+                for value in values:
+                    with self.subTest(method=method, key=key, value=value):
+                        pairs = [(k, v) for k, v in headers.items() if k != key]
+                        if value is not None:
+                            pairs.append((key, value))
+                        if value == headers[key]:
+                            pairs.append((key.lower(), value))
+                        status, _, _ = request(self.server.url, target=path, method=method, headers=pairs)
+                        self.assertEqual(status, 403)
+
+    def test_body_framing_and_json_validation(self):
+        auth = [("Host", urlsplit(self.server.url).netloc),
+                *((k, v) for k, v in self.write_headers.items() if k != "Content-Type")]
+        ct, size = ("Content-Type", "application/json"), ("Content-Length", "2")
+        for status, extra in (
+            (411, [ct]), (400, [ct, size, size]), (400, [ct, ("Content-Length", "-1")]),
+            (400, [ct, ("Content-Length", "+2")]), (400, [ct, size, ("Transfer-Encoding", "chunked")]),
+            (413, [ct, ("Content-Length", "65537")]), (415, [size]),
+            (415, [("Content-Type", "text/plain"), size]), (400, [ct, ct, size]),
+        ):
+            with self.subTest(extra=extra):
+                actual, _, _ = request(self.server.url, target="/api/sync", method="POST",
+                                       headers=auth + extra)
+                self.assertEqual(actual, status)
+        for body in (b"{", b"\xff", b"null", b"[]", b'{"check":NaN}', b'{"check":true,"check":true}'):
+            with self.subTest(body=body):
+                status, _, _ = request(self.server.url, target="/api/sync", method="POST",
+                                       headers=self.write_headers, body=body)
+                self.assertEqual(status, 400)
+        for payload in ({}, {"check": "false"}, {"check": 1}, {"check": None}):
+            self.api("/api/sync", payload, status=400)
+        body = b'{"check":true}'.ljust(65536)
+        status, _, _ = request(self.server.url, target="/api/sync", method="POST",
+                               headers=self.write_headers, body=body)
+        self.assertEqual(status, 200)
+
+    def test_method_allow_and_no_memory_writes(self):
+        for path, method, allow in (("/api/overview", "POST", "GET"), ("/api/sync", "GET", "POST"),
+                                    ("/api/memories", "DELETE", "GET"), ("/", "PUT", "GET"),
+                                    ("/api/platforms/demo", "PATCH", "DELETE"),
+                                    ("/api/platforms", "PROPFIND", "GET, POST")):
+            with self.subTest(path=path, method=method):
+                status, headers, _ = request(self.server.url, target=path, method=method,
+                                             headers=self.write_headers, body=b"")
+                self.assertEqual((status, headers["Allow"]), (405, allow))
+        for route in ("record", "supersede", "handoff", "delete", "memories/" + "0" * 32):
+            self.api("/api/" + route, method="POST", status=404)
+        self.assertEqual(self.hub.verify()["versions"], 0)
+
+    def test_query_and_error_contracts(self):
+        for query in ("limit=0", "limit=101", "limit=abc", "kind=unknown", "include_expired=true",
+                      "query=%FF", "scope=a&scope=b", "query=" + "x" * 513):
+            self.api("/api/memories?" + query, status=400)
+        for code, status in (("INVALID_ARGUMENT", 400), ("NOT_FOUND", 404),
+                             ("INVALID_MD", 422), ("MD_CONFLICT", 409), ("VERSION_CONFLICT", 409),
+                             ("SLOT_CONFLICT", 409), ("IDEMPOTENCY_CONFLICT", 409), ("SYNC_PENDING", 409),
+                             ("LOCK_TIMEOUT", 503), ("DB_BUSY", 503)):
+            with self.subTest(code=code), patch.object(self.hub, "sync", side_effect=HubError(code, "测试")):
+                error = self.api("/api/sync", {"check": True}, status=status)
+                self.assertEqual(error["code"], code)
+                if status == 503:
+                    self.assertTrue(error["retryable"])
+        with patch.object(self.hub, "sync", side_effect=RuntimeError("内部详情")):
+            error = self.api("/api/sync", {"check": True}, status=500)
+            self.assertNotIn("内部详情", str(error))
+            self.assertNotIn("Traceback", str(error))
+
+
+class WebDataTests(WebCase):
+    def test_all_gets_readonly_search_history_and_paths(self):
+        scope = '项目 "甲" & 乙'
+        title = "<script>alert('x')</script>"
+        body = '<img src=x onerror="alert(1)">'
+        first = self.hub.record(scope, "fact", title, "旧正文")
+        mid = first["mid"]
+        path, = (self.root / "views").glob(f"*/*/{mid}.md")
+        path.write_bytes(path.read_bytes().replace("旧正文".encode(), b"human"))
+        latest = self.hub.supersede(mid, first["vid"], body="新正文\n" + body, reason=title)
+        self.assertEqual(latest["sync_status"], "pending")
+        self.hub.record(scope, "pitfall", "类型排除", "新正文")
+        self.hub.record("其他", "fact", "作用域排除", "新正文")
+        self.hub.record(scope, "fact", "关键词排除", "苹果")
+        self.start()
+
+        def snapshot():
+            return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in self.root.rglob("*")}
+
+        before = snapshot()
+        query = urlencode(dict(scope=scope, kind="fact", query="新正文"))
+        with patch("memhub.db.sqlite3.connect", wraps=sqlite3.connect) as connect, \
+                patch("memhub.platforms.file_lock", side_effect=AssertionError):
+            summary = self.api("/api/overview")
+            result = self.api("/api/memories?" + query)
+            history = self.api(f"/api/memories/{mid}/timeline")
+            with patch.object(Path, "open", side_effect=AssertionError("禁止读取磁盘视图")):
+                conflicts = self.api("/api/conflicts")
+            self.assertEqual(connect.call_count, 4)
+            for call in connect.call_args_list:
+                self.assertTrue(call.kwargs["uri"])
+                self.assertEqual(call.args[0], self.hub.db.path.as_uri() + "?mode=ro")
+            self.assertEqual(len(self.api("/api/platforms")["items"]), 4)
+            self.assertEqual(request(self.server.url, target="/api/lifecycle", headers=self.auth)[0], 204)
+            self.assertEqual(connect.call_count, 4)
+        self.assertEqual(snapshot(), before)
+        self.assertFalse((self.root / "integrations").exists())
+        self.assertEqual((summary["memories"], summary["versions"]), (4, 5))
+        self.assertEqual((summary["conflicts"], summary["pending"]), (1, 1))
+        self.assertEqual(summary["kinds"]["fact"], 3)
+        self.assertIn({"scope": scope, "count": 3}, summary["scopes"])
+        self.assertEqual(Path(summary["views_dir"]), self.root / "views")
+        self.assertEqual(conflicts["pending"][0]["mid"], mid)
+        self.assertEqual(result["total_matched"], 1)
+        item, = result["items"]
+        self.assertEqual((item["mid"], item["title"], item["body"]), (mid, title, "新正文\n" + body))
+        new, old = history["items"]
+        for version in (item, new, old):
+            self.assertEqual(Path(version["md_abs_path"]), path)
+            self.assertEqual(self.root / "views" / version["md_rel_path"], path)
+        self.assertIn(f"--- v{first['vid']}\n+++ v{latest['vid']}", new["diff"])
+        self.assertIn("-旧正文\n+新正文", new["diff"])
+        self.assertEqual(old["diff"], "")
+        with self.hub.db.read() as conn:
+            conn.execute("PRAGMA query_only=OFF")
+            with self.assertRaises(sqlite3.OperationalError) as denied:
+                conn.execute("DELETE FROM request_log WHERE 0")
+            self.assertEqual(denied.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY)
+        self.assertEqual(self.hub.verify()["versions"], 5)
+
+    def test_scope_sentinel_and_unpacked_body(self):
+        body = "完整" * 13000
+        self.hub.record("__all__", "fact", "关键词", body, sync=False, expires_at="2000-01-01T00:00:00Z")
+        self.hub.record("其他", "fact", "关键词", "其他", sync=False)
+        self.start()
+        path = "/api/memories?scope=__all__&" + urlencode({"query": "关键词"})
+        self.assertEqual(self.api(path)["items"], [])
+        item, = self.api(path + "&include_expired=1")["items"]
+        self.assertEqual(item["body"], body)
+        self.assertEqual(self.api("/api/memories?limit=1&include_expired=1")["total_matched"], 2)
+
+    def make_conflict(self):
+        first = self.hub.record("工程", "fact", "标题", "original")
+        mid = first["mid"]
+        path, = (self.root / "views").glob(f"*/*/{mid}.md")
+        file = path.read_bytes().replace(b"original", b"file")
+        path.write_bytes(file)
+        latest = self.hub.supersede(mid, first["vid"], body="db", sync=False)
+        preview = self.api("/api/sync", {"check": True})
+        self.assertEqual((preview["new_conflicts"], preview["conflicts"]), (1, 0))
+        self.assertEqual(self.api("/api/conflicts")["items"], [])
+        self.assertEqual(path.read_bytes(), file)
+        report = self.api("/api/sync", {"check": False})
+        self.assertEqual(report["conflicts"], 1)
+        self.assertEqual(report["errors"], [])
+        item, = self.api("/api/conflicts")["items"]
+        self.assertEqual(item["memory"]["mid"], mid)
+        self.assertEqual(item["base_vid"], first["vid"])
+        self.assertEqual(item["conflict"]["db_vid"], latest["vid"])
+        self.assertEqual(item["current"]["body"], "db")
+        self.assertEqual(item["file_fields"]["body"], "file")
+        self.assertEqual(item["file_text"], file.decode())
+        self.assertFalse(item["db_advanced"])
+        self.assertTrue(item["can_use_file"])
+        self.assertIsNone(item["file_parse_error"])
+        self.assertIn("-db\n+file", item["diff"])
+        return item, path
+
+    def test_sync_preview_version_conflict_and_resolve(self):
+        self.start()
+        for use in ("file", "db"):
+            with self.subTest(use=use):
+                item, path = self.make_conflict()
+                mid = item["memory"]["mid"]
+                url = f"/api/conflicts/{item['id']}/resolve"
+                self.api(url, {"use": use}, status=400)
+                for bad in (0, -1, "1", True):
+                    self.api(url, {"use": use, "expected_vid": bad}, status=400)
+                old = item["current"]["vid"]
+                new = self.hub.supersede(mid, old, body="new", sync=False)
+                error = self.api(url, {"use": use, "expected_vid": old}, status=409)
+                self.assertEqual(error["code"], "VERSION_CONFLICT")
+                updated, = self.api("/api/conflicts")["items"]
+                self.assertTrue(updated["db_advanced"])
+                self.assertEqual(updated["current"]["vid"], new["vid"])
+                self.assertEqual(updated["conflict"]["db_vid"], old)
+                self.api(url, {"use": use, "expected_vid": new["vid"]})
+                self.assertEqual(self.api("/api/conflicts"), {"items": [], "pending": []})
+                expected = "file" if use == "file" else "new"
+                self.assertEqual(self.hub.timeline(mid=mid)["items"][0]["body"], expected)
+                self.assertIn(f"\n{expected}\n", path.read_text("utf-8"))
+
+    def test_invalid_snapshot_cannot_be_adopted(self):
+        self.start()
+        item, _ = self.make_conflict()
+        vid, cid = item["base_vid"], item["id"]
+        foreign = self.hub.record("工程", "fact", "其他记忆", "内容", sync=False)
+        forged = [(base, item["file_text"].replace(f"base={vid}", f"base={base}"))
+                  for base in (None, 0, foreign["vid"], 9999)]
+        for base, text in (*forged, (vid, "损坏"), (vid, "base64:/w=="), (vid, None), (vid, "")):
+            with self.subTest(base=base, text=text):
+                with self.hub.db.write() as conn:
+                    conn.execute("UPDATE md_conflict SET base_vid=?, file_text=? WHERE id=?",
+                                 (base, text, cid))
+                bad, = self.api("/api/conflicts")["items"]
+                self.assertFalse(bad["can_use_file"])
+                self.assertIsNone(bad["file_fields"])
+                self.assertTrue(bad["file_parse_error"])
+                self.assertEqual(bad["file_text"], text)
+                error = self.api(f"/api/conflicts/{cid}/resolve",
+                                 {"use": "file", "expected_vid": item["current"]["vid"]}, status=422)
+                self.assertEqual(error["code"], "INVALID_MD")
+        self.assertEqual(self.hub.verify()["versions"], 3)
+
+    def test_platform_actions_never_open_database(self):
+        self.start()
+        path = "/api/platforms"
+        with patch("memhub.db.sqlite3.connect", side_effect=AssertionError):
+            self.api(path, {"id": "demo", "name": "示例"})
+            self.assertEqual(self.api(path)["items"][-1]["id"], "demo")
+            self.api(path, {"id": "codex", "format": "cli"})
+            export = self.api(path + "/codex/export", {})
+            self.assertEqual(Path(export["path"]), self.root / "integrations/codex.ps1")
+            self.assertTrue(self.api(path)["items"][1]["exported"]["exists"])
+            result = self.api(path + "/demo/export", {"format": "mcp_toml"})
+            self.assertEqual(Path(result["path"]).suffix, ".toml")
+            self.api(path + "/codex/reset", {})
+            self.assertEqual(self.api(path)["items"][1]["format"], "mcp_toml")
+            self.api(path + "/codex", {}, method="DELETE", status=400)
+            self.api(path + "/demo", {}, method="DELETE")
+            self.assertEqual(len(self.api(path)["items"]), 4)
+            self.api(path + "/demo/export", {}, status=404)
+
+
+class LifecycleTests(WebCase):
+    def test_start_server_propagates_failure_before_polling(self):
+        with patch.object(web._Server, "serve_forever", side_effect=RuntimeError("启动失败")), \
+                patch.object(web._Server, "shutdown") as shutdown:
+            with self.assertRaisesRegex(RuntimeError, "启动失败"):
+                start_server(self)
+            shutdown.assert_not_called()
+
+    def stream(self):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=3)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/lifecycle", headers=self.auth)
+        response = self.enterContext(conn.getresponse())
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+        self.assertTrue(response.readline().startswith(b":"))
+        self.assertEqual(response.readline(), b"\n")
+        return response
+
+    def clients(self, count):
+        with self.server.condition:
+            self.assertTrue(self.server.condition.wait_for(lambda: self.server.active_clients == count,
+                                                          timeout=2))
+
+    def stopped(self):
+        self.assertTrue(self.server.stop_event.wait(3))
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+        self.assertTrue(self.server.stopping)
+        self.assertEqual((self.server.active_clients, self.server.active_writes), (0, 0))
+
+    def test_refresh_during_grace_then_close(self):
+        self.start(auto_exit=True, idle_grace=0.4, startup_timeout=5)
+        status, _, page = request(self.server.url, target="/", headers=self.auth)
+        self.assertEqual(status, 200)
+        self.assertIn(b'data-app-mode="true"', page)
+        self.stream().close()
+        self.clients(0)
+        refreshed = self.stream()
+        self.clients(1)
+        self.assertFalse(self.server.stop_event.wait(0.6))
+        refreshed.close()
+        self.stopped()
+
+    def test_only_last_client_triggers_exit(self):
+        self.start(auto_exit=True, idle_grace=0.1, startup_timeout=5)
+        first, second = self.stream(), self.stream()
+        self.clients(2)
+        first.close()
+        self.clients(1)
+        self.assertFalse(self.server.stop_event.wait(0.3))
+        second.close()
+        self.stopped()
+
+    def test_startup_timeout_without_client(self):
+        self.start(auto_exit=True, startup_timeout=0.6)
+        self.stopped()
+
+    def test_active_write_delays_exit(self):
+        self.start(auto_exit=True, idle_grace=0.1, startup_timeout=5)
+        self.hold_write(self.stream())
+
+    def test_startup_timeout_waits_for_write(self):
+        self.start(auto_exit=True, startup_timeout=0.6)
+        self.hold_write()
+
+    def hold_write(self, client=None):
+        entered, release = threading.Event(), threading.Event()
+        sync = self.hub.sync
+
+        def slow_sync(**options):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return sync(**options)
+
+        with patch.object(self.hub, "sync", side_effect=slow_sync), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.api, "/api/sync", {"check": False})
+            try:
+                self.assertTrue(entered.wait(2))
+                if client is not None:
+                    client.close()
+                    self.clients(0)
+                self.assertEqual(self.server.active_writes, 1)
+                self.assertFalse(self.server.stop_event.wait(0.3 if client is not None else 0.8))
+            finally:
+                release.set()
+            self.assertFalse(future.result(timeout=3)["check"])
+        self.stopped()
+
+    def test_stopping_rejects_writes(self):
+        self.start()
+        with self.server.condition:
+            self.server.stopping = True
+        with patch.object(self.hub, "sync") as sync:
+            self.api("/api/sync", method="POST", status=503)
+            sync.assert_not_called()
+        self.api("/api/platforms/demo", method="DELETE", status=503)
+        self.assertEqual(self.server.active_writes, 0)
+        self.assertFalse((self.root / "integrations").exists())
+
+    def test_serve_opener_modes(self):
+        for browser, app in ((False, False), (True, False), (False, True)):
+            opener = Mock(return_value={"opened": True})
+            with self.subTest(browser=browser, app=app), patch("sys.stdout", None), \
+                    patch("http.server.ThreadingHTTPServer.serve_forever"):
+                web.serve(self.hub, open_browser=browser, app_mode=app, opener=opener)
+                if browser or app:
+                    opener.assert_called_once()
+                    self.assertEqual(urlsplit(opener.call_args.args[0]).hostname, "127.0.0.1")
+                    self.assertEqual(opener.call_args.kwargs, {"app_mode": app})
+                else:
+                    opener.assert_not_called()

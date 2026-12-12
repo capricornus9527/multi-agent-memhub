@@ -1,19 +1,16 @@
-"""CLI 和本机只读审阅页在独立数据根目录进行端到端检查。"""
+"""CLI 和管理台入口在独立数据根目录进行端到端检查。"""
 
-import html
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import signal
-import sqlite3
 import subprocess
 import threading
 import tomllib
-from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from memhub.service import Service
 from memhub.web import make_server
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
@@ -107,15 +104,56 @@ class CLITests(HubCase):
         self.assertEqual(json.loads(proc.stderr)["error"]["code"], "INVALID_ARGUMENT")
 
 
-def request(url, *, method="GET", target=None, headers=None):
+def request(url, *, method="GET", target=None, headers=None, body=None):
     parts = urlsplit(url)
     conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
     try:
-        conn.request(method, target or "/?" + parts.query, headers=headers or {})
-        response = conn.getresponse()
-        return response.status, response.headers, response.read().decode("utf-8")
+        target = target or "/?" + parts.query
+        if isinstance(headers, list):
+            # 手动发头，保留重复项、缺失项及原始 Content-Length。
+            conn.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.endheaders(body)
+        else:
+            conn.request(method, target, body=body, headers=headers or {})
+        with conn.getresponse() as response:
+            return response.status, response.headers, response.read()
     finally:
         conn.close()
+
+
+def start_server(case, **options):
+    httpd = case.enterContext(make_server(case.hub, **options))
+    ready = threading.Event()
+    errors = []
+    # 首次轮询后才可安全调用 shutdown；初始化异常时循环根本没有开始。
+    httpd.service_actions = ready.set
+
+    def run():
+        try:
+            httpd.serve_forever(0.02)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            ready.set()
+
+    def stop():
+        if thread.is_alive():
+            httpd.shutdown()
+        thread.join(2)
+        case.assertFalse(thread.is_alive(), "管理台线程没有退出")
+        if errors:
+            raise errors[0]
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    case.assertTrue(ready.wait(5), "管理台启动超时")
+    if errors:
+        raise errors[0]
+    case.assertTrue(thread.is_alive(), "管理台在就绪前退出")
+    case.addCleanup(stop)
+    return httpd, thread
 
 
 class WebTests(HubCase):
@@ -139,7 +177,12 @@ class WebTests(HubCase):
                 self.assertEqual((parts.scheme, parts.hostname, parts.path), ("http", "127.0.0.1", "/"))
                 self.assertGreater(parts.port, 0)
                 token, = parse_qs(parts.query)["token"]
-                self.assertEqual(request(url)[0], 200)
+                status, headers, _ = request(url)
+                self.assertEqual((status, headers["Location"]), (303, "/"))
+                cookie = headers["Set-Cookie"].split(";", 1)[0]
+                status, _, page = request(url, target="/", headers={"Cookie": cookie})
+                self.assertEqual(status, 200)
+                self.assertIn(b'data-app-mode="false"', page)
                 with make_server(self.hub) as other:
                     self.assertNotEqual(token, other.token)
                     self.assertEqual(other.server_address[0], "127.0.0.1")
@@ -148,78 +191,55 @@ class WebTests(HubCase):
                 if proc.poll() is None:
                     os.kill(pid, signal.SIGTERM)
                 proc.wait(timeout=5)
+            self.assertNotIn(token, proc.stderr.read())
 
-    def server(self):
-        httpd = self.enterContext(make_server(Service(self.root, initialize=False)))
-        thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(httpd.shutdown)
-        return httpd.url
-
-    def test_auth_host_origin_and_no_write_routes(self):
-        url = self.server()
+    def test_launch_cookie_and_offline_page(self):
+        server, _ = start_server(self)
+        self.assertEqual(len({server.token, server.session_token, server.csrf_token}), 3)
+        self.assertEqual(server.cookie_name, f"memhub_session_{server.server_port}")
         for options in (
             {"target": "/"}, {"target": "/?token=wrong"}, {"target": "/?token=%E8%AF%95"},
             {"headers": {"Host": "localhost:1234"}}, {"headers": {"Origin": "null"}},
             {"headers": {"Origin": "http://attacker.invalid"}},
         ):
             with self.subTest(options=options):
-                self.assertEqual(request(url, **options)[0], 403)
-        self.assertEqual(request(url + "&token=second")[0], 400)
-        self.assertEqual(request(url + "&query=%FF")[0], 400)
-        self.assertEqual(request(url, target="/record?" + urlsplit(url).query)[0], 400)
-        for method in ("POST", "PUT", "PATCH", "DELETE"):
-            self.assertIn(request(url, method=method)[0], (405, 501))
-        self.assertEqual(self.hub.verify()["versions"], 0)
+                self.assertEqual(request(server.url, **options)[0], 403)
+        self.assertEqual(request(server.url + "&token=second")[0], 400)
+        self.assertEqual(request(server.url + "&query=%FF")[0], 400)
 
-    def test_search_diff_xss_and_readonly_handles(self):
-        scope = '项目 "甲" & 乙'
-        title = "<script>alert('x')</script>"
-        body = '<img src=x onerror="alert(1)">'
-        first = self.hub.record(scope, "fact", title, "旧正文")
-        mid = first["mid"]
-        path, = (self.root / "views").glob(f"*/*/{mid}.md")
-        path.write_bytes(path.read_bytes().replace("旧正文".encode(), b"human"))
-        latest = self.hub.supersede(mid, first["vid"], body="新正文\n" + body, reason=title)
-        self.assertEqual(latest["sync_status"], "pending")
-        self.hub.record(scope, "pitfall", "类型排除", "新正文")
-        self.hub.record("其他", "fact", "作用域排除", "新正文")
-        self.hub.record(scope, "fact", "关键词排除", "苹果")
-        url = self.server()
-        search = url + "&" + urlencode(dict(scope=scope, kind="fact", query="新正文"))
-        origin = "http://" + urlsplit(url).netloc
-        # 记录本次 HTTP 请求实际打开的全部连接，不模拟 SQL 或结果。
-        with patch("memhub.db.sqlite3.connect", wraps=sqlite3.connect) as connect:
-            status, headers, page = request(search, headers={"Origin": origin})
+        status, headers, _ = request(server.url)
+        self.assertEqual((status, headers["Location"]), (303, "/"))
+        cookie, *attributes = headers["Set-Cookie"].split("; ")
+        self.assertEqual(cookie, f"{server.cookie_name}={server.session_token}")
+        self.assertCountEqual(attributes, ["HttpOnly", "SameSite=Strict", "Path=/"])
+        self.hub.record("测试", "fact", "<script>恶意标题</script>", "私密正文", sync=False)
+        auth = {"Cookie": cookie}
+        status, headers, body = request(server.url, target="/", headers=auth)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get_content_type(), "text/html")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertCountEqual([s.strip() for s in headers["Content-Security-Policy"].split(";") if s],
+                              ["default-src 'self'", "script-src 'self'", "style-src 'self'",
+                               "img-src 'self' data:", "connect-src 'self'", "base-uri 'none'",
+                               "form-action 'self'", "frame-ancestors 'none'"])
+        page = body.decode("utf-8")
+        ids = re.findall(r'\bid="([^"]+)"', page)
+        self.assertEqual(len(ids), len(set(ids)), "导航目标与图标 ID 不能重复")
+        for value in (server.token, server.session_token, server.csrf_token, "恶意标题", "私密正文"):
+            self.assertNotIn(value, page)
+        self.assertNotRegex(page, r"(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|<style\b|(?:src|href)=.https?://")
+        for name in ("app.css", "app.js", "icon.ico"):
+            path = "/assets/" + name
+            self.assertIn(path, page)
+            status, headers, asset = request(server.url, target=path, headers=auth)
             self.assertEqual(status, 200)
-            self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
-            self.assertEqual(headers["Referrer-Policy"], "no-referrer")
-            self.assertEqual(headers["Cache-Control"], "no-store")
-            self.assertIn("冲突 1", page)
-            self.assertIn("待同步 1", page)
-            self.assertIn("md_conflict", page)
-            self.assertIn("md_outbox", page)
-            self.assertNotIn("排除", page)
-            self.assertNotIn("旧正文", page)
-            status, _, history = request(search + "&mid=" + mid)
-            self.assertEqual(status, 200)
-            self.assertIn("版本时间线", history)
-            self.assertIn(f"--- v{first['vid']}\n+++ v{latest['vid']}", history)
-            self.assertIn("-旧正文\n+新正文", history)
-            for text in (page, history):
-                for unsafe in (title, body, scope):
-                    self.assertNotIn(unsafe, text)
-                    self.assertIn(html.escape(unsafe), text)
-                self.assertNotIn("<script", text)
-                self.assertNotIn("<link", text)
-            self.assertGreaterEqual(connect.call_count, 2)
-            for call in connect.call_args_list:
-                self.assertTrue(call.kwargs["uri"])
-                self.assertEqual(call.args[0], self.hub.db.path.as_uri() + "?mode=ro")
-        with self.hub.db.read() as conn:
-            conn.execute("PRAGMA query_only=OFF")
-            with self.assertRaises(sqlite3.OperationalError) as denied:
-                conn.execute("DELETE FROM request_log WHERE 0")
-            self.assertEqual(denied.exception.sqlite_errorcode, sqlite3.SQLITE_READONLY)
-        self.assertEqual(self.hub.verify()["versions"], 5)
+            self.assertEqual(asset, (ROOT / "memhub/web_assets" / name).read_bytes())
+            if name == "app.js":
+                script = asset.decode("utf-8")
+                self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|\b(?:alert|confirm)\s*\(")
+                self.assertIn("/api/lifecycle", script)
+        for target in ("/assets/index.html", "/assets/other.js", "/assets/../web.py",
+                       "/assets/%2e%2e%2fweb.py", "/assets/app.js.bak"):
+            self.assertEqual(request(server.url, target=target, headers=auth)[0], 404)

@@ -110,7 +110,8 @@ def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, cloc
             JOIN memory m ON m.mid=v.mid WHERE {table} MATCH ? AND {filters}
             ORDER BY {bm25}, v.vid DESC LIMIT ?
         """
-        hits = conn.execute(sql, (match, *params, max(200, limit * 4)))
+        # 浏览需要两路完整的并集计数，召回仍只取有限候选。
+        hits = conn.execute(sql, (match, *params, -1 if limit is None else max(200, limit * 4)))
         for rank, (vid,) in enumerate(hits, start=1):
             scores[vid] += weight / (60 + rank)
     if variant == "weighted" and scores:
@@ -144,6 +145,60 @@ def _items(conn, scores, successors, limit):
                    is_superseded=vid in successors, superseded_by_vid=successors.get(vid))
         result.append(row)
     return result
+
+
+def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=False,
+           reference_time=None):
+    """在同一读快照中排序和计数，只为当前页读取完整正文。"""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        invalid("limit 必须是 1..100 的整数")
+    if type(include_expired) is not bool:
+        invalid("include_expired 必须是布尔值")
+    if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
+                              or any(k not in KINDS for k in kinds)):
+        invalid("kinds 必须是有效的类型列表")
+    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
+        invalid("query 最长 512 字且不能含有 NUL")
+    query = normalize("NFKC", query).strip()
+    clock = now() if reference_time is None else expiration(reference_time)
+    if not clock:
+        invalid("评测参考时间不能为空")
+
+    where, params = [], []
+    if not include_expired:
+        where.append("(v.expires_at IS NULL OR v.expires_at > ?)")
+        params.append(clock)
+    if scope is not None:
+        where.append("m.scope=?")
+        params.append(line(scope, "scope"))
+    if kinds:
+        where.append("m.kind IN (" + ",".join("?" for _ in kinds) + ")")
+        params.extend(kinds)
+    filters = " AND ".join(where) or "1"
+    if query:
+        terms, tri, identifiers, _ = _queries(query)
+        scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, None, clock)
+        total = len(scores)
+        top = sorted(scores, key=lambda vid: (scores[vid], vid), reverse=True)[:limit]
+    else:
+        rows = conn.execute(f"""
+            SELECT v.vid, count(*) OVER () FROM current_version v JOIN memory m USING(mid)
+            WHERE {filters} ORDER BY v.created_at DESC, v.vid DESC LIMIT ?
+        """, (*params, limit)).fetchall()
+        total = rows[0][1] if rows else 0
+        top = [row[0] for row in rows]
+
+    items = []
+    for row in conn.execute("""
+        SELECT m.mid, v.vid, v.rev, m.scope, m.kind, m.slot, v.title, v.body, v.tags_json,
+               v.importance, v.actor, v.reason, v.created_at, v.expires_at
+        FROM json_each(?) page JOIN version v ON v.vid=page.value JOIN memory m ON m.mid=v.mid
+        ORDER BY page.key
+    """, (json.dumps(top),)):
+        item = dict(row)
+        item["tags"] = json.loads(item.pop("tags_json"))
+        items.append(item)
+    return {"items": items, "total_matched": total}
 
 
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
