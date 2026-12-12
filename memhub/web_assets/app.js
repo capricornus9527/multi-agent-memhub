@@ -17,6 +17,12 @@ function el(tag, cls = '', text) {
   return node;
 }
 
+function option(label, value) {
+  const node = el('option', '', label);
+  node.value = value;
+  return node;
+}
+
 function icon(name) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -50,8 +56,7 @@ async function api(url, body, method = 'POST') {
   });
   const result = await response.json();
   if (!result.ok) {
-    const message = response.status === 403 ? '会话无效，请从启动地址重新打开管理台。' : result.error.message;
-    throw Object.assign(new Error(message), {status: response.status, code: result.error.code});
+    throw Object.assign(new Error(result.error.message), {status: response.status, code: result.error.code});
   }
   return result.data;
 }
@@ -82,6 +87,7 @@ function showDialog(title, content, label, action) {
   $('modalTitle').textContent = title;
   $('modalBody').replaceChildren(content);
   $('modalError').textContent = '';
+  $('submit').disabled = false;
   $('submit').textContent = label;
   $('modalForm').onsubmit = async event => {
     event.preventDefault();
@@ -103,7 +109,7 @@ function showDialog(title, content, label, action) {
 
 $('cancel').addEventListener('click', () => $('modal').close());
 $('modal').addEventListener('cancel', event => {
-  if ($('submit').disabled) event.preventDefault();
+  if ($('cancel').disabled) event.preventDefault();
 });
 
 function navigate(next) {
@@ -138,10 +144,17 @@ async function refresh() {
     const conflicts = state.conflicts + state.open_sync_conflicts;
     $('badge').hidden = !conflicts;
     $('badge').textContent = conflicts;
-    const scope = $('scope').value;
-    $('scope').replaceChildren(new Option('全部作用域', ''));
-    for (const s of state.scopes) $('scope').add(new Option(s.scope + ' · ' + s.count, s.scope));
+    const scope = $('scope').value, actor = $('actor').value;
+    $('scope').replaceChildren(option('全部作用域', ''));
+    for (const s of state.scopes) {
+      const entry = option(scopeLabel(s) + ' · ' + s.count, s.scope);
+      entry.title = '活跃 ' + s.active_count + (s.aliases.length ? ' · 别名 ' + s.aliases.join('、') : '');
+      $('scope').add(entry);
+    }
     if (state.scopes.some(s => s.scope === scope)) $('scope').value = scope;
+    $('actor').replaceChildren(option('全部来源', ''), ...state.actors.map(a => option(a, a)));
+    if (state.actors.includes(actor)) $('actor').value = actor;
+    $('mergeScope').disabled = state.scopes.length < 2 || !state.scopes.some(canMove);
     if (page === 'browse') return await search();
     if (page === 'sync') {
       const [md, cloud, conflicts] = await Promise.allSettled([
@@ -236,14 +249,95 @@ $('clear').addEventListener('click', () => {
   $('query').focus();
   search();
 });
-for (const key of ['scope', 'expired']) $(key).addEventListener('change', search);
+for (const key of ['scope', 'actor', 'status']) $(key).addEventListener('change', search);
+
+function scopeLabel(s) {
+  return s.display_name ? s.display_name + '（' + s.scope + '）' : s.scope;
+}
+
+function canMove(s) {
+  return s.count > 0 && s.scope !== 'global' && !s.scope.startsWith('domain:');
+}
+
+$('mergeScope').addEventListener('click', () => {
+  const fields = el('div', 'fields merge-fields');
+  function picker(label, scopes) {
+    const field = el('label', '', label);
+    const select = el('select');
+    select.add(option('请选择作用域', ''));
+    for (const s of scopes) select.add(option(scopeLabel(s), s.scope));
+    select.addEventListener('change', preflight);
+    field.append(select);
+    fields.append(field);
+    return select;
+  }
+  const sources = overview.scopes.filter(canMove);
+  const source = picker('迁出所有记忆', sources);
+  const target = picker('合并到', overview.scopes);
+  if (sources.some(s => s.scope === $('scope').value)) source.value = $('scope').value;
+  else if (sources.length === 1) source.value = sources[0].scope;
+  const report = el('div');
+  report.setAttribute('aria-live', 'polite');
+  fields.append(report);
+  let requestId = 0, approved;
+  async function preflight() {
+    const id = ++requestId;
+    approved = null;
+    $('submit').disabled = true;
+    $('modalError').textContent = '';
+    if (!source.value || !target.value || source.value === target.value) {
+      report.replaceChildren(el('small', '', '选择两个不同的作用域后自动预检。'));
+      return;
+    }
+    const pair = {source_scope: source.value, target_scope: target.value};
+    report.replaceChildren(el('small', '', '正在检查槽位和 Markdown 视图…'));
+    try {
+      const data = await api('/api/scopes/merge', {...pair, preview: true});
+      if (id !== requestId || !fields.isConnected || !$('modal').open) return;
+      report.replaceChildren();
+      if (!data.can_merge) {
+        for (const c of data.conflicts) {
+          const detail = c.code === 'SLOT_CONFLICT'
+            ? kinds[c.kind] + ' · 槽位「' + c.slot + '」已占用\n源 ' + c.source_mid + '\n目标 ' + c.target_mid
+            : c.message;
+          report.append(el('p', 'error', detail));
+        }
+        return;
+      }
+      const binding = target.value === 'global' || target.value.startsWith('domain:')
+        ? '清除原项目的本机绑定' : '更新本机映射';
+      report.append(el('p', 'warning', '将迁移 ' + data.move_count + ' 条记忆及其视图，' +
+        binding + '。原作用域将成为目标的别名。'));
+      approved = pair;
+      $('submit').disabled = false;
+    } catch (error) {
+      if (id !== requestId || !fields.isConnected || !$('modal').open) return;
+      report.replaceChildren();
+      failure(error, true);
+    }
+  }
+  showDialog('合并作用域', fields, '确认合并', async () => {
+    if (!approved) return false;
+    source.disabled = target.disabled = true;
+    try {
+      const result = await api('/api/scopes/merge', {...approved, preview: false});
+      $('scope').value = result.target_scope;
+      const pending = result.sync.errors.length || result.sync.pending || result.sync.new_conflicts;
+      toast(pending ? '作用域已合并，请检查 Markdown 同步。' : '已合并 ' + result.move_count + ' 条记忆', !!pending);
+      await refresh();
+    } finally {
+      source.disabled = target.disabled = false;
+    }
+  });
+  preflight();
+});
 
 async function search() {
   clearTimeout(timer);
   if (!overview || page !== 'browse') return;
   const id = ++searchId;
-  const params = new URLSearchParams({query: $('query').value, limit: 100,
-    include_expired: $('expired').checked ? 1 : 0});
+  const params = new URLSearchParams({query: $('query').value, limit: 100, status: $('status').value});
+  if ($('actor').value) params.set('actor', $('actor').value);
   if ($('scope').value) params.set('scope', $('scope').value);
   if (kind) params.set('kind', kind);
   try {
@@ -265,11 +359,12 @@ async function search() {
         if (fresh) return navigate('platforms');
         kind = $('query').value = $('scope').value = '';
         $('clear').hidden = true;
-        $('expired').checked = false;
+        $('actor').value = '';
+        $('status').value = 'active';
         renderKinds();
         search();
       };
-      return;
+      return true;
     }
     for (const item of items) {
       const tile = button('', () => read(item, true), 'tile');
@@ -277,13 +372,57 @@ async function search() {
       const meta = el('span', 'row');
       meta.append(pill(item.kind), el('small', 'ellipsis', item.scope),
                   el('time', 'push', date(item.created_at)));
-      tile.append(meta, el('strong', 'ellipsis', item.title), el('span', 'excerpt', item.body));
+      tile.append(meta, el('strong', 'ellipsis', item.title), el('span', 'excerpt', item.body), badges(item, true));
       $('list').append(tile);
     }
     read(items.find(item => item.mid === selected) || items[0]);
+    return true;
   } catch (error) {
     if (id === searchId) failure(error);
   }
+}
+
+function badges(item, compact = false) {
+  const row = el('span', 'row wrap badges');
+  if (item.pinned) row.append(el('span', 'pill handoff', '硬红线置顶'));
+  row.append(el('span', 'tag', item.visibility === 'private' ? '仅自用' : '公开'));
+  if (item.archived_at) row.append(el('span', 'pill pitfall', '已归档'));
+  const version = el('code', '', 'vuid ' + (compact ? item.vuid.slice(0, 8) : item.vuid));
+  version.title = item.vuid;
+  row.append(version);
+  return row;
+}
+
+function governance(item) {
+  const actions = el('div', 'row wrap govern');
+  const action = (label, route, body, message, cls = '') => button(label, async () => {
+    for (const control of actions.children) control.disabled = true;
+    try {
+      const result = await api('/api/memories/' + item.mid + '/' + route, body);
+      if (route === 'archive' && actions.isConnected) {
+        $('status').value = result.archived_at ? 'archived' :
+          item.expires_at && new Date(item.expires_at) <= new Date() ? 'with_expired' : 'active';
+      }
+      const pending = result.sync_status === 'pending';
+      toast(message + (pending ? '，Markdown 目录待刷新' : ''), pending);
+      await refresh();
+    } catch (error) {
+      failure(error);
+    } finally {
+      for (const control of actions.children) control.disabled = false;
+    }
+  }, cls);
+  const privateOnly = item.visibility === 'private';
+  actions.append(
+    action('打开 Markdown', 'open-md', {}, '已请求打开 Markdown', 'primary'),
+    action(item.pinned ? '取消置顶' : '置顶硬红线', 'pin', {pinned: !item.pinned},
+      item.pinned ? '已取消置顶' : '已置顶硬红线'),
+    action(privateOnly ? '切换公开' : '切换仅自用', 'visibility',
+      {visibility: privateOnly ? 'shareable' : 'private'}, privateOnly ? '已设为公开' : '已设为仅自用'),
+    action(item.archived_at ? '恢复' : '归档', 'archive', {archived: !item.archived_at},
+      item.archived_at ? '已恢复记忆' : '已归档记忆')
+  );
+  return actions;
 }
 
 async function read(item, jump = false) {
@@ -307,7 +446,9 @@ async function read(item, jump = false) {
   const title = el('h3', 'row');
   title.append(icon('history'), '版本时间线');
   history.append(title);
-  panel.replaceChildren(head, el('h2', '', item.title), meta, el('div', 'body', item.body), tags(item), history);
+  panel.replaceChildren(head, el('h2', '', item.title), meta, badges(item), governance(item),
+    el('p', 'hint', '仅自用限制对外出站。私有快照仍会备份，本机接入的云端模型也可能读取。'),
+    el('div', 'body', item.body), tags(item), history);
   panel.scrollTop = 0;
   if (jump && matchMedia('(max-width: 760px)').matches) panel.scrollIntoView();
   try {
@@ -322,6 +463,7 @@ async function read(item, jump = false) {
       summary.append('第 ' + version.rev + ' 版', el('small', '', version.actor),
                      el('small', '', date(version.created_at, true)));
       row.append(summary);
+      row.append(el('code', 'hint', 'vuid ' + version.vuid));
       if (version.reason) row.append(el('p', 'hint', version.reason));
       if (version.diff) row.append(diff(version.diff));
       else if (version.rev === 1) row.append(el('p', 'hint', '初始版本'), el('div', 'body', version.body));
@@ -350,7 +492,7 @@ function renderCloud(state) {
   const select = $('remoteDevice');
   const previous = select.value;
   select.replaceChildren();
-  for (const h of state.remote_heads) select.add(new Option('设备 ' + h.device_id.slice(0, 8), h.device_id));
+  for (const h of state.remote_heads) select.add(option('设备 ' + h.device_id.slice(0, 8), h.device_id));
   select.hidden = state.remote_heads.length < 2;
   if (state.remote_heads.some(h => h.device_id === previous)) select.value = previous;
   renderRemote();
@@ -458,7 +600,7 @@ function mergeCloud(item, submit) {
   if (item.entity_type === 'slot_collision') {
     primary = field('primary_mid', '保留为主记忆，另一条将归档', 'select', '');
     for (const [side, entry] of [['远端', item.remote], ['本地', item.local]]) {
-      primary.add(new Option(side + ' · ' + entry.title, entry.mid));
+      primary.add(option(side + ' · ' + entry.title, entry.mid));
     }
   }
   const title = field('title', '标题', 'input', item.remote.title);
@@ -646,7 +788,7 @@ function platformFields(item = {}) {
     input.name = key;
     if (max) input.maxLength = max;
     if (key === 'format') {
-      for (const [value, text] of Object.entries(formats)) input.add(new Option(text, value));
+      for (const [value, text] of Object.entries(formats)) input.add(option(text, value));
     }
     input.value = item[key] ?? (key === 'format' ? 'mcp_json' : key === 'server_name' ? 'memhub' : '');
     if (key === 'id') {
@@ -744,6 +886,10 @@ function preview(item) {
   }, '', 'download');
   actions.append(button('一键复制配置', () => copyText(code.textContent), 'primary', 'copy'), send);
 
+  const rules = el('details');
+  rules.append(el('summary', '', '协作规则模板'), el('pre', 'snippet', item.rules_template),
+    button('一键复制协作规则模板', () => copyText(item.rules_template), 'actions', 'copy'));
+
   const editing = el('details');
   const form = el('form');
   const save = el('button', 'primary', '保存设置');
@@ -768,7 +914,7 @@ function preview(item) {
   form.append(platformFields(item), controls);
   editing.append(el('summary', '', '调整平台设置'), form);
   $('preview').replaceChildren(head, el('p', 'hint', item.notes || '复制片段到对应客户端，或导出到项目目录。'),
-    tabs, code, actions, status, editing);
+    el('h3', 'actions', '接入配置'), tabs, code, actions, status, rules, editing);
 }
 
 renderKinds();

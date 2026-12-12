@@ -49,7 +49,14 @@
           <button class="plain" id="clear" aria-label="清空搜索" hidden>×</button>
         </div>
         <select id="scope" aria-label="作用域"><option value="">全部作用域</option></select>
-        <label class="switch"><input id="expired" type="checkbox"><span></span>包含已过期</label>
+        <button class="plain" id="mergeScope" disabled>合并作用域</button>
+        <select id="actor" aria-label="来源"><option value="">全部来源</option></select>
+        <select id="status" aria-label="状态">
+          <option value="active">活跃</option>
+          <option value="with_expired">含过期</option>
+          <option value="archived">已归档</option>
+          <option value="recent_7d">近 7 天</option>
+        </select>
       </div>
       <div class="row types"><div id="kinds" class="row"></div><small class="push" id="count"></small></div>
       <div class="split" id="results">

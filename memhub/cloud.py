@@ -240,35 +240,8 @@ def _dirty(conn, state, seq, registry):
                 or ((state.get("last_push") or {}).get("has_open_conflicts") and not _blocked(conn)))
 
 
-@contextmanager
 def _status_reader(db):
-    # SQLite 在空闲 WAL 库上即使 mode=ro 也会新建 -wal/-shm。仅在没有 WAL 帧时
-    # 使用 immutable 读主文件，前后复核文件状态，绝不忽略非空 WAL 中的新提交。
-    wal = db.path.with_name(db.path.name + "-wal")
-    shm = db.path.with_name(db.path.name + "-shm")
-
-    def has_frames():
-        try:
-            return wal.stat().st_size > 0
-        except FileNotFoundError:
-            return False
-
-    before = db.path.stat()
-    if has_frames():
-        if not shm.exists():
-            raise HubError("DB_BUSY", "WAL 尚未就绪，请稍后重试")
-        with db.read() as conn:
-            yield conn
-        return
-    uri = db.path.as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True, autocommit=True)) as conn:
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("BEGIN")
-        yield conn
-    after = db.path.stat()
-    if has_frames() or (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
-        raise HubError("DB_BUSY", "状态查询期间数据库发生变化，请重试")
+    return db.read_strict()
 
 
 class Cloud:
@@ -713,7 +686,7 @@ class Cloud:
         return result
 
     def conflicts(self):
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
             items = []
             for row in conn.execute("SELECT * FROM sync_conflict WHERE resolved_at IS NULL ORDER BY id"):
                 remote = json.loads(row["remote_json"])
@@ -754,16 +727,21 @@ class Cloud:
                 slot = conflict["entity_type"] == "slot_collision"
                 use_local_slot = slot and (resolution == "keep_local" or
                                            (resolution == "merged" and primary_mid == local["memory"]["mid"]))
-                if use_local_slot:
+                # 旧作用域归一化撞槽时，暂存为归档的是远端候选，规范槽位仍由本机占用。
+                restore_remote = (slot and remote.get("archived_by_merge") and not use_local_slot
+                                  and resolution != "archive_both")
+                if use_local_slot or restore_remote:
                     m = local["memory"]
                     if conn.execute("""SELECT 1 FROM memory WHERE scope=? AND kind=? AND slot=?
-                                       AND archived_at IS NULL AND mid<>?""",
-                                    (m["scope"], m["kind"], m["slot"], mid)).fetchone():
+                                       AND archived_at IS NULL AND mid NOT IN (?,?)""",
+                                    (m["scope"], m["kind"], m["slot"], mid, m["mid"])).fetchone():
                         raise HubError("SLOT_CONFLICT", "槽位已被其他记忆占用，请先核对")
                 if resolution == "archive_both" or use_local_slot:
                     _archive(conn, mid, self.hub.device_id)
                 if slot:
                     _adopt_slot(conn, local, self.hub.device_id, active=use_local_slot)
+                    if restore_remote:
+                        _adopt_slot(conn, current, self.hub.device_id, active=True)
                     if use_local_slot and resolution == "merged":
                         mid = primary_mid
                         current = _payload(conn, mid)  # 重放后须使用目标库重新分配的 vid。
@@ -963,6 +941,12 @@ def _merge_scopes(local, dest, log):
     return _aliases(dest)
 
 
+def _occupied_slot(conn, m):
+    if m["slot"] and m["archived_at"] is None:
+        return conn.execute("""SELECT mid FROM memory WHERE scope=:scope AND kind=:kind
+                               AND slot=:slot AND mid<>:mid AND archived_at IS NULL""", m).fetchone()
+
+
 def _merge(local, dest, parents, old):
     """远端库为底。先释放被归档/移走的槽位，再依次应用共享元数据和新增记忆。"""
     final_seq = max(_seq(local), _seq(dest)) + 1
@@ -997,10 +981,7 @@ def _merge(local, dest, parents, old):
         a, b = _payload(local, mid), _payload(dest, mid)
         original = relative_path(a["memory"])
         a["memory"]["scope"] = m["scope"]
-        occupied = None
-        if m["slot"] and m["archived_at"] is None:
-            occupied = dest.execute("""SELECT mid FROM memory WHERE scope=:scope AND kind=:kind
-                                     AND slot=:slot AND mid<>:mid AND archived_at IS NULL""", m).fetchone()
+        occupied = _occupied_slot(dest, m)
         if occupied:
             if original in old:
                 _, fingerprint, vid = old[original]
@@ -1020,6 +1001,24 @@ def _merge(local, dest, parents, old):
         else:
             _insert_memory(dest, m)
             _replay(dest, a["versions"])
+
+    # 规范槽位已就位。补齐远端独有行和元数据由远端胜出的共享行，保留原 LWW 时间。
+    if aliases:
+        remaining = dest.execute("""SELECT * FROM memory WHERE scope IN (SELECT value FROM json_each(?))
+                                    ORDER BY mid""", (compact(list(aliases)),)).fetchall()
+        for row in remaining:
+            m = dict(row, scope=aliases[row["scope"]])
+            occupied = _occupied_slot(dest, m)
+            if occupied:
+                remote = _payload(dest, m["mid"])
+                remote["memory"] = m.copy()
+                remote["archived_by_merge"] = True
+                key = compact([m["scope"], m["kind"], m["slot"]])
+                _conflict(dest, "slot_collision", key, _payload(dest, occupied[0]), remote)
+                m["archived_at"] = now()
+            _update_memory(dest, m)
+            log.append(dict(mid=m["mid"], old_scope=row["scope"], scope=m["scope"],
+                            slot_collision=bool(occupied)))
     for name in ("fts_terms", "fts_tri"):
         dest.execute(f"DELETE FROM {name}")
     for row in dest.execute("SELECT * FROM current_version"):

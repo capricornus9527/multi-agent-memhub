@@ -55,7 +55,7 @@ def _center(body, needles):
     return 0
 
 
-def pack(rows, needles, token_budget, budget_mode):
+def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None):
     """按排名装填，二分搜索围绕命中位置的最大正文窗口。"""
     validate_budget(token_budget, budget_mode)
     items = []
@@ -68,6 +68,10 @@ def pack(rows, needles, token_budget, budget_mode):
         meta = dict(items=[], used_budget=0, utf8_bytes=0, estimated_tokens=0,
                     token_budget=token_budget, budget_mode=budget_mode,
                     omitted_count=len(rows) - count, truncated=shortened or count < len(rows))
+        if extra_meta:
+            if meta.keys() & extra_meta.keys():
+                invalid("附加字段不能覆盖预算统计")
+            meta.update(extra_meta)
         while True:
             b, u = _size(compact(meta))
             b += size + commas
@@ -81,6 +85,18 @@ def pack(rows, needles, token_budget, budget_mode):
         b, u = _size(compact(item))
         meta = measure(len(items) + 1, shortened, total_bytes + b, units + u)
         return meta["used_budget"] <= token_budget
+
+    # 极小预算可能连完整路径都容不下。优先保留冲突状态和建议名称。
+    if extra_meta and measure(0, False, 0, 0)["used_budget"] > token_budget:
+        if "scope_alignment" in extra_meta:
+            alignment = dict(extra_meta["scope_alignment"])
+            extra_meta = dict(extra_meta, scope_alignment=alignment)
+            for key in ("workspace_path", "hint", "source", "used_scope", "suggested_scope"):
+                alignment.pop(key, None)
+                if measure(0, False, 0, 0)["used_budget"] <= token_budget:
+                    break
+        if measure(0, False, 0, 0)["used_budget"] > token_budget:
+            invalid("预算不足以容纳附加字段")
 
     for row in rows:
         if not fits(row, False):

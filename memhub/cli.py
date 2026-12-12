@@ -27,8 +27,18 @@ def parser(json_errors=False):
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if name in ("meta", "record", "supersede", "handoff", "recall", "timeline", "sync"):
+            p.add_argument("--workspace-path", help="用于解析作用域的工作区绝对目录")
         return p
 
+    command("meta", "查询作用域、类型和槽位").add_argument("--scope")
+    scope = command("scope", "管理作用域").add_subparsers(required=True)
+    p = scope.add_parser("merge", help="将源作用域合并到目标作用域")
+    p.set_defaults(command="merge_scope")
+    p.add_argument("source_scope")
+    p.add_argument("target_scope")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     command("init", "初始化数据库")
     command("doctor", "检查运行环境和 SQLite 能力")
     command("verify", "核对数据库、版本链和索引")
@@ -50,7 +60,7 @@ def parser(json_errors=False):
     p.add_argument("--open", action="store_true", help="在默认浏览器中打开")
     p.add_argument("--app", action="store_true", help="初始化数据库并打开独立窗口，关窗后自动退出")
     p = command("recall", "检索项目记忆")
-    p.add_argument("--scope", required=True)
+    p.add_argument("--scope")
     p.add_argument("--query", default="")
     p.add_argument("--include-global", action="store_true")
     p.add_argument("--include-superseded", action="store_true")
@@ -62,10 +72,11 @@ def parser(json_errors=False):
     for name, desc in (("record", "创建记忆"), ("supersede", "追加新版本"), ("handoff", "任务交接")):
         p = command(name, desc)
         if name != "supersede":
-            p.add_argument("--scope", required=True)
+            p.add_argument("--scope")
             p.add_argument("--visibility", choices=("shareable", "private"), default=argparse.SUPPRESS)
             p.add_argument("--pinned", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS)
         if name == "record":
+            p.add_argument("--force", action="store_true", help="确认新增近似重复的记忆")
             p.add_argument("--kind", choices=KINDS, required=True)
             p.add_argument("--slot")
         elif name == "handoff":
@@ -73,7 +84,7 @@ def parser(json_errors=False):
         else:
             p.add_argument("--mid", required=True)
         if name != "record":
-            p.add_argument("--expected-vid", type=int, required=name == "supersede")
+            p.add_argument("--expected-vid", type=int)
             p.add_argument("--expected-vuid")
         for flag in ("--title", "--body"):
             p.add_argument(flag, required=name != "supersede")
@@ -86,7 +97,7 @@ def parser(json_errors=False):
         p.add_argument("--expires-at")
         p.add_argument("--request-id")
     p = command("timeline", "查看记忆链或项目版本流")
-    either = p.add_mutually_exclusive_group(required=True)
+    either = p.add_mutually_exclusive_group()
     either.add_argument("--scope")
     either.add_argument("--mid")
     p.add_argument("--kind", choices=KINDS)
@@ -167,7 +178,10 @@ def dispatch(command, root, **params):
     if command == "launcher":
         from .launcher import create_shortcut
         return create_shortcut(root, **params)
-    hub = Service(root, initialize=command != "web" or params.get("app", False))
+    readonly = (command in ("meta", "recall", "timeline")
+                or command == "web" and not params.get("app")
+                or command == "merge_scope" and params["dry_run"])
+    hub = Service(root, initialize=not readonly)
     if command == "web":
         from .web import serve
         return serve(hub, params["port"], open_browser=params.get("open", False),

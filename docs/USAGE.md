@@ -17,7 +17,7 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 ### 平台接入
 
-在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。
+在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。展开「协作规则模板」可一键复制该平台的查阅、续写和隐私约定，按需粘贴到客户端规则中。
 
 ```powershell
 & $py -B -u -X utf8 hub.py config generate --platform codex --platform dsh
@@ -34,17 +34,17 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 ```powershell
 $entry = & $py -B -u -X utf8 hub.py record --scope 演示项目 --kind decision --slot storage --title 存储选型 --body 'SQLite WAL' --tag 数据库 --actor A --request-id demo-storage-1 --json | ConvertFrom-Json
-& $py -B -u -X utf8 hub.py supersede --mid $entry.mid --expected-vid $entry.vid --body 'SQLite WAL，写者串行' --actor B --reason 并发复核 --request-id demo-storage-2 --json
+& $py -B -u -X utf8 hub.py supersede --mid $entry.mid --expected-vuid $entry.vuid --body 'SQLite WAL，写者串行' --actor B --reason 并发复核 --request-id demo-storage-2 --json
 & $py -B -u -X utf8 hub.py recall --scope 演示项目 --query 'SQLite 写者' --kind decision --tag 数据库 --token-budget 1024 --json
 & $py -B -u -X utf8 hub.py timeline --mid $entry.mid --json
 & $py -B -u -X utf8 hub.py timeline --scope 演示项目 --kind decision --limit 20 --json
 $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review WAL' --title 并发复核 --body '等待读写测试' --request-id demo-task-1 --json | ConvertFrom-Json
-& $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'review-wal' --expected-vid $task.vid --title 并发复核 --body '已通过' --request-id demo-task-2 --json
+& $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'review-wal' --expected-vuid $task.vuid --title 并发复核 --body '已通过' --request-id demo-task-2 --json
 ```
 
 `--json` 输出紧凑 JSON，召回始终采用紧凑格式。参数解析失败时，只要命令行包含 `--json`，stderr 就会输出一条 `INVALID_ARGUMENT` JSON 错误并退出 2。业务异常也在 stderr 输出 JSON 并退出 2，环境或一致性检查未通过时退出 1。成功写入返回 `mid`、`vid`、`rev` 和 `sync_status`。其中 `pending` 表示数据已提交，视图仍需检查。不要另发新请求重建同一条记忆。
 
-## MCP 六工具
+## MCP 7 个工具
 
 每次调用都返回一个 `TextContent`，其 `text` 可直接解析为 JSON。参数错误、未知工具及业务失败统一标记 `is_error=true`，例如 `{"error":{"code":"VERSION_CONFLICT","message":"当前 vid 为 2，请先重读"}}`。连接使用官方 SDK 的 stdio 协商。启动时限量处理 16 条待同步记忆，后续写入自动同步对应记忆。人工编辑完成后显式调用同步。
 
@@ -52,12 +52,19 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 | 工具 | 必需参数 | 可选参数与结果 |
 | --- | --- | --- |
-| `memory_record` | `scope, kind, title, body` | `slot` 依类型要求，另有公共写入参数。仅新建 |
-| `memory_supersede` | `mid, expected_vid` | `title, body` 和公共写入参数。仅追加版本，未给出的内容字段沿用旧值 |
-| `memory_handoff` | `scope, task, title, body` | 公共写入参数。省略 `expected_vid` 时新建，提供后按同槽当前版本续写 |
-| `memory_recall` | `scope` | `query, include_global, kinds, tags, include_superseded, limit, token_budget, budget_mode`。返回 `items` 和预算统计 |
-| `memory_timeline` | `mid` 与 `scope` 二选一 | `kind` 仅配合 `scope`，`limit` 默认 50，范围 1..1000。按 vid 降序返回 `items`，保留过期和被替代版本 |
+| `memory_meta` | 无 | 只读列出作用域和类型。传 `scope` 或 `workspace_path` 查看对齐结果、槽位和活跃交接 |
+| `memory_record` | 作用域及 `kind, title, body` | `slot` 依类型要求，支持 `force, visibility, pinned` 和公共写入参数。仅新建 |
+| `memory_supersede` | `mid` 及 `expected_vuid` 或 `expected_vid` | `title, body` 和公共写入参数。追加版本，未给出的内容字段沿用旧值 |
+| `memory_handoff` | 作用域及 `task, title, body` | 支持 `visibility, pinned` 和公共写入参数。省略两个版本标识时新建，提供任一则按同槽续写 |
+| `memory_recall` | 作用域 | `query, include_global, kinds, tags, include_superseded, limit, token_budget, budget_mode`。返回 `items` 和预算统计 |
+| `memory_timeline` | `mid` 与作用域二选一 | `kind` 仅配合作用域，`limit` 默认 50，范围 1..1000。按 vid 降序返回 `items`，保留过期和被替代版本 |
 | `memory_sync_md` | 无 | `check=false` 默认应用，同步单条传 `mid`，仅处理待发布队列传 `limit`，未指定时全量检查视图 |
+
+### 作用域对齐
+
+表中的作用域可由显式 `scope` 或能解析出项目的 `workspace_path` 提供。先用 `memory_meta` 核对，再用 `memory_recall` 检索。传实际工作区的绝对目录，服务不会猜测 MCP 进程的工作目录。无效路径和链接路径忽略。按 `mid` 查时间线时省略 `scope`、`workspace_path` 和 `kind`。
+
+项目根的 `.memhub.json` 可写为 `{"scope":"演示项目"}`。从工作区本层向上最多查 5 层，检查含 `.git` 的目录后停止。优先用配置，其次查本机 `path_to_scope`。显式作用域优先，冲突时返回 `scope_alignment` 提示，保留原绑定。仅在未显式指定且有配置依据，或确认一致后，成功写入才会更新本机映射与 `dir_hints`。跨机共享显示名与别名。全局约定用 `global`，跨项目领域知识用 `domain:*`，这两类保留名称永不重映射。
 
 ### 写入约定
 
@@ -65,7 +72,9 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 - `decision`、`preference`、`handoff` 要求非空 `slot`。`fact`、`pitfall` 可省略槽位，多条无槽记录互不排斥。同一作用域和类型中，每个非空槽只能有一条活跃记忆，归档会释放槽位。交接任务按 NFKC、大小写折叠、分隔符合并规范化，示例任务归入 `task:review-wal`。
 - 标题单行 1..512 字，正文可含多行 Markdown，不得含保留的正文标记。公共写入参数包括 `tags`、`importance`、`actor`、`reason`、`expires_at` 和 `request_id`。新建默认权重 0.5，范围 0..1。CLI 写入默认操作者为 `user`，MCP 使用进程的 `--agent`，默认理由为空。过期时间须含时区，如 `2027-03-01T09:00:00+08:00`，续写时传空串可取消过期。
 - 标签传字符串数组，最多 32 项，每项至多 64 字。去首尾空白并按首次出现去重，禁空项、换行和内嵌英文逗号。CLI 用可重复的 `--tag`，续写可用 `--clear-tags`。
-- 同一次逻辑请求重试时复用原 `request_id` 和所有参数。响应返回首次结果，包括当时的同步状态。更换参数需使用新请求号。`SLOT_CONFLICT` 先查已有记录，`VERSION_CONFLICT` 先重读并合并变更，`IDEMPOTENCY_CONFLICT` 应核对请求号。`LOCK_TIMEOUT` 和 `DB_BUSY` 可重试。
+- 召回与时间线同时返回本库 `vid` 和跨机 `vuid`。续写优先传当前 `expected_vuid`，兼容 `expected_vid`，同时提供时两者都须匹配。遇到 `VERSION_CONFLICT` 先重读并合并变更。
+- 新建 `fact`、`pitfall` 时在同作用域内近似查重。收到 `status="near_duplicate"` 和 `candidates` 时，调用未报错，也未写入记忆或 `request_log`。先比对候选，更新已有内容用 `memory_supersede`，确认独立新建才复用原 `request_id` 加 `force=true` 重试。
+- 已提交的逻辑请求重试时复用原 `request_id` 和所有参数，响应返回首次结果及当时的同步状态。更换内容需用新请求号。`SLOT_CONFLICT` 先查已有记录，`IDEMPOTENCY_CONFLICT` 应核对请求号。`LOCK_TIMEOUT` 和 `DB_BUSY` 可重试。
 
 ### 召回约定
 
@@ -84,7 +93,11 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选仅用于查找。
 
-在「记忆浏览」按作用域、类型、关键词和有效期筛选，选择记忆查看完整正文、复制 Markdown 路径或展开时间线比较版本。新增和修改记忆沿用智能体工具、命令行或 Markdown 编辑。进入「同步与备份」的 Markdown 视图同步区，先检查预览，再应用同步。裁决前核对数据库与文件快照，若版本已更新，页面会刷新并要求重新确认。
+「记忆浏览」可组合关键词、作用域、类型、当前版本来源和状态筛选。默认「活跃」排除过期和归档项，「含过期」仍排除归档项，「已归档」单独列出归档项，「近 7 天」只看当前版本在最近 7 天内创建的活跃记忆。
+
+详情可查看 `vuid` 和时间线差异，置顶或取消硬红线、切换公开（`shareable`）与仅自用（`private`）、归档或恢复。恢复遇到 `SLOT_CONFLICT` 时先处理同槽记忆。「打开 Markdown」只打开 `views/` 内对应的普通 Markdown 文件，拒绝链接和重解析点。改完正文后进入「同步与备份」先检查预览，再应用同步。裁决前核对数据库与文件快照，若版本已更新，页面会刷新并要求重新确认。
+
+「合并作用域」选定迁出项目和目标后自动预检。遇到同类型活跃槽位冲突或未同步的手改，先处理并重新预检。确认后迁移记忆和视图、更新本机映射，原名保留为别名。`global` 和 `domain:*` 不能作为迁出源，合入这两类作用域会清除原项目绑定。
 
 ```powershell
 & $py -B -u -X utf8 hub.py web --port 0
@@ -170,4 +183,4 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 JSONL 仅包含每条记忆的当前版及元数据，含私有、归档和过期项。导入整批生成新 `mid` 和 `vuid`，撞槽项归档并在 `slot_conflicts` 中列出。只导入一次，重复执行会新增记录。
 
-**隐私边界**　CLI 新建记忆可传 `--visibility private`，默认 `shareable`。`private` 仅限制对外出站，私有云盘正常备份换机，本机 MCP 仍可读取，接入的云端模型也可能看到内容。请妥善保管快照和 JSONL，不要存入账号密码。
+**隐私边界**　CLI 新建记忆可传 `--visibility private`，默认 `shareable`。`private` 仅限制对外出站，私有云盘正常备份换机，本机 MCP 仍可读取，接入的云端模型也可能看到内容。请妥善保管快照和 JSONL，严禁存入账号密码和密钥。

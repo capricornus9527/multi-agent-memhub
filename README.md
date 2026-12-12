@@ -16,6 +16,14 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 在普通浏览器中使用 `web --open`，或用 `web` 打印启动地址，这两种模式按 Ctrl+C 停止。详细操作见[使用手册](docs/USAGE.md)。[设计说明](docs/DESIGN.md)记录版本链、检索计分、同步恢复、测试方法和实测数据。
 
+## Wave 2 记忆治理与协作
+
+「记忆浏览」可按来源和状态筛选，查看版本差异与 `vuid`，打开本机 Markdown，置顶硬红线、切换公开或仅自用、归档或恢复。合并作用域前自动预检，存在槽位冲突时禁止确认。「平台接入」可分别复制接入配置和协作规则模板。
+
+MCP 共 7 个工具。先用 `memory_meta` 和 `memory_recall` 查上下文，传真实项目目录 `workspace_path`，按 `.memhub.json` 或本机映射对齐作用域。显式 `scope` 优先，冲突时不覆盖绑定，`global` 和 `domain:*` 永不重映射。
+
+`memory_record` 返回 `near_duplicate` 时先比对候选，优先用 `memory_supersede` 更新，确需新建才复用原请求号加 `force=true`。续写或接续 `memory_handoff` 优先传 `expected_vuid`，兼容 `expected_vid`。用 `memory_timeline` 追溯版本，用 `memory_sync_md` 同步手改。严禁存入账号密码和密钥。
+
 ## 同步与备份
 
 **首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** 再运行 `init`，迁移前会通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak`。升级后用新版重启各客户端的 MemHub MCP。v3 进程没有 `SCHEMA_MISMATCH` 守卫，旧 SQL 会直接失败。

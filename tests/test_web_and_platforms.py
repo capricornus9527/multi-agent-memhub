@@ -60,7 +60,7 @@ class BrowseTests(HubCase):
 
     def test_unified_rrf_and_exact_total_beyond_recall_candidates(self):
         for i in range(205):
-            self.hub.record(str(i % 3), "fact", "alpha", "beta", sync=False)
+            self.hub.record(str(i % 3), "fact", "alpha", "beta", sync=False, force=True)
         result = self.hub.browse(query="alpha beta", limit=2)
         self.assertEqual(result["total_matched"], 205)
         self.assertEqual([item["vid"] for item in result["items"]], [205, 204])
@@ -648,7 +648,7 @@ class WebDataTests(WebCase):
         self.assertEqual((summary["memories"], summary["versions"]), (4, 5))
         self.assertEqual((summary["conflicts"], summary["pending"]), (1, 1))
         self.assertEqual(summary["kinds"]["fact"], 3)
-        self.assertIn({"scope": scope, "count": 3}, summary["scopes"])
+        self.assertIn(dict(scope=scope, count=3, active_count=3, display_name="", aliases=[]), summary["scopes"])
         self.assertEqual(Path(summary["views_dir"]), self.root / "views")
         self.assertEqual(conflicts["pending"][0]["mid"], mid)
         self.assertEqual(result["total_matched"], 1)

@@ -23,7 +23,7 @@ button, select, input:not([type=checkbox]), textarea, .search {
   border-radius: 9px;
   padding: 8px 12px;
 }
-button, select, summary, .switch { cursor: pointer }
+button, select, summary { cursor: pointer }
 button {
   display: inline-flex; align-items: center; justify-content: center; gap: 7px;
   font-weight: 550; line-height: 1.45; transition: background .14s, border-color .14s;
@@ -68,18 +68,12 @@ footer { margin: auto 7px 0; border-top: 1px solid var(--line); padding-top: 19p
 main { margin-left: 208px; padding: 28px clamp(22px, 3vw, 54px) 50px }
 section, header { max-width: 1390px; margin-inline: auto }
 header { margin-bottom: 23px }
-.filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(135px, 21%) auto; align-items: center; gap: 14px }
+.filters { display: grid; grid-template-columns: 1fr 22% auto 17% 110px; align-items: center; gap: 10px }
 .search { color: var(--mute); gap: 8px; padding: 0 12px; height: 44px }
 .search #query { color: #192f2c; padding: 0; flex: 1; border: 0; outline: 0 }
 #clear { font-size: 20px; padding: 0 6px }
-#scope { height: 44px; text-overflow: ellipsis }
-.switch { display: flex; align-items: center; gap: 9px; color: #475e58; font-size: 13px }
-.switch input { position: absolute; opacity: 0 }
-.switch span { border-radius: 12px; background: #c4d1cc; padding: 3px; width: 33px; transition: background .18s }
-.switch span::before { content: ""; display: block; width: 13px; height: 13px; border-radius: 50%; background: white; transition: transform .18s }
-.switch input:focus-visible + span { outline: 2px solid var(--teal) }
-.switch input:checked + span { background: var(--teal) }
-.switch input:checked + span::before { transform: translateX(14px) }
+.filters select { height: 44px; text-overflow: ellipsis }
+#mergeScope { font-size: 13px; color: var(--teal); padding-inline: 6px }
 .types { margin: 17px 0 20px; flex-wrap: wrap }
 #kinds { gap: 7px; flex-wrap: wrap }
 #kinds button { padding: 5px 13px; border-radius: 20px; font-size: 13px; font-weight: 500; border-color: var(--line) }
@@ -105,6 +99,11 @@ header { margin-bottom: 23px }
 #reader { max-height: calc(100dvh - 232px); overflow: auto; scrollbar-width: thin; padding: clamp(20px, 2.3vw, 36px) }
 #reader h2 { margin: 13px 0 11px; font-size: 22px }
 #reader .plain { font-size: 13px; color: var(--teal); padding: 5px }
+.badges { gap: 6px; margin-top: 9px }
+.badges code { font: 12px var(--mono); color: var(--mute); user-select: all }
+.govern { gap: 7px; margin-top: 16px }
+.govern button { padding: 6px 10px; font-size: 13px }
+#reader .hint { font-size: 12px }
 .body { white-space: pre-wrap; line-height: 1.95; font-size: 15px; overflow-wrap: anywhere }
 #reader > .body { border-top: 1px solid var(--line); margin: 21px 0 16px; padding-top: 20px }
 .history { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--line) }
@@ -176,6 +175,7 @@ pre { font: 13px/1.75 var(--mono); tab-size: 2; white-space: pre-wrap; overflow-
 .snippet { max-height: 420px; overflow: auto; padding: 17px; border: 1px solid var(--line); border-radius: 10px; background: #f8faf9; color: #224e47 }
 .actions { margin: 17px 0 }
 #preview details { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line) }
+#preview details .snippet { margin-top: 12px; font-family: inherit }
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 13px; margin: 17px 0 }
 .fields label { display: grid; gap: 4px; font-size: 13px; font-weight: 550 }
 .fields label:last-child { grid-column: 1 / -1 }

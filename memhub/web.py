@@ -3,11 +3,13 @@ from contextlib import contextmanager
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import re
 import secrets
 import select
 import socket
+import stat
 import sys
 import threading
 from time import monotonic
@@ -17,7 +19,7 @@ from . import launcher, platforms
 from .cloud import Cloud, RESOLUTIONS, _descends
 from .db import SCHEMA_VERSION
 from .markdown import relative_path
-from .models import HubError, compact, invalid, is_uuid4, line, validate_body, validate_tags
+from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
 from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
@@ -54,9 +56,14 @@ def _diff(old, new, source, target):
 
 def _overview(server):
     hub = server.hub
-    with hub.db.read() as conn:
-        scopes = [dict(row) for row in conn.execute(
-            "SELECT scope, count(*) AS count FROM memory GROUP BY scope ORDER BY scope")]
+    with hub.db.read_strict() as conn:
+        actors = [r[0] for r in conn.execute("SELECT DISTINCT actor FROM current_version ORDER BY actor")]
+        counts = {r["scope"]: r for r in conn.execute("""
+            SELECT m.scope, count(*) AS count,
+                   sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at > ?)) AS active_count
+            FROM memory m JOIN current_version v USING(mid) GROUP BY m.scope
+        """, (now(),))}
+        metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
         kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
         versions, conflicts, pending, sync_conflicts = conn.execute("""
             SELECT (SELECT count(*) FROM version),
@@ -64,19 +71,30 @@ def _overview(server):
                    (SELECT count(*) FROM md_outbox),
                    (SELECT count(*) FROM sync_conflict WHERE resolved_at IS NULL)
         """).fetchone()
-    return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds,
+    # 与 memory_meta 一致，保留空作用域，浏览器不需要本机目录提示。
+    hints = hub.local_state.read_readonly()["dir_hints"]
+    scopes = []
+    for name in sorted(counts.keys() | metadata.keys() | hints.keys()):
+        info = metadata.get(name)
+        scopes.append(dict(counts.get(name, dict(scope=name, count=0, active_count=0)),
+                           display_name=info["display_name"] if info else "",
+                           aliases=json.loads(info["aliases_json"]) if info else []))
+    return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds, actors=actors,
                 conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
                 open_sync_conflicts=sync_conflicts,
                 app_mode=server.auto_exit, csrf_token=server.csrf_token)
 
 
 def _memories(hub, args):
-    if args.keys() - {"scope", "kind", "query", "limit", "include_expired"}:
+    if args.keys() - {"scope", "kind", "query", "limit", "include_expired", "actor", "status"}:
         invalid("未知筛选项")
+    if "status" in args and "include_expired" in args:
+        invalid("status 与 include_expired 不能同时使用")
     limit, expired = args.get("limit", "50"), args.get("include_expired", "0")
     if not re.fullmatch("[0-9]{1,3}", limit) or expired not in ("0", "1"):
         invalid("limit 须为 1..100，include_expired 须为 0 或 1")
-    data = hub.browse(scope=args.get("scope"), query=args.get("query", ""),
+    data = hub.browse(strict=True, scope=args.get("scope"), query=args.get("query", ""),
+                      actor=args.get("actor"), status=args.get("status"),
                       kinds=[args["kind"]] if "kind" in args else None,
                       limit=int(limit), include_expired=expired == "1")
     for item in data["items"]:
@@ -99,7 +117,7 @@ def _timeline(hub, mid):
 
 def _conflicts(hub):
     # 在同一快照里取冻结记录和当前版本。磁盘上的编辑可能已再次变化。
-    with hub.db.read() as conn:
+    with hub.db.read_strict() as conn:
         pending = [dict(row) for row in conn.execute("""
             SELECT o.*, m.scope, m.kind, v.title FROM md_outbox o
             JOIN memory m USING(mid) JOIN version v ON v.vid=o.vid ORDER BY o.vid
@@ -165,7 +183,7 @@ def _cloud_request(hub, route, key=None, body=None):
     cloud = Cloud(hub)
     try:
         if route == "cloud_status":
-            with hub.db.read() as conn:
+            with hub.db.read_strict() as conn:
                 return _cloud_status(cloud.status(connection=conn))
         if route == "cloud_conflicts":
             return _cloud_conflicts(cloud)
@@ -214,7 +232,60 @@ def _cloud_request(hub, route, key=None, body=None):
     raise HubError("NOT_FOUND", "未知云盘操作")
 
 
-def _write(hub, route, key, body):
+def _markdown_path(hub, mid):
+    if not re.fullmatch("[0-9a-f]{32}", mid):
+        invalid("无效 mid")
+    with hub.db.read() as conn:
+        row = conn.execute("SELECT mid, scope, kind FROM memory WHERE mid=?", (mid,)).fetchone()
+    if row is None:
+        raise HubError("NOT_FOUND", "记忆不存在")
+    root = hub.root / "views"
+    relative = relative_path(row)
+    denied = HubError("FORBIDDEN", "仅允许打开 views 内未重定向的普通 Markdown 文件")
+    if relative.anchor or ".." in relative.parts or relative.suffix.lower() != ".md":
+        raise denied
+    try:
+        # 先逐级检查原路径，不能让 realpath 抹去重定向的证据。
+        target = root / relative
+        component = hub.root
+        for part in (root.name, *relative.parts):
+            component /= part
+            info = component.lstat()
+            expected = stat.S_ISREG if component == target else stat.S_ISDIR
+            if (not expected(info.st_mode) or component.is_symlink() or os.path.isjunction(component)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise denied
+        base = Path(os.path.realpath(root, strict=True))
+        resolved = Path(os.path.realpath(target, strict=True))
+        if not resolved.is_relative_to(base) or resolved.suffix.lower() != ".md":
+            raise denied
+        return resolved
+    except FileNotFoundError as exc:
+        raise HubError("NOT_FOUND", "Markdown 文件不存在，请先同步视图") from exc
+    except (OSError, ValueError) as exc:
+        raise denied from exc
+
+
+def _write(server, route, key, body):
+    hub = server.hub
+    if route == "open-md":
+        if body:
+            invalid("打开 Markdown 不接受参数")
+        server.md_opener(_markdown_path(hub, key))
+        return dict(mid=key, opened=True)
+    if route in ("archive", "pin"):
+        field, setter = ("archived", hub.set_archived) if route == "archive" else ("pinned", hub.set_pinned)
+        if set(body) != {field} or type(body[field]) is not bool:
+            invalid(f"{field} 必须为布尔值")
+        return setter(key, body[field])
+    if route == "visibility":
+        if set(body) != {"visibility"}:
+            invalid("须提供 visibility")
+        return hub.set_visibility(key, body["visibility"])
+    if route == "merge":
+        if body.keys() - {"preview"} != {"source_scope", "target_scope"}:
+            invalid("须提供 source_scope 和 target_scope，可选 preview")
+        return hub.merge_scope(body["source_scope"], body["target_scope"], dry_run=body.get("preview", False))
     if route.startswith("cloud_"):
         return _cloud_request(hub, route, key, body)
     if route == "sync":
@@ -244,9 +315,10 @@ def _write(hub, route, key, body):
 
 
 class _Server(ThreadingHTTPServer):
-    def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout):
+    def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None):
         super().__init__(("127.0.0.1", port), _Handler)
         self.hub = hub
+        self.md_opener = md_opener if md_opener is not None else lambda path: os.startfile(str(path))
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.token = self.launch_token = secrets.token_urlsafe(32)
         self.session_token = secrets.token_urlsafe(32)
@@ -266,15 +338,10 @@ class _Server(ThreadingHTTPServer):
             threading.Thread(target=self._monitor, daemon=True, name="MemHub-lifecycle").start()
 
     def serve_forever(self, poll_interval=0.1):
-        # 保持 WAL 共享索引打开，避免最后一个读者退出后下次 GET 重建 -shm。
-        # 退出读事务，不钉住旧快照，也不阻碍写连接执行 PASSIVE 检查点。
-        with self.hub.db.read() as conn:
-            conn.execute("PRAGMA user_version").fetchone()
-            conn.execute("ROLLBACK")
-            with self.condition:
-                self.serving = True
-                self.condition.notify_all()
-            super().serve_forever(poll_interval)
+        with self.condition:
+            self.serving = True
+            self.condition.notify_all()
+        super().serve_forever(poll_interval)
 
     def _monitor(self):
         with self.condition:
@@ -330,6 +397,7 @@ _ROUTES = {
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
     "/api/memories": ("memories", "GET"),
+    "/api/scopes/merge": ("merge", "POST"),
     "/api/conflicts": ("conflicts", "GET"),
     "/api/lifecycle": ("lifecycle", "GET"),
     "/api/platforms": ("platforms", "GET, POST"),
@@ -343,6 +411,10 @@ _ROUTES = {
 _DYNAMIC = (
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
+    (r"/api/memories/([^/]+)/archive", "archive", "POST"),
+    (r"/api/memories/([^/]+)/pin", "pin", "POST"),
+    (r"/api/memories/([^/]+)/visibility", "visibility", "POST"),
+    (r"/api/memories/([^/]+)/open-md", "open-md", "POST"),
     (r"/api/conflicts/([0-9]{1,19})/resolve", "resolve", "POST"),
     (r"/api/platforms/([^/]+)/reset", "reset", "POST"),
     (r"/api/platforms/([^/]+)/export", "export", "POST"),
@@ -420,7 +492,7 @@ class _Handler(BaseHTTPRequestHandler):
             if len(csrf) != 1 or not _matches(csrf[0], server.csrf_token):
                 _forbidden()
 
-    def _body(self, optional):
+    def _body(self, route):
         if "Transfer-Encoding" in self.headers:
             invalid("不支持 Transfer-Encoding")
         lengths = self.headers.get_all("Content-Length", [])
@@ -435,9 +507,11 @@ class _Handler(BaseHTTPRequestHandler):
         types = self.headers.get_all("Content-Type", [])
         if len(types) > 1:
             invalid("Content-Type 不能重复")
+        if not size and not types and route == "open-md":
+            return {}
         if not types or self.headers.get_content_type() != "application/json":
             raise HubError("UNSUPPORTED_MEDIA_TYPE", "仅接受 application/json")
-        if not size and optional:
+        if not size and route in ("reset", "delete", "export", "open-md"):
             return {}
         raw = self.rfile.read(size)
         if len(raw) != size:
@@ -536,8 +610,8 @@ class _Handler(BaseHTTPRequestHandler):
             invalid("不支持额外查询参数")
         if writing:
             with server.activity():
-                body = self._body(route in ("reset", "delete", "export"))
-                data = _write(server.hub, route, key, body)
+                body = self._body(route)
+                data = _write(server, route, key, body)
                 self._json({"ok": True, "data": data})
         else:
             self._get(route, key, args)
@@ -572,18 +646,18 @@ class _Handler(BaseHTTPRequestHandler):
             super().send_error(code, message, explain)
 
 
-def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0):
+def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
         raise HubError("NOT_FOUND", "请先执行 init")
-    with hub.db.read() as conn:
+    with hub.db.read_strict() as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version < SCHEMA_VERSION:
             raise HubError("NOT_FOUND", "请先执行 init 初始化或升级数据库")
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
-    return _Server(hub, port, auto_exit, idle_grace, startup_timeout)
+    return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener)
 
 
 def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,

@@ -50,6 +50,11 @@ def file_lock(path, timeout=LOCK_TIMEOUT, *, offset=0):
         mutex.release()
 
 
+def _immutable_connection(database, **options):
+    # 保持只读连接入口的 mode=ro URI 约定，仅在打开空闲主文件时追加 immutable。
+    return sqlite3.Connection(database + "&immutable=1", **options)
+
+
 def _setup(conn, readonly=False):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=3000")
@@ -227,6 +232,34 @@ class Database:
             _setup(conn, readonly=True)
             conn.execute("BEGIN")
             yield conn
+
+    @contextmanager
+    def read_strict(self):
+        # mode=ro 仍可能新建 WAL 边车。仅空闲时直读主文件，复核期间是否有写入。
+        wal = self.path.with_name(self.path.name + "-wal")
+
+        def has_frames():
+            try:
+                return wal.stat().st_size > 0
+            except FileNotFoundError:
+                return False
+
+        before = self.path.stat()
+        if has_frames():
+            if not self.path.with_name(self.path.name + "-shm").exists():
+                raise HubError("DB_BUSY", "WAL 尚未就绪，请稍后重试")
+            with self.read() as conn:
+                yield conn
+            return
+        uri = self.path.as_uri() + "?mode=ro"
+        with _busy_errors(), closing(sqlite3.connect(uri, uri=True, autocommit=True,
+                                                    factory=_immutable_connection)) as conn:
+            _setup(conn, readonly=True)
+            conn.execute("BEGIN")
+            yield conn
+        after = self.path.stat()
+        if has_frames() or (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            raise HubError("DB_BUSY", "查询期间数据库发生变化，请重试")
 
     @contextmanager
     def write(self, timeout=LOCK_TIMEOUT):

@@ -330,6 +330,43 @@ class CloudTests(HubCase):
         self.assertTrue(self.hub.verify()["ok"])
         self.assertEqual(self.hub.verify()["versions"], self.b.hub.verify()["versions"])
 
+    def test_local_alias_normalizes_remote_only_and_remote_winning_memories(self):
+        shared = self.hub.record("旧", "fact", "共享", "基线")
+        self.a.push()
+        self.b.pull()
+        self.hub.merge_scope("旧", "新")
+        active = self.hub.record("新", "decision", "本机", "原决定", slot="路线")
+        self.b.hub.set_pinned(shared["mid"], True)
+        extra = self.b.hub.record("旧", "fact", "远端新增", "独有")
+        collision = self.b.hub.record("旧", "decision", "远端", "另一决定", slot="路线")
+        self.b.push()
+
+        result = self.a.pull()
+        self.assertTrue(result["merged"])
+        self.assertFalse(result["sync"]["errors"])
+        for name in ("旧", "新"):
+            items = self.hub.recall(name)["items"]
+            self.assertEqual({r["mid"] for r in items}, {shared["mid"], extra["mid"], active["mid"]})
+            rows = self.hub.timeline(scope=name)["items"]
+            self.assertEqual({r["vuid"] for r in rows},
+                             {r["vuid"] for r in (shared, extra, active, collision)})
+        self.assertTrue(self.hub.timeline(mid=shared["mid"])["items"][0]["pinned"])
+        self.assertTrue(self.hub.timeline(mid=collision["mid"])["items"][0]["archived_at"])
+        conflict, = self.a.conflicts()["items"]
+        self.assertEqual(conflict["entity_type"], "slot_collision")
+        self.assertEqual(json.loads(conflict["entity_key"]), ["新", "decision", "路线"])
+        self.assertEqual(json.loads(conflict["local_json"])["memory"]["mid"], active["mid"])
+        self.assertEqual(json.loads(conflict["remote_json"])["memory"]["mid"], collision["mid"])
+        with self.a.db.read() as conn:
+            self.assertEqual({r[0] for r in conn.execute("SELECT scope FROM memory")}, {"新"})
+        for item in (shared, extra, active, collision):
+            path, = (self.root / "views").glob(f"*/*/{item['mid']}.md")
+            self.assertIn("scope: 新", path.read_text("utf-8"))
+        self.a.resolve(conflict["id"], "keep_remote")
+        winner, = self.hub.recall("新", kinds=["decision"])["items"]
+        self.assertEqual(winner["mid"], collision["mid"])
+        self.assertTrue(self.hub.verify()["ok"])
+
     def test_lww_scope_alias_union_platforms_and_nonfork_replay(self):
         first = self.share()
         self.hub.set_visibility(first["mid"], "private")

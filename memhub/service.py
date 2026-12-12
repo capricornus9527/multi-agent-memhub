@@ -10,10 +10,15 @@ import unicodedata
 import uuid
 
 from .config import ROOT, project_path
-from .db import Database, file_lock, invalid_parents
+from .db import SCHEMA_VERSION, Database, file_lock, invalid_parents
 from .local_state import LocalState
 from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, fault, flag,
                      invalid, is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
+from .scope import is_reserved_scope, resolve_scope
+
+
+def _alignment(resolution):
+    return {"scope_alignment": resolution["alignment"]} if resolution["alignment"] else {}
 
 
 def _check_vid(vid):
@@ -53,36 +58,52 @@ class Service:
             self._device_id = self.local_state.read()["device_id"]
         return self._device_id
 
-    def record(self, scope, kind, title, body, *, slot=None, tags=None, importance=0.5,
+    def record(self, scope=None, kind=None, title=None, body=None, *, slot=None, tags=None, importance=0.5,
                actor="user", reason="", expires_at=None, request_id=None, sync=True,
-               visibility="shareable", pinned=0):
+               visibility="shareable", pinned=0, force=False, workspace_path=None):
+        if type(force) is not bool:
+            invalid("force 必须为布尔值")
         return self._write("record", request_id=request_id, sync=sync, scope=scope, kind=kind,
+                           force=force, workspace_path=workspace_path,
                            title=title, body=body, slot=slot, tags=tags, importance=importance,
                            actor=actor, reason=reason, expires_at=expires_at,
                            visibility=visibility_value(visibility), pinned=flag(pinned, "pinned"))
 
-    def supersede(self, mid, expected_vid, *, title=None, body=None, tags=None, actor="user",
+    def supersede(self, mid, expected_vid=None, *, title=None, body=None, tags=None, actor="user",
                   reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                  expected_vuid=None):
+                  expected_vuid=None, workspace_path=None):
         return self._write("supersede", request_id=request_id, sync=sync, mid=mid,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
-                           expected_vuid=expected_vuid)
+                           expected_vuid=expected_vuid, workspace_path=workspace_path)
 
-    def handoff(self, scope, task, title, body, *, expected_vid=None, tags=None, actor="user",
+    def handoff(self, scope=None, task=None, title=None, body=None, *, expected_vid=None, tags=None, actor="user",
                 reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                expected_vuid=None, visibility=None, pinned=None):
+                expected_vuid=None, visibility=None, pinned=None, workspace_path=None):
         if expected_vid is None and expected_vuid is None:
             visibility = "shareable" if visibility is None else visibility
             pinned = 0 if pinned is None else pinned
         return self._write("handoff", request_id=request_id, sync=sync, scope=scope, task=task,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
-                           expected_vuid=expected_vuid,
+                           expected_vuid=expected_vuid, workspace_path=workspace_path,
                            visibility=visibility_value(visibility) if visibility is not None else None,
                            pinned=flag(pinned, "pinned") if pinned is not None else None)
 
-    def _write(self, operation, *, request_id, sync, **payload):
+    def _scope(self, conn, scope, workspace_path):
+        state = self.local_state.read_readonly() if workspace_path is not None else {}
+        return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+
+    def _bind(self, resolution):
+        if resolution["should_persist"]:
+            self.local_state.record_scope_binding(resolution["workspace_dir"], resolution["scope"])
+
+    def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, **payload):
+        from .search import find_near_duplicates
+
+        # 延迟初始化的实例也必须在写锁外取得设备身份。
+        if self._device_id is None:
+            self._device_id = self.local_state.read()["device_id"]
         lock = nullcontext()
         if request_id is not None:
             request_id = line(request_id, "request_id")
@@ -92,6 +113,9 @@ class Service:
                 if operation == "handoff" and (payload["expected_vid"] is not None or payload["expected_vuid"] is not None):
                     defaults.update(visibility=None, pinned=None)
                 params = {k: v for k, v in payload.items() if k not in defaults or v != defaults[k]}
+                # force 仅控制预检。工作区在隐式解析时才是写入目标的一部分。
+                if operation != "supersede" and payload["scope"] is None:
+                    params["workspace_path"] = workspace_path
                 digest = hashlib.sha256(compact([operation, params]).encode()).hexdigest()
             except (TypeError, ValueError):
                 invalid("参数必须可编码为 JSON")
@@ -107,23 +131,49 @@ class Service:
                         if replay[0] != digest:
                             raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他参数")
                         return json.loads(replay[1])
-                result = self._append(conn, operation, **payload)
+                if operation == "supersede":
+                    row = conn.execute("SELECT scope FROM memory WHERE mid=?",
+                                       (_check_mid(payload["mid"]),)).fetchone()
+                    if row is None:
+                        raise HubError("NOT_FOUND", "记忆不存在")
+                    scope = row["scope"]
+                else:
+                    scope = payload["scope"]
+                resolution = self._scope(conn, scope, workspace_path)
+                if operation != "supersede":
+                    payload["scope"] = line(resolution["scope"], "scope")
+                extra = _alignment(resolution)
+                if operation == "record" and payload["kind"] in ("fact", "pitfall") and not force:
+                    candidates = find_near_duplicates(conn, payload["scope"], payload["kind"],
+                                                      payload["title"], payload["body"])
+                    if candidates:
+                        return dict(status="near_duplicate", scope=payload["scope"], kind=payload["kind"],
+                                    candidates=candidates, hint="请核对已有记忆，确认新增可用 force=true 重试。",
+                                    **extra)
+                result = self._append(conn, operation, **payload) | extra
                 if request_id is not None:
                     conn.execute("INSERT INTO request_log VALUES(?,?,?,?)",
                                  (request_id, digest, compact(result), now()))
             fault("committed")
+            try:
+                self._bind(resolution)
+            except (HubError, OSError):
+                logging.exception("记忆已提交，工作区绑定待重试")
+                result["binding_status"] = "pending"
             if sync:
                 try:
                     report = self.sync(mid=result["mid"])
                     if not (report["pending"] or report["conflicts"] or report["errors"]):
-                        done = dict(result, sync_status="synced")
-                        if request_id is not None:
-                            with self.db.write() as conn:
-                                conn.execute("UPDATE request_log SET result_json=? WHERE request_id=?",
-                                             (compact(done), request_id))
-                        return done
+                        result["sync_status"] = "synced"
                 except Exception:
                     logging.exception("记忆已提交，Markdown 同步待重试")
+            if request_id is not None and ("binding_status" in result or result["sync_status"] == "synced"):
+                try:
+                    with self.db.write() as conn:
+                        conn.execute("UPDATE request_log SET result_json=? WHERE request_id=?",
+                                     (compact(result), request_id))
+                except (HubError, OSError, sqlite3.Error):
+                    logging.exception("记忆已提交，未能更新请求回放状态")
             return result
 
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
@@ -133,6 +183,15 @@ class Service:
 
         created = now()
         parent_vuid = None
+        if operation == "supersede" and expected_vid is None and expected_vuid is None:
+            invalid("至少提供 expected_vid 或 expected_vuid")
+        if expected_vid is not None:
+            _check_vid(expected_vid)
+        if expected_vuid is not None and not is_uuid4(expected_vuid):
+            # v4 的交接调用把双标识视作一组版本前提，任一不符均报告版本冲突。
+            if operation == "handoff" and expected_vid is not None:
+                raise HubError("VERSION_CONFLICT", "交接版本标识不匹配，expected_vuid 必须是 UUID4")
+            invalid("expected_vuid 必须是 UUID4")
         continuing = expected_vid is not None or expected_vuid is not None
         if operation != "supersede":
             scope = line(scope, "scope")
@@ -151,8 +210,6 @@ class Service:
                 mid = row[0]
 
         if operation == "supersede" or continuing:
-            if expected_vid is not None or expected_vuid is None:
-                _check_vid(expected_vid)
             _check_mid(mid)
             old = conn.execute("SELECT * FROM current_version WHERE mid=?", (mid,)).fetchone()
             if old is None:
@@ -225,6 +282,7 @@ class Service:
         from .sync import Sync
 
         _check_mid(mid)
+        device = self.device_id
         with self.db.write() as conn:
             stamp = now()
             if column == "archived_at":
@@ -233,7 +291,7 @@ class Service:
                 row = conn.execute(f"""
                     UPDATE memory SET {column}=?,meta_updated_at=?,meta_device=? WHERE mid=?
                     RETURNING mid,archived_at,visibility,pinned,meta_updated_at,meta_device
-                """, (value, stamp, self.device_id, mid)).fetchone()
+                """, (value, stamp, device, mid)).fetchone()
             except sqlite3.IntegrityError as exc:
                 if column == "archived_at" and exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
                     raise HubError("SLOT_CONFLICT", "无法恢复，活跃槽位已被占用") from exc
@@ -305,33 +363,38 @@ class Service:
                 report["sync"] = dict(pending=len(mids), errors=[str(exc)])
         return report
 
-    def recall(self, scope, query="", **options):
+    def recall(self, scope=None, query="", *, workspace_path=None, **options):
         from .search import recall
         with self.db.read() as conn:
-            return recall(conn, line(scope, "scope"), query, **options)
+            resolution = self._scope(conn, scope, workspace_path)
+            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution), **options)
 
-    def browse(self, *, scope=None, query="", kinds=None, limit=50, include_expired=False,
-               include_archived=False):
+    def browse(self, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
+               include_expired=False, include_archived=False, reference_time=None, strict=False):
         from .search import browse
-        with self.db.read() as conn:
+        with (self.db.read_strict() if strict else self.db.read()) as conn:
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
+                          actor=actor, status=status, reference_time=reference_time,
                           include_expired=include_expired, include_archived=include_archived)
 
-    def timeline(self, *, mid=None, scope=None, kind=None, limit=50):
-        if (mid is None) == (scope is None) or (mid is not None and kind is not None):
+    def timeline(self, *, mid=None, scope=None, kind=None, limit=50, workspace_path=None):
+        if mid is not None and (scope is not None or kind is not None):
             invalid("指定 mid 或 scope 二者之一，kind 仅可配合 scope")
         if type(limit) is not int or not 1 <= limit <= 1000:
             invalid("limit 范围为 1..1000")
-        if mid is not None:
-            where, args = "m.mid=?", [_check_mid(mid)]
-        else:
-            where, args = "m.scope=?", [line(scope, "scope")]
-            if kind is not None:
-                if kind not in KINDS:
-                    invalid("未知的记忆类型")
-                where += " AND m.kind=?"
-                args.append(kind)
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
+            if mid is not None:
+                where, args = "m.mid=?", [_check_mid(mid)]
+                row = conn.execute("SELECT scope FROM memory WHERE mid=?", args).fetchone()
+                resolution = self._scope(conn, row["scope"] if row else None, workspace_path)
+            else:
+                resolution = self._scope(conn, scope, workspace_path)
+                where, args = "m.scope=?", [line(resolution["scope"], "scope")]
+                if kind is not None:
+                    if kind not in KINDS:
+                        invalid("未知的记忆类型")
+                    where += " AND m.kind=?"
+                    args.append(kind)
             items = []
             for row in conn.execute(f"""
                 SELECT m.scope, m.kind, m.slot, m.archived_at, m.visibility, m.pinned,
@@ -344,15 +407,137 @@ class Service:
                 item["tags"] = json.loads(item.pop("tags_json"))
                 item["is_superseded"] = row["superseded_by_vid"] is not None
                 items.append(item)
-        return {"items": items}
+        return {"items": items, **_alignment(resolution)}
 
-    def sync(self, *, check=False, limit=None, mid=None):
+    def meta(self, *, scope=None, workspace_path=None):
+        state = self.local_state.read_readonly()
+        clock = now()
+        with self.db.read_strict() as conn:
+            stats = {r["scope"]: dict(r) for r in conn.execute("""
+                SELECT m.scope, count(*) AS total,
+                       sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)) AS active
+                FROM memory m JOIN current_version v USING(mid) GROUP BY m.scope
+            """, (clock,))}
+            metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
+            hints = state["dir_hints"]
+            scopes = []
+            for name in sorted(stats.keys() | metadata.keys() | hints.keys()):
+                info = metadata.get(name)
+                scopes.append(dict(stats.get(name, dict(scope=name, total=0, active=0)),
+                                   display_name=info["display_name"] if info else "",
+                                   aliases=json.loads(info["aliases_json"]) if info else [],
+                                   dir_hints=hints.get(name, [])))
+            result = dict(schema_version=SCHEMA_VERSION, kinds=list(KINDS),
+                          required_slot_kinds=sorted(REQUIRED_SLOT), scopes=scopes)
+            if scope is None and workspace_path is None:
+                return result
+            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+            name = resolution["scope"]
+            counts = dict.fromkeys(KINDS, 0)
+            slots, handoffs = [], []
+            for row in conn.execute("""
+                SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at
+                FROM memory m JOIN current_version v USING(mid)
+                WHERE m.scope=? AND m.archived_at IS NULL ORDER BY m.kind,m.slot
+            """, (name,)):
+                if row["slot"] is not None:
+                    slots.append(dict(row))
+                if row["expires_at"] is None or row["expires_at"] > clock:
+                    counts[row["kind"]] += 1
+                    if row["kind"] == "handoff":
+                        handoffs.append(dict(row))
+            return dict(result, resolved_scope=name, scope_resolution=resolution, kind_counts=counts,
+                        active_handoffs=handoffs, slots=slots, **_alignment(resolution))
+
+    def merge_scope(self, source_scope, target_scope, *, dry_run=False):
+        from .cloud import _aliases
+        from .sync import Sync
+
+        source = line(source_scope, "source_scope")
+        target = line(target_scope, "target_scope")
+        if source == target or is_reserved_scope(source) or type(dry_run) is not bool:
+            invalid("源作用域不能是保留名称或等于目标，dry_run 必须为布尔值")
+        sync = Sync(self)
+
+        def preview(conn):
+            aliases = _aliases(conn)
+            if source in aliases or (target in aliases and not is_reserved_scope(target)):
+                invalid("请使用合并后的规范作用域名称")
+            count = conn.execute("SELECT count(*) FROM memory WHERE scope=?", (source,)).fetchone()[0]
+            if not count and not conn.execute("SELECT 1 FROM scope_meta WHERE scope=?", (source,)).fetchone():
+                state = self.local_state.read_readonly()
+                if source not in state["path_to_scope"].values() and source not in state["dir_hints"]:
+                    error = HubError("NOT_FOUND", "源作用域不存在")
+                    if not dry_run:
+                        raise error
+                    return dict(dry_run=True, source_scope=source, target_scope=target,
+                                move_count=0, conflicts=[error.as_dict()["error"]], can_merge=False)
+            conflicts = [dict(r) for r in conn.execute("""
+                SELECT 'SLOT_CONFLICT' AS code,a.kind,a.slot,a.mid AS source_mid,b.mid AS target_mid
+                FROM memory a JOIN memory b ON a.kind=b.kind AND a.slot=b.slot
+                WHERE a.scope=? AND b.scope=? AND a.archived_at IS NULL AND b.archived_at IS NULL
+                ORDER BY a.kind,a.slot
+            """, (source, target))]
+            return dict(dry_run=dry_run, source_scope=source, target_scope=target,
+                        move_count=count, conflicts=conflicts, can_merge=not conflicts)
+
+        if dry_run:
+            with self.db.read_strict() as conn:
+                report = preview(conn)
+                try:
+                    sync.clean_before_replace(conn, scope=source, target=target)
+                except HubError as exc:
+                    report["can_merge"] = False
+                    report["conflicts"].append(exc.as_dict()["error"])
+                return report
+
+        with file_lock(sync.lock):
+            with self.db.read() as conn:
+                old = sync.clean_before_replace(conn, scope=source, target=target)
+            device = self.device_id
+            with self.db.write() as conn:
+                report = preview(conn)
+                if report["conflicts"]:
+                    raise HubError("SLOT_CONFLICT", "源和目标有相同的活跃槽位，请先处理冲突")
+                stamp = now()
+                mids = sync.queue_scope_move(conn, source, old)
+                conn.execute("UPDATE memory SET scope=?,meta_updated_at=?,meta_device=? WHERE scope=?",
+                             (target, stamp, device, source))
+                names = {source}
+                for row in conn.execute("SELECT aliases_json FROM scope_meta WHERE scope IN (?,?)",
+                                        (source, target)):
+                    names.update(json.loads(row[0]))
+                names.discard(target)
+                conn.execute("DELETE FROM scope_meta WHERE scope=?", (source,))
+                conn.execute("""
+                    INSERT INTO scope_meta(scope,aliases_json,updated_at,updated_device) VALUES(?,?,?,?)
+                    ON CONFLICT(scope) DO UPDATE SET aliases_json=excluded.aliases_json,
+                        updated_at=excluded.updated_at, updated_device=excluded.updated_device
+                """, (target, compact(sorted(names)), stamp, device))
+            report["sync"] = sync.refresh_all_after_replace(mids=mids)
+            try:
+                self.local_state.remap_scope(source, target)
+                report["local_state_status"] = "synced"
+            except (HubError, OSError):
+                logging.exception("作用域已合并，本机映射待重试")
+                report["local_state_status"] = "pending"
+            return report
+
+    def sync(self, *, check=False, limit=None, mid=None, workspace_path=None):
         from .sync import Sync
         if mid is not None:
             _check_mid(mid)
         if limit is not None and (type(limit) is not int or limit < 1 or limit > 100000):
             invalid("同步条数须在 1..100000")
-        return Sync(self).run(check=check, limit=limit, mid=mid)
+        if workspace_path is None:
+            return Sync(self).run(check=check, limit=limit, mid=mid)
+        with self.db.read() as conn:
+            row = conn.execute("SELECT scope FROM memory WHERE mid=?", (mid,)).fetchone() if mid else None
+            resolution = self._scope(conn, row["scope"] if row else None, workspace_path)
+        report = Sync(self).run(check=check, limit=limit, mid=mid)
+        if not check and (report["imported"] or report["exported"]) and not report["errors"]:
+            self._bind(resolution)
+        return report | _alignment(resolution)
 
     def resolve(self, conflict_id, use, *, expected_vid=None):
         from .sync import Sync

@@ -1,6 +1,7 @@
 """官方 stdio 传输与低层工具回调。公告和参数类型校验共用同一份定义。"""
 import asyncio
 import logging
+import re
 import sqlite3
 
 from mcp.server import Server
@@ -28,9 +29,14 @@ async def _check_envelope(ctx, call_next):
 def _tools(agent):
     text = {"type": "string"}
     name = dict(text, minLength=1, maxLength=256)
+    workspace = dict(text, minLength=1, maxLength=1024)
+    scope_sources = [{"required": ["scope"]}, {"required": ["workspace_path"]}]
     kind = dict(text, enum=list(KINDS))
     mid = dict(text, pattern="^[0-9a-f]{32}$")
     vid = dict(type="integer", minimum=1, maximum=2**63 - 1)
+    vuid = dict(text, pattern="^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-"
+                              "[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
+    visibility = dict(text, enum=["shareable", "private"])
     tags = dict(type="array", items=dict(text, minLength=1, maxLength=64), maxItems=32)
     flag = dict(type="boolean", default=False)
     write = dict(title=dict(text, minLength=1, maxLength=512), body=text, tags=tags,
@@ -39,35 +45,40 @@ def _tools(agent):
                  expires_at=text, request_id=name)
 
     def tool(op, description, required, properties, **constraints):
-        schema = dict(type="object", properties=properties, required=required,
+        schema = dict(type="object", properties=dict(properties, workspace_path=workspace), required=required,
                       additionalProperties=False, **constraints)
         return Tool(name="memory_" + op, description=description, input_schema=schema)
 
     return {t.name: t for t in [
-        tool("recall", "检索项目记忆。空查询列举活跃项，历史版仅供追溯。", ["scope"],
+        tool("recall", "按 scope 或 workspace_path 检索记忆。空查询列举活跃项，历史版仅供追溯。", [],
              dict(scope=name, query=dict(text, maxLength=512, default=""), include_global=flag,
                   kinds=dict(type="array", items=kind, maxItems=len(KINDS)), tags=tags,
                   include_superseded=flag, limit=dict(type="integer", minimum=1, maximum=100, default=10),
                   token_budget=dict(type="integer", minimum=256, maximum=65536, default=4096),
                   budget_mode=dict(text, enum=["utf8_bytes", "estimated_tokens"], default="utf8_bytes"))),
-        tool("record", "新增记忆。decision、preference、handoff 须指定 slot。重试复用 request_id。",
-             ["scope", "kind", "title", "body"],
-             dict(write, scope=name, kind=kind, slot=name, importance=dict(write["importance"], default=0.5)),
+        tool("record", "按 scope 或 workspace_path 新增记忆。decision、preference、handoff 须指定 slot。"
+             "near_duplicate 后确认新增可复用 request_id 带 force=true 重试。",
+             ["kind", "title", "body"],
+             dict(write, scope=name, kind=kind, slot=name, importance=dict(write["importance"], default=0.5),
+                  force=flag, visibility=visibility, pinned=flag),
              **{"if": {"properties": {"kind": {"enum": sorted(REQUIRED_SLOT)}}},
                 "then": {"required": ["slot"]}}),
-        tool("supersede", "按当前 vid 追加新版。未提供的字段沿用旧值。",
-             ["mid", "expected_vid"], dict(write, mid=mid, expected_vid=vid)),
-        tool("handoff", "新建或接续交接。接续时必传当前 expected_vid。",
-             ["scope", "task", "title", "body"],
-             dict(write, scope=name, task=dict(name, maxLength=200), expected_vid=vid)),
-        tool("timeline", "指定 mid 获取单条演进链，或指定 scope 获取项目版本流。",
+        tool("supersede", "按当前 expected_vid 或 expected_vuid 追加新版。未提供的字段沿用旧值。",
+             ["mid"], dict(write, mid=mid, expected_vid=vid, expected_vuid=vuid),
+             anyOf=[{"required": ["expected_vid"]}, {"required": ["expected_vuid"]}]),
+        tool("handoff", "按 scope 或 workspace_path 新建交接。接续时传当前 expected_vid 或 expected_vuid。",
+             ["task", "title", "body"],
+             dict(write, scope=name, task=dict(name, maxLength=200), expected_vid=vid, expected_vuid=vuid,
+                  visibility=visibility, pinned={"type": "boolean"})),
+        tool("timeline", "指定 mid 获取单条演进链，或按 scope 或 workspace_path 获取项目版本流。",
              [], dict(mid=mid, scope=name, kind=kind,
                       limit=dict(type="integer", minimum=1, maximum=1000, default=50)),
-             oneOf=[{"required": ["mid"], "not": {"anyOf": [{"required": ["scope"]},
-                                                            {"required": ["kind"]}]}},
-                    {"required": ["scope"], "not": {"required": ["mid"]}}]),
+             oneOf=[{"required": ["mid"], "not": {"anyOf": [{"required": ["scope"]}, {"required": ["kind"]}]}},
+                    {"anyOf": scope_sources, "not": {"required": ["mid"]}}]),
         tool("sync_md", "双向同步 Markdown。check=true 只检查，mid 限单条，limit 限待办。",
              [], dict(check=flag, mid=mid, limit=dict(type="integer", minimum=1, maximum=100000))),
+        tool("meta", "只读列出作用域与记忆类型。指定 scope 或 workspace_path 可查看对齐、槽位与活跃交接。",
+             [], dict(scope=name)),
     ]}
 
 
@@ -95,6 +106,8 @@ def _validate(key, value, spec):
             value.encode("utf-8")
         except UnicodeEncodeError:
             invalid(f"{key} 含无效 Unicode 字符")
+        if "pattern" in spec and not re.fullmatch(spec["pattern"], value):
+            invalid(f"{key} 格式不合法")
 
 
 def _invoke(hub, tools, params):
@@ -117,6 +130,8 @@ def _invoke(hub, tools, params):
         if "actor" in props and "actor" not in args:
             args = dict(args, actor=props["actor"]["default"])
         op = tool.name.removeprefix("memory_")
+        if op == "supersede" and "expected_vid" not in args and "expected_vuid" not in args:
+            invalid("至少提供 expected_vid 或 expected_vuid")
         operation = hub.sync if op == "sync_md" else getattr(hub, op)
         result = operation(**args)
     except HubError as exc:

@@ -1,12 +1,13 @@
 """双 FTS5 只覆盖最新版本。历史召回显式走单独的版本表路径。"""
 
 from collections import defaultdict
+from datetime import datetime, timedelta
 import json
 import re
 from unicodedata import normalize
 
 from .budget import HAN, fold_text, pack, validate_budget
-from .models import KINDS, expiration, invalid, line, now, validate_tags
+from .models import KINDS, expiration, invalid, line, now, validate_body, validate_tags
 
 _CHINESE = re.compile(f"[{HAN}]+")
 _WORD = re.compile(r"[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*(?:\+\+|#)?")
@@ -167,8 +168,66 @@ def _items(conn, scores, successors, limit):
     return result
 
 
-def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=False,
-           include_archived=False, reference_time=None):
+def _features(text):
+    text = fold_text(text)
+    normalized = "".join(c for c in text if c.isalnum() or c in "+#")
+    pairs = {normalized[i:i + 2] for i in range(len(normalized) - 1)}
+    return normalized, pairs, re.findall(r"\d+", text)
+
+
+def _similarity(left, right):
+    # Dice 系数。编号、版本号等不同的模板文本不能仅凭其他部分相同判重。
+    a, x, numbers = left
+    b, y, other_numbers = right
+    if numbers != other_numbers:
+        return 0.0
+    if a == b:
+        return 1.0 if a else 0.0
+    if not x or not y:
+        return 0.0
+    return 2 * len(x & y) / (len(x) + len(y))
+
+
+def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_time=None):
+    if kind not in ("fact", "pitfall"):
+        return []
+    if type(limit) is not int or not 1 <= limit <= 100:
+        invalid("limit 必须是 1..100 的整数")
+    title = line(title, "title", 512)
+    body = validate_body(body)
+    clock = now() if reference_time is None else expiration(reference_time)
+    if not clock:
+        invalid("评测参考时间不能为空")
+    title_key, body_key = _features(title), _features(body)
+    # 短正文须有信息量足够的标题，且只接受归一化后相同的正文。
+    short = len(body_key[1]) < 4
+    if short and (not body_key[0] or len(title_key[1]) < 4):
+        return []
+    sample = normalize("NFKC", title + "\n" + body[:512])
+    terms, _, identifiers, _ = _queries(sample)
+    phrases = dict.fromkeys(s[:48] for s in sample.casefold().split() if len(s) >= 3)
+    tri = " OR ".join(_quote(s) for s in list(phrases)[:_MAX_TERMS])
+    filters, params = _filters(line(scope, "scope"), False, [kind], [], clock)
+    scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, limit, clock)
+    matches = []
+    for row in _items(conn, scores, {}, len(scores)):
+        title_score = _similarity(title_key, _features(row["title"]))
+        if title_score < (0.85 if short else 0.65):
+            continue
+        row_body_key = _features(row["body"])
+        if short and body_key[0] != row_body_key[0]:
+            continue
+        body_score = 1.0 if short else _similarity(body_key, row_body_key)
+        score = 0.35 * title_score + 0.65 * body_score
+        if body_score >= 0.80 and score >= 0.86:
+            item = {key: row[key] for key in ("mid", "vid", "vuid", "rev", "kind", "title",
+                                               "tags", "created_at")}
+            matches.append(dict(item, snippet=row["body"][:200], score=round(score, 6)))
+    return sorted(matches, key=lambda r: (r["score"], r["vid"]), reverse=True)[:limit]
+
+
+def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
+           include_expired=False, include_archived=False, reference_time=None):
     """在同一读快照中排序和计数，只为当前页读取完整正文。"""
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
@@ -187,8 +246,21 @@ def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=
         invalid("评测参考时间不能为空")
 
     where, params = [], []
-    if not include_archived:
+    if status is not None:
+        if status not in ("active", "with_expired", "archived", "recent_7d"):
+            invalid("未知的浏览状态")
+        include_archived = status == "archived"
+        include_expired = status in ("with_expired", "archived")
+    if status == "archived":
+        where.append("m.archived_at IS NOT NULL")
+    elif not include_archived:
         where.append("m.archived_at IS NULL")
+    if status == "recent_7d":
+        where.append("v.created_at >= ?")
+        params.append(expiration((datetime.fromisoformat(clock) - timedelta(days=7)).isoformat()))
+    if actor is not None:
+        where.append("v.actor=?")
+        params.append(line(actor, "actor"))
     if not include_expired:
         where.append("(v.expires_at IS NULL OR v.expires_at > ?)")
         params.append(clock)
@@ -228,7 +300,7 @@ def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=
 
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
-           variant="weighted", reference_time=None):
+           variant="weighted", reference_time=None, extra_meta=None):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -273,4 +345,4 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         for vid, successor, score in history:
             successors[vid] = successor
             scores[vid] = score
-    return pack(_items(conn, scores, successors, limit), needles, token_budget, budget_mode)
+    return pack(_items(conn, scores, successors, limit), needles, token_budget, budget_mode, extra_meta)

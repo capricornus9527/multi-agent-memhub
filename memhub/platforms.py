@@ -179,6 +179,23 @@ def render_snippet(platform, *, fmt=None, root=ROOT):
     invalid("未知的接入模板")
 
 
+def render_collaboration_rules(platform, *, root):
+    item = _platform(platform)
+    return (
+        f"{item['name']} · MemHub 协作规则（来源 {item['agent']}）\n"
+        "1. 开始任务先用 memory_meta 检查作用域、槽位和交接，再用 memory_recall 查上下文。"
+        "两次都传实际项目目录的绝对路径 workspace_path，不用服务进程的工作目录。\n"
+        "2. 通用偏好放 global，跨项目领域知识放 domain:*，项目决策与交接放项目 Scope。"
+        "显式 scope 优先，遇到对齐提示先核对 .memhub.json 和本机绑定。\n"
+        "3. memory_record 新建 fact 或 pitfall 遇到 near_duplicate 时先比对已有条目。"
+        "需要更新时优先 memory_supersede，确需新建才复用原 request_id 加 force=true 重试。\n"
+        "4. memory_supersede 或 memory_handoff 续写优先传当前版本的 expected_vuid"
+        "（兼容 expected_vid）。版本冲突时重读并合并变更。\n"
+        "5. private 仅自用，禁止对外出站。本机 MCP 仍可读，私有快照仍会备份，"
+        "接入的云端模型也可能看到。严禁将账号密码与密钥入库。"
+    )
+
+
 def _card(root, item):
     previews, exported_formats = {}, {}
     for fmt in FORMATS:
@@ -189,6 +206,7 @@ def _card(root, item):
             exported = dict(path=str(path), exists=exported_formats[fmt], format=fmt)
     default = BUILTIN_PLATFORMS.get(item["id"])
     return dict(item, builtin=default is not None, customized=default is not None and item != default,
+                rules_template=render_collaboration_rules(item, root=root),
                 previews=previews, exported=exported, exported_formats=exported_formats)
 
 

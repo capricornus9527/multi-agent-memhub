@@ -205,6 +205,11 @@ class Sync:
             _retry(slot.unlink, True)
         fault("slots_cleaned")
         if confirmed:
+            if (row["file_hash"] or "").startswith("replace:"):
+                previous = json.loads(row["file_hash"].removeprefix("replace:"))[1]
+                if previous:
+                    # 新路径已确认，旧路径清理成功后才撤销持久化意图。
+                    self._retire(row["mid"], *previous)
             self._remember(row["mid"], intent["vid"], disk_hash, intent=intent)
             return True
         with self.db.write() as conn:
@@ -270,15 +275,13 @@ class Sync:
         raw = _read(self._safe(relative_path(row)))
         if row["pending"] and (row["file_hash"] or "").startswith("replace:"):
             # 云盘替换后的旧文件头属于旧库，不能把旧 vid 当作新库的人工修改基线。
-            expected, previous = json.loads(row["file_hash"].removeprefix("replace:"))[:2]
+            expected = json.loads(row["file_hash"].removeprefix("replace:"))[0]
             if raw is not None and digest(raw) != expected:
                 if check:
                     self.report["new_conflicts"] += 1
                 else:
                     self._conflict(row, raw, "拉取后发布前文件被修改", digest(raw))
                 return
-            if previous and not check:
-                self._retire(mid, *previous)
             if check or self._publish(row, raw):
                 self.report["exported"] += 1
             return
@@ -316,13 +319,18 @@ class Sync:
         if check or self._publish(row, raw):
             self.report["exported"] += 1
 
-    def clean_before_replace(self, conn):
+    def clean_before_replace(self, conn, *, scope=None, target=None):
         """调用方持有 sync.lock。只信任此前已确认的受管文件，保留目录中的个人文件。"""
         old = {}
-        for row in conn.execute(_ROWS):
+        rows = conn.execute(_ROWS) if scope is None else conn.execute(_ROWS + " WHERE m.scope=?", (scope,))
+        for row in rows:
             if row["blocked"] or row["recovering"] or (row["file_hash"] or "").startswith("replace:"):
                 raise HubError("SYNC_PENDING", "请先完成 Markdown 同步与冲突处理")
             rel = relative_path(row)
+            if target is not None:
+                dest = relative_path(dict(row, scope=target))
+                if self._safe(dest).exists():
+                    raise HubError("DIRTY_VIEWS", f"目标路径存在未受管文件 {dest}")
             raw = _read(self._safe(rel))
             if raw is None:
                 continue
@@ -331,6 +339,18 @@ class Sync:
                 raise HubError("DIRTY_VIEWS", f"存在未入库的 Markdown 修改 {rel}")
             old[rel] = (row["mid"], fingerprint, row["header_vid"] if fingerprint == row["file_hash"] else row["vid"])
         return old
+
+    def queue_scope_move(self, conn, source, old):
+        previous = {mid: (str(rel), fingerprint) for rel, (mid, fingerprint, _) in old.items()}
+        mids = []
+        for mid, vid in conn.execute("""SELECT mid,vid FROM memory JOIN current_version USING(mid)
+                                       WHERE scope=?""", (source,)):
+            conn.execute("INSERT INTO md_outbox(mid,vid) VALUES(?,?) ON CONFLICT(mid) "
+                         "DO UPDATE SET vid=excluded.vid,failures=0", (mid, vid))
+            conn.execute("DELETE FROM md_state WHERE mid=?", (mid,))
+            self.queue_replacement(conn, mid, vid, "", previous.get(mid))
+            mids.append(mid)
+        return mids
 
     @staticmethod
     def queue_replacement(conn, mid, vid, expected, previous=None, *, old_vid=None):
@@ -376,11 +396,13 @@ class Sync:
         _retry(recovery.unlink)
         self.report["removed"] = self.report.get("removed", 0) + 1
 
-    def refresh_all_after_replace(self):
+    def refresh_all_after_replace(self, *, mids=None):
         """调用方持续持有 sync.lock，已释放 write.lock。发布失败不撤销已提交的库。"""
         self.report = dict(imported=0, exported=0, new_conflicts=0, errors=[], removed=0)
+        where = "" if mids is None else " WHERE m.mid IN (SELECT value FROM json_each(?))"
+        args = () if mids is None else (compact(mids),)
         with self.db.read() as conn:
-            rows = conn.execute(_ROWS).fetchall()
+            rows = conn.execute(_ROWS + where, args).fetchall()
         for row in rows:
             try:
                 self._one(row, False)
@@ -391,7 +413,7 @@ class Sync:
         except (HubError, OSError, UnicodeError) as exc:
             self._error("INDEX.md", exc)
         with self.db.read() as conn:
-            self.report["pending"] = conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0]
+            self.report["pending"] = conn.execute("SELECT count(*) FROM md_outbox m" + where, args).fetchone()[0]
         return self.report
 
     def refresh_index(self):

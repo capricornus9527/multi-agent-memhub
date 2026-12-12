@@ -12,12 +12,13 @@ import time
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
-from memhub.models import compact
+from memhub.db import SCHEMA_VERSION
+from memhub.models import KINDS, REQUIRED_SLOT, compact
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
 TOOLS = {
     "memory_recall", "memory_record", "memory_supersede",
-    "memory_handoff", "memory_timeline", "memory_sync_md",
+    "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
 }
 SCOPE = "双进程共享"
 TEXT = "第一行 🌏\n\n## 次级标题\n- 项目路径 E:\\测试\n- 标识符 memory_recall"
@@ -38,7 +39,7 @@ def frame(method, request_id=None, **params):
 class PipePeer:
     """按字节驱动 stdin，独立读线程为 stdout 的逐帧校验提供超时。"""
 
-    def __init__(self, case, name, *, killable=False, agent=None):
+    def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT):
         self.case = case
         self.log = case.root / f"{name}.stderr"
         args = arguments(case.root)
@@ -54,7 +55,7 @@ class PipePeer:
             args[len(FLAGS):len(FLAGS)] = ["-c", bootstrap]
         with self.log.open("wb") as err:
             self.proc = subprocess.Popen(
-                [PYTHON, *args], cwd=ROOT, env=environment(case.root),
+                [PYTHON, *args], cwd=cwd, env=environment(case.root),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             )
         case.addCleanup(self.close)
@@ -93,6 +94,7 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
+        self.case.assertEqual(len(tools), 7)
         self.case.assertCountEqual([t["name"] for t in tools], TOOLS)
         return {t["name"]: t["inputSchema"] for t in tools}
 
@@ -141,12 +143,30 @@ class MCPTests(HubCase):
         valid = dict(memory_record=dict(scope=SCOPE, kind="fact", title="x", body="y"),
                      memory_recall=dict(scope=SCOPE), memory_supersede=ref,
                      memory_handoff=dict(scope=SCOPE, task="abc", title="x", body="y"),
-                     memory_sync_md={}, memory_timeline=dict(scope=SCOPE))
+                     memory_sync_md={}, memory_timeline=dict(scope=SCOPE), memory_meta={})
         for i, (name, params) in enumerate(valid.items(), 3):
             with self.subTest(name=name):
                 peer.rejected(i, name, dict(params, check_only=True))
                 self.assertIs(schemas[name]["additionalProperties"], False)
                 self.assertEqual(schemas[name]["type"], "object")
+                self.assertNotIn("workspace_path", schemas[name]["required"])
+                self.assertEqual(schemas[name]["properties"]["workspace_path"],
+                                 dict(type="string", minLength=1, maxLength=1024))
+                peer.rejected(i + 10, name, dict(params, workspace_path=False))
+        self.assertEqual(schemas["memory_recall"]["required"], [])
+        self.assertEqual(schemas["memory_record"]["required"], ["kind", "title", "body"])
+        self.assertEqual(schemas["memory_handoff"]["required"], ["task", "title", "body"])
+        self.assertEqual(schemas["memory_supersede"]["required"], ["mid"])
+        self.assertEqual(schemas["memory_supersede"]["anyOf"],
+                         [{"required": ["expected_vid"]}, {"required": ["expected_vuid"]}])
+        by_mid, by_scope = schemas["memory_timeline"]["oneOf"]
+        self.assertEqual(by_mid["required"], ["mid"])
+        self.assertCountEqual(by_mid["not"]["anyOf"], [{"required": ["scope"]}, {"required": ["kind"]}])
+        self.assertEqual(by_scope["not"], {"required": ["mid"]})
+        record = schemas["memory_record"]["properties"]
+        for key in ("force", "pinned"):
+            self.assertEqual(record[key], dict(type="boolean", default=False))
+        self.assertEqual(record["visibility"]["enum"], ["shareable", "private"])
         cases = [
             ("memory_recall", []), ("memory_sync_md", None), ("memory_sync_md", "null"),
             ("memory_recall", {}), ("memory_recall", dict(scope=SCOPE, include_global=1)),
@@ -154,11 +174,19 @@ class MCPTests(HubCase):
             ("memory_recall", dict(scope=SCOPE, kinds=[True])),
             ("memory_record", dict(valid["memory_record"], importance=True)),
             ("memory_record", dict(valid["memory_record"], body=None)),
+            ("memory_record", dict(valid["memory_record"], pinned=1)),
+            ("memory_record", dict(valid["memory_record"], force="true")),
+            ("memory_record", dict(valid["memory_record"], visibility="public")),
+            ("memory_supersede", dict(mid="0" * 32)),
             ("memory_supersede", dict(ref, expected_vid=True)),
             ("memory_supersede", dict(ref, expected_vid="1")),
             ("memory_handoff", dict(valid["memory_handoff"], expected_vid=False)),
             ("memory_timeline", dict(scope=SCOPE, limit=True)),
             ("memory_timeline", dict(mid=first["mid"], scope=SCOPE)),
+            ("memory_timeline", dict(mid=first["mid"], kind="decision")),
+            ("memory_timeline", dict(kind="decision")),
+            ("memory_meta", dict(workspace_path="")),
+            ("memory_sync_md", dict(workspace_path="x" * 1025)),
             ("memory_sync_md", dict(mid="null")), ("memory_sync_md", dict(mid=None)),
             ("memory_sync_md", dict(check="false")), ("memory_sync_md", dict(limit=1.0)),
         ]
@@ -169,6 +197,187 @@ class MCPTests(HubCase):
         peer.rejected(51, "memory_record", RECORD, "SLOT_CONFLICT")
         self.assertEqual(self.hub.verify()["versions"], 2)
         self.assertEqual(self.hub.sync(check=True)["pending"], 1)
+
+    def test_meta_readonly_after_startup(self):
+        task = self.hub.handoff(SCOPE, "发布", "交接", "待验收")
+        peer = PipePeer(self, "meta")
+        peer.initialize()
+        # 启动会初始化设备并排空部分待办。单独观测工具调用，缺失的本机状态不能被重建。
+        state = self.hub.local_state
+        state.path.unlink()
+        state.lock.unlink()
+        (self.root / ".memhub.json").write_text(compact(dict(scope=SCOPE)), encoding="utf-8")
+        path = self.hub.db.path
+
+        def snapshot():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes())
+                    for p in (path, path.with_name(path.name + "-wal")) if p.exists()}
+
+        # 保持读快照，防止写入 WAL 后关闭连接又将其清理。
+        with self.hub.db.read() as conn:
+            conn.execute("SELECT count(*) FROM memory").fetchone()
+            before = snapshot()
+            overview = peer.call(3, "memory_meta")
+            self.assertEqual(overview["schema_version"], SCHEMA_VERSION)
+            self.assertCountEqual(overview["kinds"], KINDS)
+            self.assertCountEqual(overview["required_slot_kinds"], REQUIRED_SLOT)
+            scope, = overview["scopes"]
+            self.assertEqual((scope["scope"], scope["total"], scope["active"]), (SCOPE, 1, 1))
+            info = peer.call(4, "memory_meta", workspace_path=str(self.root))
+            self.assertEqual(info["resolved_scope"], SCOPE)
+            self.assertEqual(info["scope_resolution"]["source"], ".memhub.json")
+            self.assertEqual(info["kind_counts"]["handoff"], 1)
+            self.assertEqual(info["active_handoffs"][0]["vuid"], task["vuid"])
+            self.assertEqual(info["slots"][0]["mid"], task["mid"])
+            self.assertEqual(snapshot(), before)
+        self.assertFalse(state.path.exists())
+        self.assertFalse(state.lock.exists())
+
+    def test_expected_vuid_and_version_pairs(self):
+        peer = PipePeer(self, "versions")
+        peer.initialize()
+        first = peer.call(3, "memory_record", **RECORD)
+        task = dict(scope=SCOPE, task="部署", title="交接")
+        start = peer.call(4, "memory_handoff", **task, body="开始", pinned=True, visibility="private")
+        for i, (name, args, old, other) in enumerate((
+            ("memory_supersede", dict(mid=first["mid"]), first, start),
+            ("memory_handoff", task, start, first),
+        )):
+            with self.subTest(name=name):
+                base = 10 + i * 10
+                change = dict(args, body="续写")
+                both = dict(change, expected_vid=old["vid"])
+                peer.rejected(base, name, dict(change, expected_vuid="bad"))
+                peer.rejected(base + 1, name, dict(both, expected_vuid="00000000-0000-1000-8000-000000000000"))
+                peer.rejected(base + 2, name, dict(both, expected_vuid=other["vuid"]), "VERSION_CONFLICT")
+                peer.rejected(base + 3, name, dict(change, expected_vid=other["vid"],
+                                                  expected_vuid=old["vuid"]), "VERSION_CONFLICT")
+                new = peer.call(base + 4, name, **change, expected_vuid=old["vuid"])
+                self.assertEqual((new["rev"], new["parent_vuid"]), (2, old["vuid"]))
+                peer.rejected(base + 5, name, dict(change, expected_vuid=old["vuid"]), "VERSION_CONFLICT")
+                latest = peer.call(base + 6, name, **change, expected_vid=new["vid"], expected_vuid=new["vuid"])
+                chain = peer.call(base + 7, "memory_timeline", mid=old["mid"])["items"]
+                self.assertEqual([(v["vid"], v["vuid"]) for v in chain],
+                                 [(v["vid"], v["vuid"]) for v in (latest, new, old)])
+                items = peer.call(base + 8, "memory_recall", scope=SCOPE)["items"]
+                current = next(v for v in items if v["mid"] == old["mid"])
+                self.assertEqual((current["vid"], current["vuid"]), (latest["vid"], latest["vuid"]))
+                if name == "memory_handoff":
+                    self.assertEqual((current["pinned"], current["visibility"]), (1, "private"))
+
+    def test_near_duplicate_force_same_request(self):
+        peer = PipePeer(self, "duplicate")
+        peer.initialize()
+        for i, kind in enumerate(("fact", "pitfall")):
+            with self.subTest(kind=kind):
+                base = 10 + i * 10
+                args = dict(scope=kind, kind=kind, title="SQLite WAL 检查点",
+                            body="数据库写锁必须覆盖连接关闭和手动检查点。")
+                first = peer.call(base, "memory_record", **args)
+                retry = dict(args, request_id="retry-" + kind, title="ＳＱＬｉｔｅ WAL 检查点",
+                             visibility="private", pinned=True)
+                warning = peer.call(base + 1, "memory_record", **retry)
+                self.assertEqual(warning["status"], "near_duplicate")
+                candidate, = warning["candidates"]
+                self.assertEqual((candidate["mid"], candidate["title"], candidate["snippet"]),
+                                 (first["mid"], args["title"], args["body"]))
+                with self.hub.db.read() as conn:
+                    self.assertIsNone(conn.execute("SELECT 1 FROM request_log WHERE request_id=?",
+                                                   (retry["request_id"],)).fetchone())
+                saved = peer.call(base + 2, "memory_record", **retry, force=True)
+                self.assertNotEqual(saved["mid"], first["mid"])
+                self.assertEqual(peer.call(base + 3, "memory_record", **retry, force=True), saved)
+                latest, original = peer.call(base + 4, "memory_timeline", scope=kind)["items"]
+                self.assertEqual((latest["mid"], original["mid"]), (saved["mid"], first["mid"]))
+                self.assertEqual((latest["visibility"], latest["pinned"]), ("private", 1))
+
+    def test_workspace_alignment_and_conflicts(self):
+        repo = self.root / "项目"
+        workspace = repo / "src"
+        workspace.mkdir(parents=True)
+        (repo / ".git").mkdir()
+        config = repo / ".memhub.json"
+        config.write_text(compact(dict(scope=SCOPE)), encoding="utf-8")
+        path = str(workspace)
+        peer = PipePeer(self, "alignment")
+        peer.initialize()
+        note = dict(kind="fact", title="平台", body="本机")
+        task = dict(task="验收", title="交接", body="下一步")
+        first = peer.call(3, "memory_record", workspace_path=path, **note)
+        state = self.hub.local_state
+        binding = state.read_readonly()
+        self.assertEqual(binding["path_to_scope"], {os.path.normcase(path): SCOPE})
+        self.assertEqual(binding["dir_hints"], {SCOPE: [os.path.normcase(path)]})
+        handoff = peer.call(4, "memory_handoff", workspace_path=path, **task)
+        items = peer.call(5, "memory_recall", workspace_path=path)["items"]
+        self.assertCountEqual([v["mid"] for v in items], [first["mid"], handoff["mid"]])
+        item, = peer.call(6, "memory_timeline", workspace_path=path, kind="handoff")["items"]
+        self.assertEqual((item["scope"], item["vuid"]), (SCOPE, handoff["vuid"]))
+
+        explicit = dict(scope="临时", workspace_path=path)
+        saved = peer.call(7, "memory_record", **explicit, **note)
+        self.assertEqual(saved["scope_alignment"]["source"], ".memhub.json")
+        config.unlink()  # 后续只靠本机绑定给出建议。
+        info = peer.call(8, "memory_meta", workspace_path=path)
+        self.assertEqual(info["resolved_scope"], SCOPE)
+        self.assertEqual(info["scope_resolution"]["source"], "path_to_scope")
+        calls = [
+            ("memory_meta", explicit),
+            ("memory_recall", explicit),
+            ("memory_timeline", dict(explicit, kind="fact")),
+            ("memory_timeline", dict(mid=saved["mid"], workspace_path=path)),
+            ("memory_handoff", dict(explicit, **task)),
+            ("memory_supersede", dict(mid=saved["mid"], expected_vuid=saved["vuid"],
+                                      workspace_path=path, body="更新")),
+            ("memory_sync_md", dict(mid=saved["mid"], workspace_path=path, check=True)),
+        ]
+        for i, (name, args) in enumerate(calls, 9):
+            with self.subTest(name=name):
+                result = peer.call(i, name, **args)
+                hint = result["scope_alignment"]
+                self.assertEqual((hint["status"], hint["source"]), ("conflict", "path_to_scope"))
+                self.assertEqual((hint["used_scope"], hint["suggested_scope"]), ("临时", SCOPE))
+                if name in ("memory_recall", "memory_timeline"):
+                    self.assertEqual(result["items"][0]["mid"], saved["mid"])
+                self.assertEqual(state.read_readonly(), binding)
+        for i, scope in enumerate(("global", "domain:python")):
+            result = peer.call(20 + i, "memory_record", scope=scope, workspace_path=path, **note)
+            self.assertNotIn("scope_alignment", result)
+            item, = peer.call(22 + i, "memory_timeline", mid=result["mid"])["items"]
+            self.assertEqual(item["scope"], scope)
+        self.assertEqual(state.read_readonly(), binding)
+
+    def test_no_workspace_fallback_to_cwd(self):
+        # MCP 进程 cwd 有有效配置，缺参、相对路径或不存在的目录均不得命中它。
+        config = self.root / ".memhub.json"
+        config.write_text(compact(dict(scope="进程目录")), encoding="utf-8")
+        peer = PipePeer(self, "no-fallback", cwd=self.root)
+        peer.initialize()
+        self.assertEqual(peer.call(3, "memory_meta", workspace_path=str(self.root))["resolved_scope"],
+                         "进程目录")
+        self.assertNotIn("resolved_scope", peer.call(4, "memory_meta"))
+        repo = self.root / "独立项目"
+        (repo / ".git").mkdir(parents=True)
+        note = dict(kind="fact", title="测试", body="正文")
+        for i, path in enumerate((".", str(self.root / "不存在"), str(config), str(repo))):
+            with self.subTest(path=path):
+                base = 10 + i * 10
+                info = peer.call(base, "memory_meta", workspace_path=path)
+                self.assertIsNone(info["resolved_scope"])
+                peer.rejected(base + 1, "memory_recall", dict(workspace_path=path))
+                peer.rejected(base + 2, "memory_timeline", dict(workspace_path=path))
+                peer.rejected(base + 3, "memory_record", dict(note, workspace_path=path))
+                peer.rejected(base + 4, "memory_handoff",
+                              dict(task="发布", title="交接", body="正文", workspace_path=path))
+                saved = peer.call(base + 5, "memory_record", **note, scope=SCOPE, workspace_path=path)
+                self.assertNotIn("scope_alignment", saved)
+                synced = peer.call(base + 6, "memory_sync_md", mid=saved["mid"], check=True, workspace_path=path)
+                self.assertNotIn("scope_alignment", synced)
+        peer.rejected(50, "memory_record", note)
+        peer.rejected(51, "memory_recall", {})
+        state = self.hub.local_state.read_readonly()
+        self.assertEqual(state["path_to_scope"], {})
+        self.assertEqual(state["dir_hints"], {})
 
     def test_literal_null_and_agent_identity(self):
         a = PipePeer(self, "default")
@@ -227,6 +436,7 @@ class MCPTests(HubCase):
                 self.assertEqual(conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0], 1)
             for peer in (a, b):
                 tools = (await peer.list_tools()).tools
+                self.assertEqual(len(tools), 7)
                 self.assertCountEqual([t.name for t in tools], TOOLS)
                 self.assertTrue(all(t.output_schema is None for t in tools))
                 await call(peer, "memory_sync_md", check_only=True, error="INVALID_ARGUMENT")
@@ -249,7 +459,7 @@ class MCPTests(HubCase):
             result = await call(a, "memory_recall", scope=SCOPE, query="发布流程")
             self.assertEqual(result["items"][0]["vid"], latest["vid"])
             self.assertEqual(result["items"][0]["body"], "新版 🐦")
-            chain = await call(b, "memory_timeline", mid=first["mid"])
+            chain = await call(b, "memory_timeline", mid=first["mid"], workspace_path=str(self.root))
             stream = await call(a, "memory_timeline", scope=SCOPE, kind="decision")
             for data in (chain, stream):
                 self.assertCountEqual([v["rev"] for v in data["items"]], [1, 2])
