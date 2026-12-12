@@ -9,6 +9,7 @@ from unicodedata import normalize
 from .budget import HAN, fold_text, pack, validate_budget
 from .models import KINDS, expiration, invalid, line, now, validate_body, validate_tags
 
+PINNED_HEADING = "⚠️ 已排除方案与硬红线"
 _CHINESE = re.compile(f"[{HAN}]+")
 _WORD = re.compile(r"[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*(?:\+\+|#)?")
 _PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
@@ -147,8 +148,8 @@ def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, cloc
     return scores
 
 
-def _items(conn, scores, successors, limit):
-    top = sorted(scores, key=lambda vid: (scores[vid], vid), reverse=True)[:limit]
+def _items(conn, scores, successors, limit, *, pinned=()):
+    top = sorted(scores, key=lambda vid: (vid in pinned, scores[vid], vid), reverse=True)[:limit]
     if not top:
         return []
     slots = ",".join("?" for _ in top)
@@ -367,4 +368,14 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         for vid, successor, score in history:
             successors[vid] = successor
             scores[vid] = score
-    return pack(_items(conn, scores, successors, limit), needles, token_budget, budget_mode, extra_meta)
+    # 红线不依赖全文命中，仍须遵守作用域覆盖、标签、类型和过期规则。历史版本不置顶。
+    pinned = {r[0] for r in conn.execute(f"""
+        SELECT v.vid FROM memory m JOIN current_version v USING(mid)
+        WHERE m.pinned=1 AND {filters} ORDER BY v.vid DESC LIMIT ?
+    """, (*params, limit))}
+    for vid in pinned:
+        scores.setdefault(vid, 0.0)
+    rows = _items(conn, scores, successors, limit, pinned=pinned)
+    if pinned:
+        extra_meta = dict(extra_meta or {}, pinned_heading=PINNED_HEADING)
+    return pack(rows, needles, token_budget, budget_mode, extra_meta)

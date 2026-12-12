@@ -192,7 +192,14 @@ def render_collaboration_rules(platform, *, root):
         "4. memory_supersede 或 memory_handoff 续写优先传当前版本的 expected_vuid"
         "（兼容 expected_vid）。版本冲突时重读并合并变更。\n"
         "5. private 仅自用，禁止对外出站。本机 MCP 仍可读，私有快照仍会备份，"
-        "接入的云端模型也可能看到。严禁将账号密码与密钥入库。"
+        "接入的云端模型也可能看到。严禁将账号密码与密钥入库。\n"
+        "6. 用 pinned=1 置顶已排除方案与硬红线，接手前优先核对。"
+        '在 global 的固定槽位 slot="user_card" 维护 300 字个人说明书，仅 shareable 可出站。\n'
+        "7. 成果证据账本按项目记录真实成果。用 portfolio.overview 写概况，"
+        "portfolio.metrics 记录已核实的指标、口径和出处，portfolio.highlights 写贡献亮点。"
+        "严禁 AI 编造任何未核实的量化数字或指标。\n"
+        "8. 无 MCP 的仓库可用 hub.py brief --scope <项目> 预览，"
+        "核对后加 --write <仓库绝对目录> 完成 5 秒接力。接手时先读 .memhub/ACTIVE_BRIEF.md。"
     )
 
 

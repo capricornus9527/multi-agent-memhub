@@ -32,10 +32,20 @@ _STATUS = {
     "LENGTH_REQUIRED": 411, "PAYLOAD_TOO_LARGE": 413, "UNSUPPORTED_MEDIA_TYPE": 415,
     "INVALID_MD": 422, "LOCK_TIMEOUT": 503, "DB_BUSY": 503, "STOPPING": 503,
     "VERSION_CONFLICT": 409, "MD_CONFLICT": 409, "SLOT_CONFLICT": 409,
+    "NEAR_DUPLICATE": 409, "IO_ERROR": 503,
     "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409, "CONFLICT_PENDING": 409,
     "DIRTY_VIEWS": 409, "OPEN_CONFLICTS": 409, "CLOUD_CONFLICT_COPY": 409,
     "NOT_CONFIGURED": 409, "PUSH_PENDING": 409, "SCHEMA_MISMATCH": 409,
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
+}
+_IMPORT_ROUTES = {"import_preview", "import_apply"}
+_PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio"}
+_READ_PARAMS = {
+    "wakeup": {"scope"},
+    "context_pack": {"scope", "preset", "playbook"} | _PACK_FLAGS,
+    "user_card": set(),
+    "portfolio": {"scope"},
+    "distill": {"scope", "limit"},
 }
 
 
@@ -100,6 +110,32 @@ def _memories(hub, args):
     for item in data["items"]:
         _paths(hub, item)
     return data
+
+
+def _read_pack(hub, route, args):
+    if args.keys() - _READ_PARAMS[route]:
+        invalid("未知的查询参数")
+    if route == "wakeup":
+        return hub.wakeup_card(**args)
+    # 唤醒卡在聚合时读取本机映射。其余出口只校验本机状态，不分配设备标识。
+    hub.local_state.read_readonly()
+    if route == "user_card":
+        return hub.user_card()
+    if route == "portfolio":
+        return hub.portfolio_ledger(**args)
+    if route == "distill":
+        if "limit" in args:
+            if not re.fullmatch("[0-9]{1,3}", args["limit"]):
+                invalid("limit 必须是 1..100 的整数")
+            args["limit"] = int(args["limit"])
+        return hub.distill_pack(**args)
+    for name in _PACK_FLAGS & args.keys():
+        if args[name] not in ("0", "1", "false", "true"):
+            invalid(f"{name} 必须为 0、1、false 或 true")
+        args[name] = args[name] in ("1", "true")
+    if "playbook" in args:
+        args["playbooks"] = args.pop("playbook")
+    return hub.context_pack(**args)
 
 
 def _timeline(hub, mid):
@@ -268,6 +304,28 @@ def _markdown_path(hub, mid):
 
 def _write(server, route, key, body):
     hub = server.hub
+    if route == "import_apply":
+        return hub.apply_import(body)
+    if route == "promote":
+        required = {"expected_vuid", "target_scope"}
+        optional = {"kind", "slot", "title", "body", "tags", "importance", "pinned", "archive_source"}
+        if body.keys() - optional != required or not is_uuid4(body["expected_vuid"]):
+            invalid("须提供 UUID4 格式的 expected_vuid 和 target_scope，不接受其他未声明字段")
+        return hub.promote_memory(key, **body)
+    if route == "airdrop":
+        if body.keys() - {"target_dir", "scope", "preset", "playbooks"} - _PACK_FLAGS:
+            invalid("未知的空投参数")
+        target = line(body.pop("target_dir", None), "target_dir", 32768)
+        if "scope" in body:
+            body["scope"] = line(body["scope"], "scope")
+        if "playbooks" in body and not isinstance(body["playbooks"], list):
+            invalid("playbooks 必须为工作流列表")
+        if any(type(body[name]) is not bool for name in _PACK_FLAGS & body.keys()):
+            invalid("勾选项必须为布尔值")
+        try:
+            return hub.airdrop_brief(target, **body)
+        except OSError as exc:
+            raise HubError("IO_ERROR", "无法更新简报或 Git 排除规则，请检查目标目录和权限") from exc
     if route == "open-md":
         if body:
             invalid("打开 Markdown 不接受参数")
@@ -397,6 +455,14 @@ _ROUTES = {
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
     "/api/memories": ("memories", "GET"),
+    "/api/wakeup": ("wakeup", "GET"),
+    "/api/context-pack": ("context_pack", "GET"),
+    "/api/user-card": ("user_card", "GET"),
+    "/api/portfolio": ("portfolio", "GET"),
+    "/api/export/distill": ("distill", "GET"),
+    "/api/import/preview": ("import_preview", "POST"),
+    "/api/import/apply": ("import_apply", "POST"),
+    "/api/brief/airdrop": ("airdrop", "POST"),
     "/api/scopes/merge": ("merge", "POST"),
     "/api/conflicts": ("conflicts", "GET"),
     "/api/lifecycle": ("lifecycle", "GET"),
@@ -411,6 +477,7 @@ _ROUTES = {
 _DYNAMIC = (
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
+    (r"/api/memories/([^/]+)/promote", "promote", "POST"),
     (r"/api/memories/([^/]+)/archive", "archive", "POST"),
     (r"/api/memories/([^/]+)/pin", "pin", "POST"),
     (r"/api/memories/([^/]+)/visibility", "visibility", "POST"),
@@ -433,9 +500,12 @@ def _route(path):
     raise HubError("NOT_FOUND", "路径不存在")
 
 
-def _unique(pairs):
+def _unique(pairs, *, repeated=None):
     result = {}
     for key, value in pairs:
+        if key == repeated:
+            result.setdefault(key, []).append(value)
+            continue
         if key in result:
             invalid("参数不能重复")
         result[key] = value
@@ -501,8 +571,9 @@ class _Handler(BaseHTTPRequestHandler):
         if len(lengths) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
             invalid("Content-Length 无效")
         digits = lengths[0].lstrip("0") or "0"
-        if len(digits) > 5 or int(digits) > 65536:
-            raise HubError("PAYLOAD_TOO_LARGE", "请求体超过 64 KiB")
+        limit = 256 if route in _IMPORT_ROUTES else 64
+        if len(digits) > 6 or int(digits) > limit * 1024:
+            raise HubError("PAYLOAD_TOO_LARGE", f"请求体超过 {limit} KiB")
         size = int(digits)
         types = self.headers.get_all("Content-Type", [])
         if len(types) > 1:
@@ -519,7 +590,11 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique,
                               parse_constant=lambda _: invalid("非法 JSON 数值"))
-            if not isinstance(body, dict):
+            if route in _IMPORT_ROUTES and isinstance(body, dict) and set(body) == {"text"}:
+                body = body["text"]
+                if not isinstance(body, str):
+                    invalid("text 必须为字符串")
+            elif route not in _IMPORT_ROUTES and not isinstance(body, dict):
                 invalid("请求体必须是 JSON 对象")
             compact(body).encode("utf-8")  # 拒绝孤立代理码点和溢出为无穷大的数值。
         except (ValueError, RecursionError):
@@ -562,6 +637,8 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _overview(server)
             elif route == "memories":
                 data = _memories(hub, args)
+            elif route in _READ_PARAMS:
+                data = _read_pack(hub, route, args)
             elif route == "timeline":
                 data = _timeline(hub, key)
             elif route == "conflicts":
@@ -592,8 +669,9 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if re.search(r"%(?![a-fA-F0-9]{2})", query):
                 invalid("查询参数编码无效")
-            args = _unique(parse_qsl(query, keep_blank_values=True, strict_parsing=True,
-                                     errors="strict", max_num_fields=8))
+            pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict",
+                              max_num_fields=64 if route == "context_pack" else 8)
+            args = _unique(pairs, repeated="playbook" if route == "context_pack" else None)
         except ValueError:
             invalid("查询参数无效")
         if route == "index" and set(args) == {"token"}:
@@ -606,12 +684,24 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, (_ASSETS / key).read_bytes(), _TYPES[key])
             return
         self._authorize(writing)
-        if args and route != "memories":
+        if args and route != "memories" and route not in _READ_PARAMS:
             invalid("不支持额外查询参数")
-        if writing:
+        if route == "import_preview":
+            body = self._body(route)
+            server.hub.local_state.read_readonly()
+            self._json({"ok": True, "data": server.hub.preview_import(body)})
+        elif writing:
             with server.activity():
                 body = self._body(route)
                 data = _write(server, route, key, body)
+                if route == "import_apply":
+                    # 每条建议独立提交。保留成功项，避免客户端因冲突重放整批。
+                    errors = [r["error"] for r in data["results"] if not r["ok"]]
+                    if errors:
+                        error = next((e for e in errors if e["code"] == "INTERNAL_ERROR"), errors[0])
+                        status = _STATUS.get(error["code"], 500)
+                        self._json(dict(ok=False, data=data, error=dict(error, retryable=status == 503)), status)
+                        return
                 self._json({"ok": True, "data": data})
         else:
             self._get(route, key, args)

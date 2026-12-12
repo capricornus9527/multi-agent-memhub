@@ -8,6 +8,7 @@ import sqlite3
 import sys
 
 from .config import ROOT, generate, project_path
+from .context_pack import PRESETS
 from .models import HubError, KINDS, compact
 from .service import Service
 
@@ -27,7 +28,8 @@ def parser(json_errors=False):
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-        if name in ("meta", "record", "supersede", "handoff", "recall", "timeline", "sync"):
+        if name in ("meta", "record", "supersede", "handoff", "recall", "timeline", "sync",
+                    "brief", "search", "note"):
             p.add_argument("--workspace-path", help="用于解析作用域的工作区绝对目录")
         return p
 
@@ -69,29 +71,51 @@ def parser(json_errors=False):
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--token-budget", type=int, default=4096)
     p.add_argument("--budget-mode", choices=["utf8_bytes", "estimated_tokens"], default="utf8_bytes")
-    for name, desc in (("record", "创建记忆"), ("supersede", "追加新版本"), ("handoff", "任务交接")):
+    p = command("brief", "预览或空投接力简报")
+    p.add_argument("--scope")
+    p.add_argument("--preset", choices=PRESETS, default="quick_handoff")
+    p.add_argument("--write", metavar="DIR")
+    p.add_argument("--global", dest="include_global", action=argparse.BooleanOptionalAction)
+    p.add_argument("--user-card", dest="include_user_card", action=argparse.BooleanOptionalAction)
+    p.add_argument("--playbook", dest="playbooks", action="append")
+    p.add_argument("--portfolio", dest="include_portfolio", action="store_true")
+    p = command("search", "搜索本机记忆")
+    p.add_argument("query")
+    p.add_argument("--scope")
+    p.add_argument("--kind", dest="kinds", choices=KINDS, action="append")
+    p.add_argument("--actor")
+    p.add_argument("--status", choices=("active", "with_expired", "archived", "recent_7d"))
+    p.add_argument("--limit", type=int, default=10)
+    for name, desc in (("record", "创建记忆"), ("supersede", "追加新版本"), ("handoff", "任务交接"),
+                       ("note", "快捷录入记忆")):
         p = command(name, desc)
         if name != "supersede":
             p.add_argument("--scope")
             p.add_argument("--visibility", choices=("shareable", "private"), default=argparse.SUPPRESS)
             p.add_argument("--pinned", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS)
-        if name == "record":
+        if name in ("record", "note"):
             p.add_argument("--force", action="store_true", help="确认新增近似重复的记忆")
-            p.add_argument("--kind", choices=KINDS, required=True)
+            p.add_argument("--kind", choices=KINDS, required=name == "record", default="fact")
             p.add_argument("--slot")
         elif name == "handoff":
             p.add_argument("--task", required=True)
         else:
             p.add_argument("--mid", required=True)
-        if name != "record":
+        if name not in ("record", "note"):
             p.add_argument("--expected-vid", type=int)
             p.add_argument("--expected-vuid")
-        for flag in ("--title", "--body"):
-            p.add_argument(flag, required=name != "supersede")
+        if name == "note":
+            p.add_argument("title")
+            body = p.add_mutually_exclusive_group()
+            body.add_argument("body", nargs="?", default=argparse.SUPPRESS)
+            body.add_argument("--body", default=argparse.SUPPRESS)
+        else:
+            for flag in ("--title", "--body"):
+                p.add_argument(flag, required=name != "supersede")
         tags = p.add_mutually_exclusive_group()
         tags.add_argument("--tag", dest="tags", action="append")
         tags.add_argument("--clear-tags", dest="tags", action="store_const", const=[])
-        p.add_argument("--importance", type=float, default=0.5 if name == "record" else None)
+        p.add_argument("--importance", type=float, default=0.5 if name in ("record", "note") else None)
         p.add_argument("--actor", default="user")
         p.add_argument("--reason", default="")
         p.add_argument("--expires-at")
@@ -178,12 +202,23 @@ def dispatch(command, root, **params):
     if command == "launcher":
         from .launcher import create_shortcut
         return create_shortcut(root, **params)
-    readonly = (command in ("meta", "recall", "timeline", "verify")
+    readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search")
                 or command == "conflicts" and params["action"] == "list"
                 or command == "sync" and params["check"]
                 or command == "web" and not params.get("app")
                 or command == "merge_scope" and params["dry_run"])
     hub = Service(root, initialize=not readonly)
+    if command == "note":
+        if params["scope"] is None and params["workspace_path"] is None:
+            params["scope"] = "global"
+        return hub.record(body=params.pop("body", ""), **params)
+    if command == "search":
+        return hub.browse(strict=True, **params)
+    if command == "brief":
+        target = params.pop("write")
+        if target is not None:
+            return hub.airdrop_brief(target, **params)
+        return hub.context_pack(**params)
     if command == "web":
         from .web import serve
         return serve(hub, params["port"], open_browser=params.get("open", False),
@@ -226,6 +261,9 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     if result is not None:
+        if not as_json and args["command"] == "brief" and sys.stdout is not None:
+            print(result.get("markdown") or result.get("path", ""))
+            return 0
         compact_output = as_json or args["command"] == "recall"
         if sys.stdout is not None:
             print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))

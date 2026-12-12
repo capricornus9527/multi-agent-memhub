@@ -46,6 +46,57 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 `--json` 输出紧凑 JSON，召回始终采用紧凑格式。参数解析失败时，只要命令行包含 `--json`，stderr 就会输出一条 `INVALID_ARGUMENT` JSON 错误并退出 2。业务异常也在 stderr 输出 JSON 并退出 2，环境或一致性检查未通过时退出 1。成功写入返回 `mid`、`vid`、`rev` 和 `sync_status`。其中 `pending` 表示数据已提交，视图仍需检查。不要另发新请求重建同一条记忆。
 
+## 项目唤醒与接力
+
+Wave 3 的入口都在「记忆浏览」。顶部「手头在忙什么」列出跨作用域的活跃交接。点击胶囊会切换项目、清除其他筛选并打开详情。展开「30 秒项目唤醒卡」，先看 **⚠️ 已排除方案与硬红线**，再看活跃交接、近期决策与避坑、成果证据摘要。选定项目后，硬红线也包含 `global` 的置顶项。用详情页「置顶硬红线」或 CLI 的 `--pinned` 设置 `pinned=1`，符合筛选条件的置顶项在召回和上下文包中优先展示。
+
+### Context Pack 与个人说明书
+
+在作用域下拉框选好项目，打开「Context Pack / 5 秒接力」。打包只沿用作用域，不沿用关键词、来源和状态筛选。未指定作用域时会汇集多个项目，复制或写文件前请核对预览。
+
+| 场景 | 预设及初始行为 |
+| --- | --- |
+| 写代码 | `coding` 默认带上 `global` 和个人说明书 |
+| 独立冷审 | `cold_review` 默认不加全局偏好和说明书，略过未置顶的交接 |
+| 快速交接 & 接力棒 | `quick_handoff` 默认不加全局偏好和说明书，优先展示活跃交接 |
+
+可独立勾选 `global`、个人说明书、履历素材包，并从工作流下拉框附加 `domain:playbook` 或其他领域。说明书由本人或 AI 在 `global` 的固定槽位 `slot="user_card"` 维护，出站正文脱敏后最多 300 字。只有 `shareable` 可复制，缺失或为 `private` 时按钮会注明原因。更新已有说明书请按原 `mid` 续写。
+
+Context Pack、个人说明书、履历素材包、待提纯包和空投简报都只取活跃的 `shareable` 版本，排除 `private`，正则扫描凭证、邮箱、手机号和本机路径，附带 `mid`、`vuid`、时间与 `actor`。请检查排除数、脱敏统计和截断提示，分享前再复核原文语义。**本机唤醒卡、浏览、搜索和 MCP 能读取私有记忆，本机接入的云端模型也可能看到。**
+
+### 无 MCP 仓库与极简 CLI
+
+以下示例中的 `E:\项目\演示项目` 请换成实际存在的工作区绝对目录。
+
+```powershell
+& $py -B -u -X utf8 hub.py note '复核原则' '核实原始日志后再引用指标' --scope 演示项目 --kind decision --slot evidence --pinned
+& $py -B -u -X utf8 hub.py note '沟通偏好' --body '请用简体中文，先给结论。' --scope global --kind preference --slot user_card --visibility shareable
+& $py -B -u -X utf8 hub.py search '日志' --scope 演示项目 --kind decision --actor user --status active --limit 10 --json
+& $py -B -u -X utf8 hub.py brief --scope 演示项目 --preset coding --no-global --user-card --playbook domain:playbook --portfolio
+& $py -B -u -X utf8 hub.py brief --scope 演示项目
+& $py -B -u -X utf8 hub.py brief --scope 演示项目 --write 'E:\项目\演示项目'
+```
+
+- `note <标题> [正文]` 也接受 `--body`，默认新建 `fact`，未指定作用域和工作区时写入 `global`。可加 `--tag`、`--visibility private` 和 `--actor`。近似重复先比对，确认独立新增才加 `--force`。
+- `search <查询词>` 只读查询本机当前版本，默认返回 10 条，可重复传 `--kind`。状态支持 `active`、`with_expired`、`archived`、`recent_7d`。
+- `brief` 默认使用 `quick_handoff`，不传 `--write` 时只在终端预览。可用 `--global` / `--no-global` 和 `--user-card` / `--no-user-card` 覆盖预设，重复 `--playbook` 附加多个领域。三个命令均支持 `--workspace-path` 对齐作用域和 `--json` 输出结构化结果。
+
+在弹窗输入目标目录并点「空投简报」，或给相同的 `brief` 命令加 `--write`。空投会重新读取当前内容，原子更新目标下的 `.memhub/ACTIVE_BRIEF.md`。接手者先读这个文件即可。目标在 Git 仓库内时，工具按相对路径更新本机 `.git/info/exclude`，不改 `.gitignore`。已跟踪的简报、链接或重解析点会被拒绝。简报是生成时的副本，之后修改可见性不会自动更新已写出的文件。
+
+### 成果证据账本与经验升格
+
+在各项目中以 `portfolio.overview` 记录项目概况，`portfolio.metrics` 记录已验证的指标、条件和出处，`portfolio.highlights` 记录个人贡献和亮点。**严禁 AI 编造任何未核实的量化数字或指标。** 在唤醒卡中打开「成果证据账本」可按作用域查看并复制履历素材包。
+
+详情页点「升格经验」，选择 `global`、`domain:playbook` 或自定义 `domain:*`。管理台保留原记忆，使用当前 `vuid` 校验后新建经验。升格始终继承源记忆在写入事务中的 `visibility`，单独切换隐私不产生新正文版本。
+
+### 网页 AI 反哺
+
+1. 选择项目并打开「网页 AI 反哺」，点击「导出待提纯包并复制」。默认附上最近 30 条可分享记忆和回复模板。检查后自行粘贴给网页 AI。
+2. 将回复粘贴到管理台，点击「预览校验」。支持 JSON 列表、含 `items` 的对象或一个标记为 `json` 的 Markdown 围栏块，每批 1～50 条。预览只读，核对新增 `record`、续写 `supersede`、交接 `handoff`、升格 `promote` 的目标、当前版本、警告和生效可见性。
+3. 逐条勾选通过校验的建议，点击「确认入库」。续写、升格及已占槽的交接须带 `expected_vuid`，管理台会从预览中的当前版本补齐。提交时逐条重新校验，遇到 `VERSION_CONFLICT` 先重读再合并，遇到 `SLOT_CONFLICT` 先核对占槽条目。已成功的条目不会回滚，只重试失败项。
+
+本机 HTTP 接口的 `POST /api/import/preview` 可接收 `{"text":"网页回复"}`，`POST /api/import/apply` 提交勾选的 `{"items":[...]}`。两者均校验同源、会话和 CSRF，请求体上限为 256 KiB，其余写接口保持 64 KiB。逐项入库有失败时 HTTP 状态和 `error` 对应首个失败项，`data.results` 仍列出每项结果，`data.applied` 给出已成功条数。
+
 ## MCP 7 个工具
 
 每次调用都返回一个 `TextContent`，其 `text` 可直接解析为 JSON。参数错误、未知工具及业务失败统一标记 `is_error=true`，例如 `{"error":{"code":"VERSION_CONFLICT","message":"当前 vid 为 2，请先重读"}}`。连接使用官方 SDK 的 stdio 协商。启动时限量处理 16 条待同步记忆，后续写入自动同步对应记忆。人工编辑完成后显式调用同步。
@@ -93,7 +144,7 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 第一条命令在指定根目录生成 **MemHub 管理台.lnk**，可用 `--name` 自定名称。双击快捷方式与第二条命令效果相同，自动初始化数据库并优先使用 Edge 或 Chrome 独立窗口，找不到时回退到默认浏览器。最后一个窗口关闭后默认等待 3 秒，刷新重连可继续使用。启动后 30 秒未连接会自动退出，正在执行的写入会先完成。
 
-普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选仅用于查找。
+普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选影响浏览和打包范围，不提供访问隔离。
 
 「记忆浏览」可组合关键词、作用域、类型、当前版本来源和状态筛选。默认「活跃」排除过期和归档项，「含过期」仍排除归档项，「已归档」单独列出归档项，「近 7 天」只看当前版本在最近 7 天内创建的活跃记忆。
 

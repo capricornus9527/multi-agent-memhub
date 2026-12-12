@@ -89,14 +89,36 @@ header { margin-bottom: 23px }
 .pill { color: var(--tone); background: var(--bg); flex: none }
 .tag { color: #536960; background: #f0f4f2; font-weight: 400 }
 .split { display: grid; grid-template-columns: minmax(256px, 34%) 1fr; gap: 20px; align-items: start }
-#list { gap: 10px; max-height: calc(100dvh - 232px); overflow-y: auto; padding: 3px; margin: -3px; scrollbar-width: thin }
+#wakeupCard { margin-bottom: 16px; padding: 0 18px }
+#wakeupCard summary { list-style: none; gap: 16px; min-height: 58px; padding: 10px 0 }
+#wakeupCard summary > .row:first-child, .wake-toggle { flex: none }
+#wakeupCard summary svg, .wake-toggle { color: var(--teal) }
+.wake-toggle { font-size: 13px; margin-left: auto }
+.wake-toggle::after { content: ""; display: inline-block; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: 0 3px 3px 10px }
+#wakeupCard[open] .wake-toggle::after { transform: rotate(225deg); margin-bottom: 0 }
+#handoffStrip { overflow-x: auto; gap: 7px; padding: 3px; scrollbar-width: thin }
+.handoff-chip { flex: none; max-width: 220px; border: 0; border-radius: 20px; background: var(--tint); color: var(--teal); font-size: 13px; padding: 5px 12px }
+.handoff-chip:hover { background: #dcefe9 }
+#wakeContent { max-height: 47dvh; overflow-y: auto; padding: 12px 4px 16px; border-top: 1px solid var(--line); scrollbar-width: thin }
+.wake-group h3 { margin-bottom: 5px; font-size: 14px }
+.redlines { background: #fff8e9; color: #875113; border-radius: 10px; padding: 12px }
+.wake-group .hint { margin-top: 4px }
+.wake-entry { display: block; text-align: left; width: 100%; padding: 7px 9px; border: 0; background: transparent; font-weight: 400 }
+.wake-entry:hover { background: var(--tint) }
+.wake-entry strong { margin-left: 10px }
+.wake-entry .excerpt { margin-top: 2px }
+.wake-recent { display: grid; grid-template-columns: 1fr 1fr; gap: 16px }
+.wake-tools { padding: 12px 0; border-top: 1px solid var(--line) }
+.wake-tools button { font-size: 13px; color: var(--teal); padding: 7px 10px }
+#list { gap: 10px; overflow-y: auto; padding: 3px; margin: -3px; scrollbar-width: thin }
 .tile { display: block; width: 100%; padding: 16px; text-align: left; border-radius: 12px; font-weight: 400 }
 .tile[aria-pressed=true] { background: var(--tint); border-color: var(--teal); box-shadow: inset 0 0 0 .5px var(--teal) }
 .tile strong { display: block; font-size: 15px; font-weight: 600; margin: 10px 0 5px }
 .tile time { flex: none; font-size: 12px; color: var(--mute) }
 .ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
 .excerpt { color: var(--mute); font-size: 13px; line-height: 1.6; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden }
-#reader { max-height: calc(100dvh - 232px); overflow: auto; scrollbar-width: thin; padding: clamp(20px, 2.3vw, 36px) }
+#reader { overflow: auto; scrollbar-width: thin; padding: clamp(20px, 2.3vw, 36px) }
+#list, #reader { max-height: max(330px, 100dvh - 306px) }
 #reader h2 { margin: 13px 0 11px; font-size: 22px }
 #reader .plain { font-size: 13px; color: var(--teal); padding: 5px }
 .badges { gap: 6px; margin-top: 9px }
@@ -183,6 +205,33 @@ pre { font: 13px/1.75 var(--mono); tab-size: 2; white-space: pre-wrap; overflow-
 .fields textarea { resize: vertical }
 dialog { width: min(500px, 93vw); border: none; padding: 26px; border-radius: 18px; color: inherit; box-shadow: 0 16px 65px #092b2733; overflow-wrap: anywhere }
 dialog::backdrop { background: #112a2870; backdrop-filter: blur(3px) }
+dialog.tool { width: min(760px, 94vw); max-height: 90dvh; padding-top: 0; scrollbar-width: thin }
+.tool-heading { position: sticky; top: 0; background: white; border-bottom: 1px solid var(--line); padding: 15px 0 12px; margin-bottom: 16px; z-index: 1 }
+.tool-heading button { flex: none }
+.tool .hint, .tool .error { margin: 0 }
+.tool .hint:empty, .tool .error:empty, #importRows:empty { display: none }
+.tool .snippet { max-height: 28dvh; min-height: 85px; padding: 12px 15px; scrollbar-width: thin }
+.tool .row > [role=status] { flex: 1 1 240px }
+.tool .personal { background: var(--tint); border-radius: 10px; padding: 10px 12px }
+.personal button { color: var(--teal); font-size: 13px }
+#presets { margin: 10px 0 }
+#packOptions { gap: 8px 16px; font-size: 13px }
+#packOptions label, .import-row label { cursor: pointer }
+.tool input[type=checkbox] { margin: 0; vertical-align: middle; accent-color: var(--teal); width: 16px; height: 16px; flex: none }
+#playbook { max-width: 100%; padding: 6px 9px }
+.drop { padding-top: 14px; border-top: 1px solid var(--line) }
+.drop label, .tool label[for] { font-weight: 600 }
+.drop .row, #dropResult, #portfolioStats, #ledger, #distillText, .import-row pre { margin-top: 10px }
+#targetDir { flex: 1 1 260px }
+#importText { resize: vertical; max-height: 35dvh; font: 13px/1.6 var(--mono) }
+.import-actions { position: sticky; bottom: -1px; background: white; border-top: 1px solid var(--line); padding: 12px 0 }
+.import-row, .ledger-group { border-radius: 10px; border: 1px solid var(--line); padding: 14px }
+.import-row .warning { white-space: pre-line }
+.import-row > p, .ledger-group .body { margin-top: 6px }
+.ledger-group h3 { color: var(--teal); font-size: 17px }
+.ledger-group > div { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 12px }
+.ledger-group .tag { margin: 0 8px 5px }
+.ledger-group .hint { margin-top: 4px }
 #modalBody { margin: 16px 0 23px; white-space: pre-line }
 #modalError { color: var(--red); margin-bottom: 12px }
 #toast { position: fixed; inset: auto 50% 28px auto; transform: translateX(50%); width: max-content; max-width: 90vw; padding: 12px 22px; border-radius: 10px; background: #184640; color: white; box-shadow: 0 5px 22px #133a3026; overflow-wrap: anywhere; z-index: 2 }
@@ -196,7 +245,7 @@ dialog::backdrop { background: #112a2870; backdrop-filter: blur(3px) }
   footer .row { display: none }
   #stats { margin: 0 }
   main { margin: 0; padding: 20px }
-  #list, #reader { max-height: calc(100dvh - 280px) }
+  #list, #reader { max-height: max(300px, 100dvh - 354px) }
 }
 @media (max-width: 760px) {
   .cloud-summary { grid-template-columns: 1fr; gap: 12px; padding: 14px }
@@ -223,6 +272,15 @@ dialog::backdrop { background: #112a2870; backdrop-filter: blur(3px) }
   #list { max-height: 280px }
   #reader { max-height: none }
   .card, #reader { padding: 16px }
+  #wakeupCard { padding: 0 12px }
+  #wakeupCard summary { flex-wrap: wrap; gap: 6px; font-size: 13px }
+  #handoffStrip { order: 3; flex-basis: 100% }
+  .wake-recent { grid-template-columns: 1fr }
+  .wake-tools { gap: 6px }
+  dialog.tool { padding: 0 15px 12px }
+  .tool-heading h2 { font-size: 16px }
+  #playbook { width: 100% }
+  .tool .row > [role=status] { flex-basis: 165px }
   .actions button { flex: auto }
   .tabs button { font-size: 12px }
   .fields { grid-template-columns: 1fr }

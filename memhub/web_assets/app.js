@@ -56,7 +56,9 @@ async function api(url, body, method = 'POST') {
   });
   const result = await response.json();
   if (!result.ok) {
-    throw Object.assign(new Error(result.error.message), {status: response.status, code: result.error.code});
+    throw Object.assign(new Error(result.error.message), {
+      status: response.status, code: result.error.code, data: result.data
+    });
   }
   return result.data;
 }
@@ -67,11 +69,14 @@ function failure(error, inDialog = false) {
   else toast(message, true);
 }
 
-async function copyText(text) {
+async function copyText(text, status, current = () => true) {
   try {
     await navigator.clipboard.writeText(text);
-    toast('已复制到剪贴板');
+    if (!current()) return;
+    if (status) status.textContent = '已复制 · ' + status.textContent.replace(/^已复制 · /, '');
+    else toast('已复制到剪贴板');
   } catch {
+    if (!current()) return;
     const input = el('textarea');
     input.readOnly = true;
     input.rows = 6;
@@ -155,7 +160,10 @@ async function refresh() {
     $('actor').replaceChildren(option('全部来源', ''), ...state.actors.map(a => option(a, a)));
     if (state.actors.includes(actor)) $('actor').value = actor;
     $('mergeScope').disabled = state.scopes.length < 2 || !state.scopes.some(canMove);
-    if (page === 'browse') return await search();
+    if (page === 'browse') {
+      loadWakeup();
+      return await search();
+    }
     if (page === 'sync') {
       const [md, cloud, conflicts] = await Promise.allSettled([
         api('/api/conflicts'), api('/api/cloud/status'), api('/api/cloud/conflicts')
@@ -250,6 +258,81 @@ $('clear').addEventListener('click', () => {
   search();
 });
 for (const key of ['scope', 'actor', 'status']) $(key).addEventListener('change', search);
+$('scope').addEventListener('change', loadWakeup);
+
+const slots = {
+  'portfolio.overview': '项目概况', 'portfolio.metrics': '实测指标', 'portfolio.highlights': '贡献亮点'
+};
+let wakeId = 0;
+
+function scoped(path) {
+  return path + ($('scope').value ? '?' + new URLSearchParams({scope: $('scope').value}) : '');
+}
+
+function locate(item) {
+  $('wakeupCard').open = false;
+  $('scope').value = item.scope;
+  kind = $('query').value = $('actor').value = '';
+  $('clear').hidden = true;
+  $('status').value = 'active';
+  renderKinds();
+  loadWakeup();
+  search({jumpMid: item.mid});
+}
+
+function wakeGroup(title, items) {
+  const group = el('div', 'wake-group');
+  group.append(el('h3', '', title));
+  if (!items.length) group.append(el('small', '', '暂无记录'));
+  for (const item of items) {
+    const entry = button('', () => locate(item), 'wake-entry');
+    const meta = item.scope + (item.visibility === 'private' ? ' · 仅自用' : '');
+    entry.append(el('small', '', meta), el('strong', '', item.title), el('span', 'excerpt', item.body));
+    group.append(entry);
+  }
+  return group;
+}
+
+async function loadWakeup() {
+  const id = ++wakeId, scope = $('scope').value;
+  const strip = $('handoffStrip'), content = $('wakeContent');
+  strip.replaceChildren(el('small', '', '正在读取…'));
+  content.replaceChildren();
+  try {
+    const data = await api(scoped('/api/wakeup'));
+    if (id !== wakeId) return;
+    strip.replaceChildren();
+    for (const item of data.active_handoffs) {
+      const chip = button('', event => {
+        event.preventDefault();
+        locate(item);
+      }, 'handoff-chip');
+      chip.title = item.scope + ' · ' + item.title;
+      chip.append(el('span', 'ellipsis', chip.title));
+      strip.append(chip);
+    }
+    if (!strip.childElementCount) strip.append(el('small', '', '暂无活跃交接'));
+    const redlines = wakeGroup('⚠️ 已排除方案与硬红线', data.pinned_redlines);
+    redlines.classList.add('redlines');
+    const recent = el('div', 'wake-recent');
+    recent.append(wakeGroup('近期决策', data.recent_decisions), wakeGroup('近期避坑', data.recent_pitfalls));
+    const summary = el('div', 'wake-group');
+    summary.append(el('h3', '', '成果证据摘要'));
+    const evidence = Object.entries(data.portfolio_summary);
+    for (const [name, available] of evidence) {
+      summary.append(el('p', 'hint', name + ' · ' + available.map(slot => slots[slot]).join(' / ')));
+    }
+    if (!evidence.length) summary.append(el('small', '', '暂无成果证据'));
+    content.append(redlines, wakeGroup('活跃交接', scope ? data.scope_handoffs : data.active_handoffs),
+      recent, summary);
+    $('playbook').replaceChildren(option('不附加工作流', ''),
+      ...data.available_playbooks.map(name => option(name, name)));
+  } catch (error) {
+    if (id !== wakeId) return;
+    strip.replaceChildren(el('small', 'danger', '交接读取失败'));
+    content.replaceChildren(el('p', 'error', error.message));
+  }
+}
 
 function scopeLabel(s) {
   return s.display_name ? s.display_name + '（' + s.scope + '）' : s.scope;
@@ -332,7 +415,7 @@ $('mergeScope').addEventListener('click', () => {
   preflight();
 });
 
-async function search() {
+async function search({jumpMid} = {}) {
   clearTimeout(timer);
   if (!overview || page !== 'browse') return;
   const id = ++searchId;
@@ -343,7 +426,19 @@ async function search() {
   try {
     const {items, total_matched: count} = await api('/api/memories?' + params);
     if (id !== searchId || page !== 'browse') return;
-    $('count').textContent = count > items.length ? '显示前 100 条，共 ' + count + ' 条' : '共 ' + count + ' 条';
+    // 置顶条目或交接可能早于浏览列表的前 100 条。
+    let history;
+    if (jumpMid && !items.some(item => item.mid === jumpMid)) {
+      history = await api('/api/memories/' + jumpMid + '/timeline');
+      if (id !== searchId || page !== 'browse') return;
+      const current = history.items[0];
+      if (current.scope !== $('scope').value || current.archived_at ||
+          (current.expires_at && new Date(current.expires_at) <= new Date())) {
+        throw new Error('条目已变更，请刷新后重新定位。');
+      }
+      items.unshift(current);
+    }
+    $('count').textContent = (count > items.length ? '显示 ' + items.length + ' 条，' : '') + '共 ' + count + ' 条';
     $('list').replaceChildren();
     $('reader').replaceChildren();
     $('empty').hidden = !!items.length;
@@ -362,6 +457,7 @@ async function search() {
         $('actor').value = '';
         $('status').value = 'active';
         renderKinds();
+        loadWakeup();
         search();
       };
       return true;
@@ -375,7 +471,10 @@ async function search() {
       tile.append(meta, el('strong', 'ellipsis', item.title), el('span', 'excerpt', item.body), badges(item, true));
       $('list').append(tile);
     }
-    read(items.find(item => item.mid === selected) || items[0]);
+    read(items.find(item => item.mid === (jumpMid || selected)) || items[0], !!jumpMid, history);
+    if (jumpMid && !matchMedia('(max-width: 760px)').matches) {
+      $('list').querySelector('[aria-pressed=true]')?.scrollIntoView({block: 'nearest'});
+    }
     return true;
   } catch (error) {
     if (id === searchId) failure(error);
@@ -422,10 +521,40 @@ function governance(item) {
     action(item.archived_at ? '恢复' : '归档', 'archive', {archived: !item.archived_at},
       item.archived_at ? '已恢复记忆' : '已归档记忆')
   );
+  if (!item.archived_at) actions.append(button('升格经验', () => promote(item)));
   return actions;
 }
 
-async function read(item, jump = false) {
+function promote(item) {
+  const fields = el('div', 'fields merge-fields');
+  const target = el('select');
+  target.setAttribute('aria-label', '升格目标');
+  target.append(option('global · 全局', 'global'), option('domain:playbook · 工作流', 'domain:playbook'),
+    option('自定义 domain:*', 'custom'));
+  const custom = el('input');
+  custom.placeholder = 'domain:领域名';
+  custom.setAttribute('aria-label', '自定义领域作用域');
+  custom.hidden = true;
+  target.onchange = () => {
+    custom.hidden = target.value !== 'custom';
+    custom.required = !custom.hidden;
+    if (!custom.hidden) custom.focus();
+  };
+  fields.append(el('strong', '', item.title), target, custom,
+    el('p', 'hint', '将新建一条经验并保留原记忆，继承原记忆提交时的 visibility（当前为 ' +
+      item.visibility + '）。'), el('code', 'hint', 'vuid ' + item.vuid));
+  showDialog('升格经验', fields, '确认升格', async () => {
+    const scope = target.value === 'custom' ? custom.value.trim() : target.value;
+    if (target.value === 'custom' && !/^domain:\s*\S/.test(scope)) throw new Error('请填写 domain:领域名');
+    const result = await api('/api/memories/' + item.mid + '/promote', {
+      target_scope: scope, expected_vuid: item.vuid
+    });
+    if (await refresh()) toast('已升格到 ' + scope + ' · ' + result.visibility +
+      (result.sync_status === 'pending' ? ' · Markdown 待同步' : ''));
+  });
+}
+
+async function read(item, jump = false, timeline) {
   const id = ++readerId;
   selected = item.mid;
   for (const tile of $('list').children) tile.setAttribute('aria-pressed', tile.dataset.mid === selected);
@@ -452,7 +581,7 @@ async function read(item, jump = false) {
   panel.scrollTop = 0;
   if (jump && matchMedia('(max-width: 760px)').matches) panel.scrollIntoView();
   try {
-    const {items} = await api('/api/memories/' + selected + '/timeline');
+    const {items} = timeline || await api('/api/memories/' + selected + '/timeline');
     if (id !== readerId) return;
     if (items[0].vid !== item.vid || items[0].vuid !== item.vuid) {
       history.append(el('p', 'warning', '这条记忆已更新，刷新后可查看最新内容。'));
@@ -473,6 +602,324 @@ async function read(item, jump = false) {
     }
   } catch (error) {
     if (id === readerId) failure(error);
+  }
+}
+
+for (const dialog of document.querySelectorAll('dialog.tool')) {
+  const close = dialog.querySelector('[data-close]');
+  close.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (close.disabled) event.preventDefault(); };
+  dialog.onclose = () => { if (!dialog.open) invalidateTool(dialog.id); };
+}
+
+let toolRequestId = 0;
+const toolRequests = new Map();
+function toolRequest(dialogId, channel = dialogId) {
+  const id = ++toolRequestId, scope = $('scope').value;
+  toolRequests.set(channel, id);
+  return () => toolRequests.get(channel) === id && $(dialogId).open && $('scope').value === scope;
+}
+
+function invalidateTool(id) {
+  toolRequests.delete(id);
+  if (id === 'packDialog') toolRequests.delete('card');
+  if (id === 'feedbackDialog') {
+    ++importId;
+    $('distill').disabled = false;
+  }
+}
+
+function openTool(id) {
+  // close 事件可能在快速重开后才送达。
+  invalidateTool(id);
+  const dialog = $(id);
+  dialog.querySelector('.tool-scope').textContent = $('scope').value ||
+    (id === 'packDialog' ? '全部项目 · global 和工作流单独选择' : '全部作用域');
+  dialog.showModal();
+  dialog.scrollTop = 0;
+}
+
+function packStats(data) {
+  const hits = Object.entries(data.redactions).map(([label, count]) => label + ' ' + count);
+  return '已排除 private ' + data.excluded_private_count + ' 条 · 脱敏 ' +
+    (hits.join('、') || '0 处') + (data.truncated ? ' · 内容已截断' : '');
+}
+
+function report(node, text, error = false) {
+  node.className = error ? 'error' : 'hint';
+  node.textContent = text;
+}
+
+async function loadCard(copy = false) {
+  const current = toolRequest('packDialog', 'card');
+  const state = $('cardState');
+  $('copyCard').disabled = true;
+  report(state, '正在读取…');
+  try {
+    const card = await api('/api/user-card');
+    if (!current()) return;
+    if (!card.items.length) {
+      report(state, card.excluded_private ? 'private · 已排除' : '尚未设置 global / user_card');
+      return;
+    }
+    report(state, 'shareable · ' + packStats(card));
+    $('copyCard').disabled = false;
+    if (copy && current()) await copyText(card.markdown, state, current);
+  } catch (error) {
+    if (current()) report(state, error.message, true);
+  }
+}
+
+function choosePreset(preset) {
+  for (const tab of $('presets').children) {
+    tab.setAttribute('aria-pressed', tab.dataset.preset === preset);
+  }
+  $('packGlobal').checked = $('packCard').checked = preset === 'coding';
+  $('packPortfolio').checked = false;
+  $('playbook').value = '';
+  loadPack();
+}
+
+function packOptions() {
+  const options = {
+    preset: $('presets').querySelector('[aria-pressed=true]').dataset.preset,
+    include_global: $('packGlobal').checked, include_user_card: $('packCard').checked,
+    include_portfolio: $('packPortfolio').checked
+  };
+  if ($('scope').value) options.scope = $('scope').value;
+  if ($('playbook').value) options.playbooks = [$('playbook').value];
+  return options;
+}
+
+async function loadPack(copy = false) {
+  const current = toolRequest('packDialog'), stats = $('packStats'), preview = $('packText');
+  const previous = preview.textContent;
+  $('copyPack').disabled = $('airdrop').disabled = true;
+  $('dropResult').textContent = '';
+  preview.textContent = '';
+  report(stats, '正在生成预览…');
+  try {
+    const {playbooks = [], ...options} = packOptions();
+    const query = new URLSearchParams(options);
+    for (const name of playbooks) query.append('playbook', name);
+    const pack = await api('/api/context-pack?' + query);
+    if (!current()) return;
+    preview.textContent = pack.markdown;
+    preview.scrollTop = 0;
+    report(stats, packStats(pack));
+    $('copyPack').disabled = $('airdrop').disabled = false;
+    // 复制前按实时可见性重新生成，内容变化时等待用户核对。
+    if (copy && previous === pack.markdown && current()) await copyText(pack.markdown, stats, current);
+    else if (copy) report(stats, '内容有变化，请核对后再复制。' + packStats(pack), true);
+  } catch (error) {
+    if (current()) report(stats, error.message, true);
+  }
+}
+
+$('openPack').onclick = () => {
+  openTool('packDialog');
+  $('targetDir').value = '';
+  choosePreset('coding');
+  loadCard();
+};
+$('copyCard').onclick = () => loadCard(true);
+$('copyPack').onclick = () => loadPack(true);
+for (const tab of $('presets').children) tab.onclick = () => choosePreset(tab.dataset.preset);
+$('packOptions').onchange = () => loadPack();
+$('targetDir').oninput = () => $('dropResult').replaceChildren();
+$('airdrop').onclick = async () => {
+  const target = $('targetDir').value.trim(), result = $('dropResult');
+  if (!target) return report(result, '请填写目标目录的绝对路径。', true);
+  const options = packOptions();
+  const controls = $('packDialog').querySelectorAll('button:not(#copyCard), input, select');
+  for (const control of controls) control.disabled = true;
+  report(result, '正在写入简报…');
+  try {
+    const drop = await api('/api/brief/airdrop', {...options, target_dir: target});
+    report(result, '已写入 ' + drop.path + (drop.git_exclude_updated ? ' · 已更新 Git 本地排除规则' : '') +
+      ' · ' + packStats(drop));
+  } catch (error) {
+    report(result, error.message, true);
+  } finally {
+    for (const control of controls) control.disabled = false;
+  }
+};
+
+async function loadPortfolio(copy = false) {
+  const current = toolRequest('portfolioDialog');
+  const ledger = $('ledger'), stats = $('portfolioStats');
+  $('copyPortfolio').disabled = true;
+  ledger.replaceChildren();
+  report(stats, '正在汇总…');
+  try {
+    const pack = await api(scoped('/api/portfolio'));
+    if (!current()) return;
+    report(stats, packStats(pack));
+    const scopes = new Map();
+    for (const item of pack.items) {
+      if (!scopes.has(item.scope_key)) scopes.set(item.scope_key, []);
+      scopes.get(item.scope_key).push(item);
+    }
+    for (const items of scopes.values()) {
+      const group = el('article', 'ledger-group');
+      group.append(el('h3', '', items[0].scope));
+      for (const [slot, label] of Object.entries(slots)) {
+        const section = el('div');
+        section.append(el('strong', '', label), el('code', 'tag', slot));
+        const records = items.filter(row => row.slot === slot);
+        if (!records.length) section.append(el('p', 'hint', '暂无可分享证据'));
+        for (const item of records) {
+          section.append(el('p', 'hint', item.title + ' · ' + item.actor + ' · ' + date(item.created_at, true)),
+            el('div', 'body', item.body));
+        }
+        group.append(section);
+      }
+      ledger.append(group);
+    }
+    if (!pack.items.length) {
+      ledger.append(el('p', 'hint', '暂无可分享成果。可在项目中记录 ' + Object.keys(slots).join('、') + '。'));
+      return;
+    }
+    $('copyPortfolio').disabled = false;
+    if (copy && current()) await copyText(pack.markdown, stats, current);
+  } catch (error) {
+    if (current()) report(stats, error.message, true);
+  }
+}
+
+$('openPortfolio').onclick = () => {
+  openTool('portfolioDialog');
+  loadPortfolio();
+};
+$('copyPortfolio').onclick = () => loadPortfolio(true);
+
+$('distill').onclick = async () => {
+  const current = toolRequest('feedbackDialog');
+  const stats = $('distillStats');
+  $('distill').disabled = true;
+  $('distillResult').hidden = false;
+  $('distillText').textContent = '';
+  report(stats, '正在生成待提纯包…');
+  try {
+    const pack = await api(scoped('/api/export/distill'));
+    if (!current()) return;
+    $('distillText').textContent = pack.markdown;
+    report(stats, packStats(pack));
+    if (current()) await copyText(pack.markdown, stats, current);
+  } catch (error) {
+    if (current()) report(stats, error.message, true);
+  } finally {
+    if (current()) $('distill').disabled = false;
+  }
+};
+
+let importId = 0;
+function clearPreview() {
+  ++importId;
+  $('importRows').replaceChildren();
+  $('importStatus').replaceChildren();
+  $('applyImport').disabled = true;
+  $('applyImport').onclick = null;
+  $('previewImport').disabled = !$('importText').value.trim();
+}
+
+$('openFeedback').onclick = () => {
+  clearPreview();
+  $('distillResult').hidden = true;
+  openTool('feedbackDialog');
+};
+$('importText').oninput = clearPreview;
+
+function importRow(entry, index) {
+  const {item, ok, error, current_vuid, effective_visibility} = entry;
+  const row = el('article', 'import-row'), label = el('label', 'row wrap');
+  const check = el('input');
+  check.type = 'checkbox';
+  check.disabled = !ok;
+  label.append(check, el('strong', '', (index + 1) + '. ' + entry.action),
+    el('span', 'pill ' + (ok ? 'decision' : 'handoff'), ok ? '校验通过' : error.code));
+  const title = typeof item.title === 'string' ? item.title : entry.current_title;
+  row.append(label, el('p', '', title || '未提供标题'),
+    el('small', '', '当前 vuid ' + (current_vuid || '—') + ' · 生效可见性 ' + (effective_visibility || '—')));
+  if (error) row.append(el('p', 'danger', error.message));
+  const notes = [...entry.warnings];
+  if (item.archive_source === true) notes.push('升格成功后将归档源记忆');
+  if (item.force === true) notes.push('已指定强制新增，请确认近似条目');
+  for (const candidate of entry.candidates) notes.push('近似条目 ' + candidate.title + ' · ' + candidate.mid);
+  if (notes.length) row.append(el('p', 'warning', notes.join('\n')));
+  row.append(el('pre', 'snippet', JSON.stringify(item, null, 2)));
+  $('importRows').append(row);
+  const proposal = {...item};
+  if (ok && current_vuid) {
+    proposal.expected_vuid = current_vuid;
+    if ((item.action === 'supersede' || item.action === 'handoff') &&
+        (entry.current_visibility === 'private' || effective_visibility === 'private')) {
+      proposal.expected_visibility = 'private';
+      proposal.visibility = 'private';
+    }
+  }
+  return {check, proposal, index};
+}
+
+$('previewImport').onclick = async () => {
+  clearPreview();
+  const id = importId;
+  $('previewImport').disabled = true;
+  report($('importStatus'), '正在校验…');
+  try {
+    const data = await api('/api/import/preview', {text: $('importText').value});
+    if (id !== importId || !$('feedbackDialog').open) return;
+    const rows = data.items.map(importRow);
+    function update() {
+      const selected = rows.filter(row => row.check.checked);
+      $('applyImport').disabled = !selected.length;
+      $('applyImport').onclick = () => applySelection(selected);
+      report($('importStatus'), '已勾选 ' + selected.length + ' / ' + rows.length + ' 条');
+    }
+    for (const row of rows) row.check.onchange = update;
+    update();
+  } catch (error) {
+    if (id === importId) report($('importStatus'), error.message, true);
+  } finally {
+    if (id === importId) $('previewImport').disabled = false;
+  }
+};
+
+async function applySelection(selected) {
+  const status = $('importStatus'), close = $('feedbackDialog').querySelector('[data-close]');
+  $('applyImport').disabled = $('previewImport').disabled = $('importText').disabled = close.disabled = true;
+  $('applyImport').onclick = null;
+  for (const check of $('importRows').querySelectorAll('input')) check.disabled = true;
+  report(status, '正在逐条入库…');
+  try {
+    let data;
+    try {
+      data = await api('/api/import/apply', {items: selected.map(row => row.proposal)});
+    } catch (error) {
+      if (!error.data?.results) throw error;
+      data = error.data;
+    }
+    const results = data.results.map((result, i) => {
+      const row = el('article', 'import-row');
+      row.append(el('strong', '', (selected[i].index + 1) + '. ' + result.action));
+      if (result.ok) {
+        row.append(el('p', '', '已入库 · ' + result.visibility +
+          (result.sync_status === 'pending' ? ' · Markdown 待同步' : '')),
+          el('code', 'hint', 'mid ' + result.mid + ' · vuid ' + result.vuid));
+      } else {
+        row.append(el('p', 'danger', result.error.code + ' · ' + result.error.message));
+      }
+      return row;
+    });
+    $('importRows').replaceChildren(...results);
+    const failed = data.results.length - data.applied;
+    report(status, '已入库 ' + data.applied + ' 条' +
+      (failed ? '，失败 ' + failed + ' 条。请重读并只重试失败项。' : '。'), !!failed);
+    if (data.applied) await refresh();
+  } catch (error) {
+    report(status, error.message + '。请先核对入库情况再重新预览。', true);
+  } finally {
+    $('previewImport').disabled = $('importText').disabled = close.disabled = false;
   }
 }
 

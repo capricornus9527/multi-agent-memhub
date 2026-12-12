@@ -42,6 +42,19 @@
       <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg><span id="refreshText">刷新</span></button>
     </header>
     <section id="browse">
+      <details id="wakeupCard" class="card">
+        <summary class="row">
+          <span class="row"><svg><use href="#history"/></svg>手头在忙什么</span>
+          <span id="handoffStrip" class="row"><small>正在读取…</small></span>
+          <span class="wake-toggle">30 秒项目唤醒卡</span>
+        </summary>
+        <div id="wakeContent" class="stack"></div>
+        <div class="row wrap wake-tools">
+          <button id="openPack"><svg><use href="#copy"/></svg>Context Pack / 5 秒接力</button>
+          <button id="openFeedback"><svg><use href="#download"/></svg>网页 AI 反哺</button>
+          <button id="openPortfolio"><svg><use href="#book"/></svg>成果证据账本</button>
+        </div>
+      </details>
       <div class="filters">
         <div class="search row">
           <svg><use href="#search"/></svg>
@@ -124,6 +137,86 @@
       </div>
     </section>
   </main>
+  <dialog id="packDialog" class="tool" aria-labelledby="packTitle">
+    <div class="row tool-heading">
+      <h2 id="packTitle">Context Pack / 5 秒接力</h2>
+      <button class="plain push" data-close>关闭</button>
+    </div>
+    <div class="stack">
+      <div class="row wrap personal">
+        <button id="copyCard" disabled><svg><use href="#copy"/></svg>一键复制 300 字个人说明书</button>
+        <small id="cardState" role="status"></small>
+      </div>
+      <div>
+        <div class="row wrap"><h3>场景预设</h3><small class="tool-scope push"></small></div>
+        <div id="presets" class="row tabs" role="group" aria-label="场景预设">
+          <button data-preset="coding">写代码</button>
+          <button data-preset="cold_review">独立冷审</button>
+          <button data-preset="quick_handoff">快速交接 &amp; 接力棒</button>
+        </div>
+        <div id="packOptions" class="row wrap">
+          <label><input type="checkbox" id="packGlobal"> 包含 global</label>
+          <label><input type="checkbox" id="packCard"> 个人说明书</label>
+          <label><input type="checkbox" id="packPortfolio"> 履历素材包</label>
+          <select id="playbook" class="push" aria-label="工作流"></select>
+        </div>
+      </div>
+      <div class="row wrap">
+        <small id="packStats" role="status"></small>
+        <button id="copyPack" class="primary push" disabled><svg><use href="#copy"/></svg>复制上下文包</button>
+      </div>
+      <pre id="packText" class="snippet" tabindex="0" aria-label="上下文包预览"></pre>
+      <div class="drop">
+        <label for="targetDir">5 秒空投 <code>.memhub/ACTIVE_BRIEF.md</code></label>
+        <p class="hint">将更新目标目录的本机简报。Git 仓库会自动添加本地排除规则。</p>
+        <div class="row wrap">
+          <input id="targetDir" type="text" placeholder="已有目录的绝对路径" autocomplete="off">
+          <button id="airdrop" disabled><svg><use href="#upload"/></svg>空投简报</button>
+        </div>
+        <p id="dropResult" role="status"></p>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="feedbackDialog" class="tool" aria-labelledby="feedbackTitle">
+    <div class="row tool-heading">
+      <h2 id="feedbackTitle">网页 AI 反哺</h2>
+      <button class="plain push" data-close>关闭</button>
+    </div>
+    <div class="stack">
+      <div class="row wrap">
+        <button id="distill"><svg><use href="#copy"/></svg>导出待提纯包并复制</button>
+        <small class="tool-scope"></small>
+      </div>
+      <div id="distillResult" hidden>
+        <small id="distillStats" role="status"></small>
+        <pre id="distillText" class="snippet" tabindex="0" aria-label="待提纯包"></pre>
+      </div>
+      <label for="importText">粘贴网页 AI 回复</label>
+      <textarea id="importText" rows="5" placeholder="JSON 数组、含 items 的对象或一个 json 围栏块" spellcheck="false"></textarea>
+      <div class="row wrap">
+        <button id="previewImport">预览校验</button>
+        <small>逐条核对目标、正文和可见性，勾选后才会写入。</small>
+      </div>
+      <div class="stack" id="importRows"></div>
+      <div class="row wrap import-actions">
+        <span id="importStatus" role="status"></span>
+        <button id="applyImport" class="primary push" disabled>确认入库</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="portfolioDialog" class="tool" aria-labelledby="portfolioTitle">
+    <div class="row tool-heading">
+      <h2 id="portfolioTitle">成果证据账本</h2>
+      <button class="plain push" data-close>关闭</button>
+    </div>
+    <p class="warning">仅引用有出处的真实成果。严禁 AI 编造任何未核实的量化数字或指标。</p>
+    <div class="row wrap">
+      <small class="tool-scope"></small>
+      <button id="copyPortfolio" class="primary push" disabled><svg><use href="#copy"/></svg>复制履历素材包</button>
+    </div>
+    <p id="portfolioStats" role="status"></p>
+    <div id="ledger" class="stack"></div>
+  </dialog>
   <dialog id="modal" aria-labelledby="modalTitle">
     <form id="modalForm">
       <h2 id="modalTitle"></h2>

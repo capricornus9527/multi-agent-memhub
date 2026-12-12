@@ -72,6 +72,8 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
             if meta.keys() & extra_meta.keys():
                 invalid("附加字段不能覆盖预算统计")
             meta.update(extra_meta)
+            if not count:
+                meta.pop("pinned_heading", None)
         while True:
             b, u = _size(compact(meta))
             b += size + commas

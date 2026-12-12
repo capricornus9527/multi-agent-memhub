@@ -32,6 +32,14 @@ def _check_mid(mid):
     return mid
 
 
+def _handoff_slot(task):
+    slug = unicodedata.normalize("NFKC", line(task, "task", 200)).casefold()
+    slug = re.sub(r"[\W_]+", "-", slug).strip("-")
+    if not slug:
+        invalid("task 需要字母、汉字或数字")
+    return line("task:" + slug, "slot")
+
+
 def _unique_keys(pairs):
     result = {}
     for key, value in pairs:
@@ -90,6 +98,23 @@ class Service:
                            visibility=visibility_value(visibility) if visibility is not None else None,
                            pinned=flag(pinned, "pinned") if pinned is not None else None)
 
+    def promote_memory(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
+                       body=None, tags=None, importance=None, pinned=None, actor="user", reason=None,
+                       archive_source=False, request_id=None, sync=True):
+        item = dict(action="promote", source_mid=source_mid, expected_vuid=expected_vuid,
+                    target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
+                    tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
+                    archive_source=archive_source)
+        return self._write("promote", item=item, request_id=request_id, sync=sync)
+
+    def preview_import(self, raw_payload, **options):
+        from .importer import preview_import
+        return preview_import(self.db, raw_payload, **options)
+
+    def apply_import(self, items):
+        from .importer import apply_import
+        return apply_import(self, items)
+
     def _scope(self, conn, scope, workspace_path):
         state = self.local_state.read_readonly() if workspace_path is not None else {}
         return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
@@ -113,7 +138,7 @@ class Service:
                     defaults.update(visibility=None, pinned=None)
                 params = {k: v for k, v in payload.items() if k not in defaults or v != defaults[k]}
                 # force 仅控制预检。工作区在隐式解析时才是写入目标的一部分。
-                if operation != "supersede" and payload["scope"] is None:
+                if operation in ("record", "handoff") and payload["scope"] is None:
                     params["workspace_path"] = workspace_path
                 digest = hashlib.sha256(compact([operation, params]).encode()).hexdigest()
             except (TypeError, ValueError):
@@ -130,20 +155,25 @@ class Service:
                         if replay[0] != digest:
                             raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他参数")
                         return json.loads(replay[1])
-                if operation == "supersede":
-                    row = conn.execute("SELECT scope FROM memory WHERE mid=?",
-                                       (_check_mid(payload["mid"]),)).fetchone()
-                    if row is None:
-                        raise HubError("NOT_FOUND", "记忆不存在")
-                    scope = row["scope"]
+                if operation in ("import", "promote"):
+                    # 预览不参与写入决策。版本、可见性、占槽、源归档均在这一事务内处理。
+                    from .importer import prepare_item
+                    action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True)
+                    result = self._append(conn, action, **fields)
+                    if action == "supersede":
+                        conn.execute("""UPDATE memory SET visibility=:visibility,pinned=coalesce(:pinned,pinned),
+                                        meta_updated_at=:stamp,meta_device=:device
+                                        WHERE mid=:mid AND (visibility<>:visibility OR :pinned IS NOT NULL)""",
+                                     dict(mid=result["mid"], visibility=fields["visibility"],
+                                          pinned=fields.get("pinned"), stamp=now(), device=self.device_id))
+                    if archive_mid:
+                        stamp = now()
+                        conn.execute("""UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
+                                        WHERE mid=?""", (stamp, stamp, self.device_id, archive_mid))
+                    result["visibility"] = fields["visibility"]
+                    resolution = None
                 else:
-                    scope = payload["scope"]
-                resolution = self._scope(conn, scope, workspace_path)
-                if operation != "supersede":
-                    payload["scope"] = line(resolution["scope"], "scope")
-                extra = _alignment(resolution)
-                result = self._append(conn, operation, check_duplicates=operation == "record" and not force,
-                                      **payload) | extra
+                    result, resolution = self._write_scoped(conn, operation, payload, workspace_path, force)
                 if result.get("status") == "near_duplicate":
                     return result
                 if request_id is not None:
@@ -151,7 +181,8 @@ class Service:
                                  (request_id, digest, compact(result), now()))
             fault("committed")
             try:
-                self._bind(resolution)
+                if resolution:
+                    self._bind(resolution)
             except (HubError, OSError):
                 logging.exception("记忆已提交，工作区绑定待重试")
                 result["binding_status"] = "pending"
@@ -171,6 +202,20 @@ class Service:
                     logging.exception("记忆已提交，未能更新请求回放状态")
             return result
 
+    def _write_scoped(self, conn, operation, payload, workspace_path, force):
+        if operation == "supersede":
+            row = conn.execute("SELECT scope FROM memory WHERE mid=?", (_check_mid(payload["mid"]),)).fetchone()
+            if row is None:
+                raise HubError("NOT_FOUND", "记忆不存在")
+            scope = row["scope"]
+        else:
+            scope = payload["scope"]
+        resolution = self._scope(conn, scope, workspace_path)
+        if operation != "supersede":
+            payload["scope"] = line(resolution["scope"], "scope")
+        result = self._append(conn, operation, check_duplicates=operation == "record" and not force, **payload)
+        return result | _alignment(resolution), resolution
+
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
                 scope=None, kind=None, slot=None, task=None, mid=None, expected_vid=None,
                 expected_vuid=None, visibility="shareable", pinned=0, archived_at=None, check_duplicates=False):
@@ -188,11 +233,7 @@ class Service:
         if operation != "supersede":
             scope = line(scope, "scope")
         if operation == "handoff":
-            slug = unicodedata.normalize("NFKC", line(task, "task", 200)).casefold()
-            slug = re.sub(r"[\W_]+", "-", slug).strip("-")
-            if not slug:
-                invalid("task 需要字母、汉字或数字")
-            kind, slot = "handoff", line("task:" + slug, "slot")
+            kind, slot = "handoff", _handoff_slot(task)
             if continuing:
                 row = conn.execute("SELECT mid FROM memory WHERE scope=? AND kind=? AND slot=? "
                                    "AND archived_at IS NULL",
@@ -364,16 +405,44 @@ class Service:
                 report["sync"] = dict(pending=len(mids), errors=[str(exc)])
         return report
 
+    def wakeup_card(self, **options):
+        from .context_pack import build_wakeup_card
+        return build_wakeup_card(self.db, self.local_state, **options)
+
+    def user_card(self, **options):
+        from .context_pack import build_user_card
+        return build_user_card(self.db, **options)
+
+    def context_pack(self, **options):
+        from .context_pack import build_context_pack
+        return build_context_pack(self.db, **options)
+
+    def portfolio_ledger(self, **options):
+        from .context_pack import build_portfolio_pack
+        return build_portfolio_pack(self.db, **options)
+
+    def distill_pack(self, **options):
+        from .context_pack import build_distill_pack
+        return build_distill_pack(self.db, **options)
+
+    def airdrop_brief(self, target_dir, **options):
+        from .context_pack import airdrop_active_brief
+        return airdrop_active_brief(self.db, target_dir, **options)
+
     def recall(self, scope=None, query="", *, workspace_path=None, **options):
         from .search import recall
         with self.db.read_strict() as conn:
             resolution = self._scope(conn, scope, workspace_path)
             return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution), **options)
 
-    def browse(self, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
+    def browse(self, *, scope=None, workspace_path=None, query="", kinds=None, actor=None, status=None, limit=50,
                include_expired=False, include_archived=False, reference_time=None, strict=True):
         from .search import browse
         with (self.db.read_strict() if strict else self.db.read()) as conn:
+            state = self.local_state.read_readonly()
+            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
+            if workspace_path is not None:
+                scope = line(scope, "工作区作用域")
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
                           actor=actor, status=status, reference_time=reference_time,
                           include_expired=include_expired, include_archived=include_archived)
