@@ -1,0 +1,196 @@
+"""双 FTS5 只覆盖最新版本。历史召回显式走单独的版本表路径。"""
+
+from collections import defaultdict
+import json
+import re
+from unicodedata import normalize
+
+from .budget import HAN, fold_text, pack, validate_budget
+from .models import KINDS, expiration, invalid, line, now, validate_tags
+
+_CHINESE = re.compile(f"[{HAN}]+")
+_WORD = re.compile(r"[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*(?:\+\+|#)?")
+_PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_MAX_TERMS = 48
+_HALF_LIFE = {"decision": 365, "preference": 365, "pitfall": 180, "fact": 90, "handoff": 7}
+_HALF_SQL = "CASE m.kind " + " ".join(
+    f"WHEN '{kind}' THEN {days}" for kind, days in _HALF_LIFE.items()) + " END"
+_WEIGHT_SQL = f"""
+    (CASE WHEN m.scope='global' THEN 1.0 ELSE 1.25 END)
+    * (1 + 0.2 * pow(2, -max(0, julianday(?) - julianday(v.created_at)) / ({_HALF_SQL})))
+    * (0.9 + 0.2 * v.importance)
+"""
+
+
+def _tokens(text, *, querying=False):
+    """保留大小写直到拆完驼峰，标识符按拼写编码以免符号被 unicode61 丢弃。"""
+    words, singles, identifiers = [], [], []
+    for match in _CHINESE.finditer(text):
+        run = match.group()
+        words.extend(run[i:i + 2] for i in range(len(run) - 1))
+        if not querying or len(run) == 1:
+            singles.extend(run)
+    for match in _WORD.finditer(text):
+        token = match.group()
+        parts = _PART.findall(token)
+        if len(token) <= 128 and (len(parts) > 1 or not token.isalnum()):
+            identifiers.append("x" + token.encode("ascii").hex())
+        # C++ 和 C# 的单字母片段没有区分度。
+        if not token.endswith(("++", "#")):
+            words.extend(part.lower() for part in parts)
+            if len(parts) > 1:
+                words.append("".join(parts).lower())
+    return words, singles, identifiers
+
+
+def index_text(row):
+    raw = normalize("NFKC", "\n".join([row["title"], row["body"], *json.loads(row["tags_json"])]))
+    return tuple(" ".join(tokens) for tokens in _tokens(raw)), raw.casefold()
+
+
+def index_version(conn, row, old_vid=None):
+    if old_vid is not None:
+        conn.execute("DELETE FROM fts_terms WHERE rowid=?", (old_vid,))
+        conn.execute("DELETE FROM fts_tri WHERE rowid=?", (old_vid,))
+    terms, raw = index_text(row)
+    conn.execute("INSERT INTO fts_terms(rowid,terms,singles,identifiers) VALUES(?,?,?,?)",
+                 (row["vid"], *terms))
+    conn.execute("INSERT INTO fts_tri(rowid,raw) VALUES(?,?)", (row["vid"], raw))
+
+
+def _quote(term):
+    return '"' + term.replace('"', '""') + '"'
+
+
+def _queries(query):
+    words, singles, identifiers = _tokens(query, querying=True)
+    entries = [f"{column}:{_quote(term)}"
+               for column, values in (("identifiers", identifiers), ("terms", words),
+                                      ("singles", singles))
+               for term in dict.fromkeys(values)]
+    phrases = [query, *query.split()]
+    # 词项路已经提供散词召回。trigram 路专门为连续原文保留第二票。
+    tri = _quote(query.casefold()) if len(query) >= 3 else ""
+    return (" OR ".join(entries[:_MAX_TERMS]), tri,
+            set(identifiers), [*phrases, *words, *singles])
+
+
+def _filters(scope, include_global, kinds, tags, clock):
+    where = ["(v.expires_at IS NULL OR v.expires_at > ?)"]
+    params = [clock]
+    if scope != "global" and include_global:
+        where.extend(["m.scope IN (?, 'global')", """
+            (m.scope <> 'global' OR m.slot IS NULL OR NOT EXISTS (
+                SELECT 1 FROM memory p JOIN current_version c ON p.mid=c.mid
+                WHERE p.scope=? AND p.kind=m.kind AND p.slot=m.slot
+                  AND (c.expires_at IS NULL OR c.expires_at > ?)))"""])
+        params.extend((scope, scope, clock))
+    else:
+        where.append("m.scope=?")
+        params.append(scope)
+    if kinds:
+        where.append("m.kind IN (" + ",".join("?" for _ in kinds) + ")")
+        params.extend(kinds)
+    for tag in tags:
+        where.append("EXISTS (SELECT 1 FROM json_each(v.tags_json) WHERE value=?)")
+        params.append(tag)
+    return " AND ".join(where), params
+
+
+def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock):
+    scores = defaultdict(float)
+    # 在获取候选名次之前应用可见性过滤。两路从 1 开始计名次。
+    routes = (("unicode61", "fts_terms", terms, 1.0, "bm25(fts_terms, 1.0, 0.5, 3.0)"),
+              ("trigram", "fts_tri", tri, 0.8, "bm25(fts_tri)"))
+    for name, table, match, weight, bm25 in routes:
+        if not match or variant not in (name, "rrf", "weighted"):
+            continue
+        sql = f"""
+            SELECT v.vid FROM {table} JOIN current_version v ON v.vid={table}.rowid
+            JOIN memory m ON m.mid=v.mid WHERE {table} MATCH ? AND {filters}
+            ORDER BY {bm25}, v.vid DESC LIMIT ?
+        """
+        hits = conn.execute(sql, (match, *params, max(200, limit * 4)))
+        for rank, (vid,) in enumerate(hits, start=1):
+            scores[vid] += weight / (60 + rank)
+    if variant == "weighted" and scores:
+        slots = ",".join("?" for _ in scores)
+        sql = f"""
+            SELECT v.vid, {_WEIGHT_SQL}, t.identifiers
+            FROM version v JOIN memory m ON m.mid=v.mid JOIN fts_terms t ON t.rowid=v.vid
+            WHERE v.vid IN ({slots})
+        """
+        for vid, base, codes in conn.execute(sql, (clock, *scores)):
+            exact = 1.20 if identifiers and identifiers.intersection(codes.split()) else 1.0
+            scores[vid] *= base * exact
+    return scores
+
+
+def _items(conn, scores, successors, limit):
+    top = sorted(scores, key=lambda vid: (scores[vid], vid), reverse=True)[:limit]
+    if not top:
+        return []
+    slots = ",".join("?" for _ in top)
+    rows = conn.execute(f"""
+        SELECT m.scope, m.kind, m.slot, v.mid, v.vid, v.rev, v.title, v.body, v.tags_json,
+               v.importance, v.created_at, v.expires_at
+        FROM version v JOIN memory m ON m.mid=v.mid WHERE v.vid IN ({slots})
+    """, top)
+    by_vid = {row["vid"]: dict(row) for row in rows}
+    result = []
+    for vid in top:
+        row = by_vid[vid]
+        row.update(tags=json.loads(row.pop("tags_json")), score=scores[vid],
+                   is_superseded=vid in successors, superseded_by_vid=successors.get(vid))
+        result.append(row)
+    return result
+
+
+def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
+           include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
+           variant="weighted", reference_time=None):
+    scope = line(scope, "scope")
+    validate_budget(token_budget, budget_mode)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        invalid("limit 必须是 1..100 的整数")
+    if type(include_superseded) is not bool or type(include_global) is not bool:
+        invalid("include_global 与 include_superseded 必须是布尔值")
+    if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
+                              or any(k not in KINDS for k in kinds)):
+        invalid("kinds 必须是有效的类型列表")
+    if variant not in ("unicode61", "trigram", "rrf", "weighted"):
+        invalid("未知的检索方式")
+    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
+        invalid("query 最长 512 字且不能含有 NUL")
+    query = normalize("NFKC", query).strip()
+    clock = now() if reference_time is None else expiration(reference_time)
+    if not clock:
+        invalid("评测参考时间不能为空")
+    filters, params = _filters(scope, include_global, kinds, validate_tags(tags), clock)
+    successors = {}
+    if query:
+        terms, tri, identifiers, needles = _queries(query)
+        scores = _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock)
+    else:
+        needles = []
+        scores = dict(conn.execute(f"""
+            SELECT v.vid, {_WEIGHT_SQL} AS score
+            FROM current_version v JOIN memory m ON m.mid=v.mid
+            WHERE {filters} ORDER BY score DESC, v.vid DESC LIMIT ?
+        """, (clock, *params, limit)))
+    if include_superseded:
+        # SQLite 内置 lower 仅处理 ASCII。与当前版 trigram 统一使用 NFKC 和 casefold。
+        conn.create_function("memhub_fold", 1, fold_text, deterministic=True)
+        target = query.casefold()
+        history = conn.execute(f"""
+            SELECT v.vid, n.vid, {_WEIGHT_SQL} * 0.05 / 61.0 AS score
+            FROM version n JOIN version v ON v.vid=n.supersedes JOIN memory m ON m.mid=v.mid
+            WHERE {filters} AND (instr(memhub_fold(v.title), ?) > 0
+                OR instr(memhub_fold(v.body), ?) > 0
+                OR EXISTS (SELECT 1 FROM json_each(v.tags_json) WHERE instr(memhub_fold(value),?) > 0))
+            ORDER BY score DESC, v.vid DESC LIMIT ?
+        """, (clock, *params, target, target, target, limit))
+        for vid, successor, score in history:
+            successors[vid] = successor
+            scores[vid] = score
+    return pack(_items(conn, scores, successors, limit), needles, token_budget, budget_mode)

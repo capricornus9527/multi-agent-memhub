@@ -1,0 +1,148 @@
+"""官方 stdio 传输与低层工具回调。公告和参数类型校验共用同一份定义。"""
+import asyncio
+import logging
+import sqlite3
+
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+
+from .models import HubError, KINDS, REQUIRED_SLOT, compact, invalid, line
+
+
+def _result(payload, failed=False):
+    return CallToolResult(content=[TextContent(type="text", text=compact(payload))], is_error=failed)
+
+
+async def _check_envelope(ctx, call_next):
+    # SDK 在回调前验证 tools/call。仅拦截无法到达回调的畸形工具名和参数容器。
+    if ctx.method == "tools/call" and ctx.request_id is not None:
+        raw = ctx.params or {}
+        if type(raw.get("name")) is not str or not raw["name"]:
+            return _result(HubError("INVALID_ARGUMENT", "name 必须是非空字符串").as_dict(), True)
+        if "arguments" in raw and type(raw["arguments"]) is not dict:
+            return _result(HubError("INVALID_ARGUMENT", "arguments 必须是对象").as_dict(), True)
+    return await call_next(ctx)
+
+
+def _tools(agent):
+    text = {"type": "string"}
+    name = dict(text, minLength=1, maxLength=256)
+    kind = dict(text, enum=list(KINDS))
+    mid = dict(text, pattern="^[0-9a-f]{32}$")
+    vid = dict(type="integer", minimum=1, maximum=2**63 - 1)
+    tags = dict(type="array", items=dict(text, minLength=1, maxLength=64), maxItems=32)
+    flag = dict(type="boolean", default=False)
+    write = dict(title=dict(text, minLength=1, maxLength=512), body=text, tags=tags,
+                 importance=dict(type="number", minimum=0, maximum=1),
+                 actor=dict(name, default=agent), reason=dict(text, default=""),
+                 expires_at=text, request_id=name)
+
+    def tool(op, description, required, properties, **constraints):
+        schema = dict(type="object", properties=properties, required=required,
+                      additionalProperties=False, **constraints)
+        return Tool(name="memory_" + op, description=description, input_schema=schema)
+
+    return {t.name: t for t in [
+        tool("recall", "检索项目记忆。空查询列举活跃项，历史版仅供追溯。", ["scope"],
+             dict(scope=name, query=dict(text, maxLength=512, default=""), include_global=flag,
+                  kinds=dict(type="array", items=kind, maxItems=len(KINDS)), tags=tags,
+                  include_superseded=flag, limit=dict(type="integer", minimum=1, maximum=100, default=10),
+                  token_budget=dict(type="integer", minimum=256, maximum=65536, default=4096),
+                  budget_mode=dict(text, enum=["utf8_bytes", "estimated_tokens"], default="utf8_bytes"))),
+        tool("record", "新增记忆。decision、preference、handoff 须指定 slot。重试复用 request_id。",
+             ["scope", "kind", "title", "body"],
+             dict(write, scope=name, kind=kind, slot=name, importance=dict(write["importance"], default=0.5)),
+             **{"if": {"properties": {"kind": {"enum": sorted(REQUIRED_SLOT)}}},
+                "then": {"required": ["slot"]}}),
+        tool("supersede", "按当前 vid 追加新版。未提供的字段沿用旧值。",
+             ["mid", "expected_vid"], dict(write, mid=mid, expected_vid=vid)),
+        tool("handoff", "新建或接续交接。接续时必传当前 expected_vid。",
+             ["scope", "task", "title", "body"],
+             dict(write, scope=name, task=dict(name, maxLength=200), expected_vid=vid)),
+        tool("timeline", "指定 mid 获取单条演进链，或指定 scope 获取项目版本流。",
+             [], dict(mid=mid, scope=name, kind=kind,
+                      limit=dict(type="integer", minimum=1, maximum=1000, default=50)),
+             oneOf=[{"required": ["mid"], "not": {"anyOf": [{"required": ["scope"]},
+                                                            {"required": ["kind"]}]}},
+                    {"required": ["scope"], "not": {"required": ["mid"]}}]),
+        tool("sync_md", "双向同步 Markdown。check=true 只检查，mid 限单条，limit 限待办。",
+             [], dict(check=flag, mid=mid, limit=dict(type="integer", minimum=1, maximum=100000))),
+    ]}
+
+
+_TYPES = {"integer": (int,), "number": (int, float), "string": (str,),
+          "boolean": (bool,), "array": (list,)}
+
+
+def _validate(key, value, spec):
+    # JSON bool 在 Python 中属于 int 子类。只比对实际类型，不做转换或二次 JSON 解码。
+    if type(value) not in _TYPES[spec["type"]]:
+        invalid(f"{key} 需要 {spec['type']}")
+    if "enum" in spec and value not in spec["enum"]:
+        invalid(f"{key} 不在允许范围内")
+    if "minimum" in spec and not spec["minimum"] <= value <= spec["maximum"]:
+        invalid(f"{key} 超出范围")
+    if type(value) is list:
+        if len(value) > spec["maxItems"]:
+            invalid(f"{key} 项数过多")
+        for item in value:
+            _validate(key, item, spec["items"])
+    if type(value) is str:
+        if len(value) < spec.get("minLength", 0) or len(value) > spec.get("maxLength", len(value)):
+            invalid(f"{key} 长度不合法")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            invalid(f"{key} 含无效 Unicode 字符")
+
+
+def _invoke(hub, tools, params):
+    failed = False
+    try:
+        tool = tools.get(params.name)
+        if tool is None:
+            raise HubError("UNKNOWN_TOOL", "未注册的工具")
+        schema = tool.input_schema
+        args = params.arguments if params.arguments is not None else {}
+        props = schema["properties"]
+        extra = args.keys() - props.keys()
+        missing = set(schema["required"]) - args.keys()
+        if extra:
+            invalid("未知参数 " + ", ".join(sorted(extra)))
+        if missing:
+            invalid("缺少参数 " + ", ".join(sorted(missing)))
+        for key, value in args.items():
+            _validate(key, value, props[key])
+        if "actor" in props and "actor" not in args:
+            args = dict(args, actor=props["actor"]["default"])
+        op = tool.name.removeprefix("memory_")
+        operation = hub.sync if op == "sync_md" else getattr(hub, op)
+        result = operation(**args)
+    except HubError as exc:
+        result, failed = exc.as_dict(), True
+    except (OSError, sqlite3.Error) as exc:
+        result, failed = HubError("IO_ERROR", str(exc)).as_dict(), True
+    return _result(result, failed)
+
+
+async def _serve(hub, tools):
+    async def on_list_tools(ctx, params):
+        return ListToolsResult(tools=list(tools.values()))
+
+    async def on_call_tool(ctx, params):
+        return await asyncio.to_thread(_invoke, hub, tools, params)
+
+    server = Server("memhub", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
+    server.middleware.append(_check_envelope)
+    async with stdio_server() as (reader, writer):
+        await server.run(reader, writer, server.create_initialization_options())
+
+
+def run(hub, agent="user"):
+    tools = _tools(line(agent, "agent"))
+    try:
+        hub.sync(limit=16)
+    except (HubError, OSError, sqlite3.Error) as exc:
+        logging.warning("启动同步暂缓，待下次重试：%s", exc)
+    asyncio.run(_serve(hub, tools))

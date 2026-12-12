@@ -1,0 +1,152 @@
+"""命令行入口。只有 mcp 子命令导入第三方 SDK。"""
+import argparse
+import importlib.metadata
+import json
+import logging
+from pathlib import Path
+import sqlite3
+import sys
+
+from .config import ROOT, generate, project_path
+from .models import HubError, KINDS, compact
+from .service import Service
+
+
+def parser(json_errors=False):
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            if json_errors:
+                raise HubError("INVALID_ARGUMENT", message)
+            super().error(message)
+
+    cli = Parser(description="本地共享记忆中枢")
+    cli.add_argument("--root", type=Path, default=ROOT, help="项目内独立数据根目录")
+    cli.add_argument("--json", action="store_true")
+    commands = cli.add_subparsers(dest="command", required=True)
+
+    def command(name, help_text):
+        p = commands.add_parser(name, help=help_text)
+        p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return p
+
+    command("init", "初始化数据库")
+    command("doctor", "检查运行环境和 SQLite 能力")
+    command("verify", "核对数据库、版本链和索引")
+    command("rebuild-index", "重建双路 FTS")
+    command("config", "仅生成项目内接入片段").add_argument("action", choices=["generate"])
+    command("mcp", "启动 stdio 服务").add_argument("--agent", default="user", help="默认操作者")
+    command("web", "启动只读审阅页").add_argument("--port", default=0, type=int)
+    p = command("recall", "检索项目记忆")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--query", default="")
+    p.add_argument("--include-global", action="store_true")
+    p.add_argument("--include-superseded", action="store_true")
+    p.add_argument("--kind", dest="kinds", choices=KINDS, action="append")
+    p.add_argument("--tag", dest="tags", action="append")
+    p.add_argument("--limit", type=int, default=10)
+    p.add_argument("--token-budget", type=int, default=4096)
+    p.add_argument("--budget-mode", choices=["utf8_bytes", "estimated_tokens"], default="utf8_bytes")
+    for name, desc in (("record", "创建记忆"), ("supersede", "追加新版本"), ("handoff", "任务交接")):
+        p = command(name, desc)
+        if name != "supersede":
+            p.add_argument("--scope", required=True)
+        if name == "record":
+            p.add_argument("--kind", choices=KINDS, required=True)
+            p.add_argument("--slot")
+        elif name == "handoff":
+            p.add_argument("--task", required=True)
+        else:
+            p.add_argument("--mid", required=True)
+        if name != "record":
+            p.add_argument("--expected-vid", type=int, required=name == "supersede")
+        for flag in ("--title", "--body"):
+            p.add_argument(flag, required=name != "supersede")
+        tags = p.add_mutually_exclusive_group()
+        tags.add_argument("--tag", dest="tags", action="append")
+        tags.add_argument("--clear-tags", dest="tags", action="store_const", const=[])
+        p.add_argument("--importance", type=float, default=0.5 if name == "record" else None)
+        p.add_argument("--actor", default="user")
+        p.add_argument("--reason", default="")
+        p.add_argument("--expires-at")
+        p.add_argument("--request-id")
+    p = command("timeline", "查看记忆链或项目版本流")
+    either = p.add_mutually_exclusive_group(required=True)
+    either.add_argument("--scope")
+    either.add_argument("--mid")
+    p.add_argument("--kind", choices=KINDS)
+    p.add_argument("--limit", type=int, default=50)
+    p = command("sync", "检查或应用 Markdown 同步")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check", dest="check", action="store_true")
+    mode.add_argument("--apply", dest="check", action="store_false")
+    p.add_argument("--mid")
+    p.add_argument("--limit", type=int)
+    p = command("conflicts", "查看或解决冲突")
+    p.add_argument("action", choices=["list", "resolve"])
+    p.add_argument("id", type=int, nargs="?")
+    p.add_argument("--use", choices=["db", "file"])
+    return cli
+
+
+def doctor(hub):
+    try:
+        sdk = importlib.metadata.version("mcp")
+    except importlib.metadata.PackageNotFoundError:
+        sdk = None
+    with hub.db.write() as conn:
+        pragmas = {key: conn.execute("PRAGMA " + key).fetchone()[0] for key in (
+            "journal_mode", "synchronous", "foreign_keys", "recursive_triggers",
+            "busy_timeout", "wal_autocheckpoint")}
+    with hub.db.read() as conn:
+        idx = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
+               for name in ("fts_terms", "fts_tri")}
+    ok = (sys.version_info[:3] == (3, 12, 3) and sqlite3.sqlite_version == "3.45.1"
+          and sdk == "2.3.0" and list(pragmas.values()) == ["wal", 2, 1, 1, 3000, 0])
+    return dict(ok=ok, python=sys.version.split()[0], executable=sys.executable,
+                sqlite=sqlite3.sqlite_version, mcp=sdk, database=str(hub.db.path),
+                pragmas=pragmas, readonly_fts_rows=idx)
+
+
+def dispatch(command, root, **params):
+    root = project_path(root)
+    if command == "config":
+        return generate(root)
+    # 审阅服务全生命周期只通过只读 URI 访问已初始化的数据库。
+    hub = Service(root, initialize=command != "web")
+    if command == "web":
+        from .web import serve
+        return serve(hub, params["port"])
+    if command == "mcp":
+        from .mcp_server import run
+        return run(hub, agent=params["agent"])
+    if command == "doctor":
+        return doctor(hub)
+    if command == "init":
+        return {"database": str(hub.db.path)}
+    if command == "conflicts":
+        if params["action"] == "list" and params["id"] is None and params["use"] is None:
+            return hub.conflicts()
+        if params["action"] == "resolve" and params["id"] is not None and params["use"]:
+            return hub.resolve(params["id"], params["use"])
+        raise HubError("INVALID_ARGUMENT", "使用 conflicts list 或 conflicts resolve ID --use db|file")
+    return getattr(hub, command.replace("-", "_"))(**params)
+
+
+def main(argv=None):
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = vars(parser("--json" in argv).parse_args(argv))
+        as_json = args.pop("json")
+        result = dispatch(**args)
+    except (HubError, sqlite3.Error, OSError) as exc:
+        err = exc if isinstance(exc, HubError) else HubError("IO_ERROR", str(exc))
+        print(compact(err.as_dict()), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    if result is not None:
+        compact_output = as_json or args["command"] == "recall"
+        print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("ok", True) else 1
+    return 0

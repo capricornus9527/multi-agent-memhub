@@ -1,0 +1,88 @@
+from datetime import UTC, datetime
+import json
+import math
+from typing import Callable
+
+KINDS = ("decision", "pitfall", "fact", "preference", "handoff")
+REQUIRED_SLOT = {"decision", "preference", "handoff"}
+
+
+class HubError(Exception):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+    def as_dict(self):
+        error = {"code": self.code, "message": self.message}
+        if self.code in ("LOCK_TIMEOUT", "DB_BUSY"):
+            error["retryable"] = True
+        return {"error": error}
+
+
+def compact(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def invalid(message):
+    raise HubError("INVALID_ARGUMENT", message)
+
+
+def line(value, name, length=256):
+    if (not isinstance(value, str) or not value.strip() or len(value) > length
+            or any(ch in value for ch in "\n\r\0") or len(value.splitlines()) != 1):
+        invalid(f"{name} 必须是 1..{length} 字的非空单行文本")
+    return value.strip()
+
+
+def validate_tags(tags):
+    if tags is None:
+        return []
+    if not isinstance(tags, list) or len(tags) > 32:
+        invalid("tags 必须是最多 32 项的列表")
+    result = []
+    for tag in tags:
+        tag = line(tag, "tag", 64)
+        if "," in tag:
+            invalid("标签禁止内嵌逗号")
+        if tag not in result:
+            result.append(tag)
+    return result
+
+
+def validate_body(body):
+    if not isinstance(body, str) or any(k in body for k in (
+            "\0", "<!-- MEMHUB:BEGIN -->", "<!-- MEMHUB:END -->")):
+        invalid("body 必须是文本且不能含有保留标记或 NUL")
+    return body.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def weight(value):
+    if type(value) not in (int, float) or not 0 <= value <= 1 or not math.isfinite(value):
+        invalid("importance 必须在 0..1 之间")
+    return float(value)
+
+
+def expiration(value):
+    if value is None or value == "":
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is not None:
+            return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
+        pass
+    invalid("expires_at 需要带时区的 ISO 8601 时间")
+
+
+# 仅隔离测试进程在内存中注入回调。生产路径没有环境变量或命令行后门。
+fault_hook: Callable[[str], None] | None = None
+
+
+def fault(point):
+    if fault_hook is not None:
+        fault_hook(point)

@@ -1,0 +1,3 @@
+[mcp_servers.memhub]
+command = "e:\\codex\\多智能体记忆协同\\.venv\\Scripts\\python.exe"
+args = ["-B", "-u", "-X", "utf8", "e:\\codex\\多智能体记忆协同\\hub.py", "mcp", "--agent", "codex"]
