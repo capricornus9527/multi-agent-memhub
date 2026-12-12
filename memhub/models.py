@@ -2,9 +2,29 @@ from datetime import UTC, datetime
 import json
 import math
 from typing import Callable
+import uuid
 
 KINDS = ("decision", "pitfall", "fact", "preference", "handoff")
 REQUIRED_SLOT = {"decision", "preference", "handoff"}
+
+
+def is_uuid4(value):
+    try:
+        return isinstance(value, str) and uuid.UUID(value).version == 4
+    except ValueError:
+        return False
+
+
+def visibility_value(value):
+    if value not in ("shareable", "private"):
+        invalid("visibility 必须为 shareable 或 private")
+    return value
+
+
+def flag(value, name):
+    if type(value) not in (int, bool) or value not in (0, 1):
+        invalid(f"{name} 必须是布尔值或 0/1")
+    return int(value)
 
 
 class HubError(Exception):
@@ -15,7 +35,7 @@ class HubError(Exception):
 
     def as_dict(self):
         error = {"code": self.code, "message": self.message}
-        if self.code in ("LOCK_TIMEOUT", "DB_BUSY"):
+        if self.code in ("LOCK_TIMEOUT", "DB_BUSY", "CLOUD_SYNCING"):
             error["retryable"] = True
         return {"error": error}
 

@@ -14,9 +14,10 @@ from time import monotonic
 from urllib.parse import parse_qsl
 
 from . import launcher, platforms
+from .cloud import Cloud, RESOLUTIONS, _descends
 from .db import SCHEMA_VERSION
 from .markdown import relative_path
-from .models import HubError, compact, invalid
+from .models import HubError, compact, invalid, is_uuid4, line, validate_body, validate_tags
 from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
@@ -30,6 +31,9 @@ _STATUS = {
     "INVALID_MD": 422, "LOCK_TIMEOUT": 503, "DB_BUSY": 503, "STOPPING": 503,
     "VERSION_CONFLICT": 409, "MD_CONFLICT": 409, "SLOT_CONFLICT": 409,
     "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409,
+    "DIRTY_VIEWS": 409, "OPEN_CONFLICTS": 409, "CLOUD_CONFLICT_COPY": 409,
+    "NOT_CONFIGURED": 409, "PUSH_PENDING": 409, "SCHEMA_MISMATCH": 409,
+    "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
 }
 
 
@@ -54,13 +58,15 @@ def _overview(server):
         scopes = [dict(row) for row in conn.execute(
             "SELECT scope, count(*) AS count FROM memory GROUP BY scope ORDER BY scope")]
         kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
-        versions, conflicts, pending = conn.execute("""
+        versions, conflicts, pending, sync_conflicts = conn.execute("""
             SELECT (SELECT count(*) FROM version),
                    (SELECT count(*) FROM md_conflict WHERE resolved_at IS NULL),
-                   (SELECT count(*) FROM md_outbox)
+                   (SELECT count(*) FROM md_outbox),
+                   (SELECT count(*) FROM sync_conflict WHERE resolved_at IS NULL)
         """).fetchone()
     return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds,
                 conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
+                open_sync_conflicts=sync_conflicts,
                 app_mode=server.auto_exit, csrf_token=server.csrf_token)
 
 
@@ -115,7 +121,102 @@ def _conflicts(hub):
     return dict(items=items, pending=pending)
 
 
+def _cloud_status(state):
+    # 仅比较小清单中的父链。快进后本机可能尚未推送，以同步基准为准。
+    snapshots = {m["snapshot_id"]: m for m in state["snapshots"]}
+    base = state["base_snapshot_id"]
+    parents = state["pending_merge_parents"] or ([base] if base else [])
+    remote = []
+    for device, head in state["heads"].items():
+        if device == state["device_id"]:
+            continue
+        sid = head["snapshot_id"]
+        m = snapshots[sid]
+        included = any(_descends(snapshots, p, sid) for p in parents)
+        branched = not included and (state["dirty"] or (base and not _descends(snapshots, sid, base)))
+        remote.append(dict(head, needs_pull=not included, diverged=bool(branched),
+                           has_open_conflicts=m["has_open_conflicts"], schema_version=m["schema_version"],
+                           compatible=m["schema_version"] == SCHEMA_VERSION))
+    state["remote_heads"] = sorted(remote, key=lambda h: h["created_at"], reverse=True)
+    return state
+
+
+def _cloud_conflicts(cloud):
+    def tip(raw):
+        payload = json.loads(raw)
+        memory, versions = payload["memory"], payload["versions"]
+        version = versions[-1]
+        return dict(mid=memory["mid"], scope=memory["scope"], slot=memory["slot"], kind=memory["kind"],
+                    visibility=memory["visibility"], pinned=memory["pinned"], archived_at=memory["archived_at"],
+                    vuid=version["vuid"], rev=version["rev"], actor=version["actor"],
+                    title=version["title"], body=version["body"], tags=json.loads(version["tags_json"]),
+                    importance=version["importance"], expires_at=version["expires_at"],
+                    created_at=version["created_at"], origin_device=version["origin_device"])
+
+    items = cloud.conflicts()["items"]
+    for item in items:
+        item["local"] = tip(item.pop("local_json"))
+        item["remote"] = tip(item.pop("remote_json"))
+        item["diff"] = _diff(item["remote"], item["local"], "远端", "本地")
+    return {"items": items}
+
+
+def _cloud_request(hub, route, key=None, body=None):
+    cloud = Cloud(hub)
+    try:
+        if route == "cloud_status":
+            with hub.db.read() as conn:
+                return _cloud_status(cloud.status(connection=conn))
+        if route == "cloud_conflicts":
+            return _cloud_conflicts(cloud)
+        if route == "cloud_config":
+            if set(body) != {"cloud_dir"}:
+                invalid("须提供 cloud_dir")
+            path = Path(line(body["cloud_dir"], "cloud_dir", 4096))
+            if not path.is_absolute() or path == Path(path.anchor) or path.is_reserved():
+                invalid("请选择云盘中的专用子目录，使用绝对路径")
+            return _cloud_status(cloud.config(path))
+        if route == "cloud_push":
+            if body:
+                invalid("推送不接受额外参数")
+            return cloud.push()
+        if route == "cloud_pull":
+            if body.keys() - {"snapshot_id", "device_id"} or not all(is_uuid4(v) for v in body.values()):
+                invalid("只接受有效的 snapshot_id 或 device_id")
+            return cloud.pull(**body)
+        if route == "cloud_resolve":
+            resolution = body.get("resolution")
+            if resolution not in RESOLUTIONS or len(key) > 19:
+                invalid("冲突 ID 或裁决方式无效")
+            allowed = {"resolution", "fingerprint", "expected_vuid"}
+            if "expected_vuid" in body and not is_uuid4(body["expected_vuid"]):
+                invalid("expected_vuid 必须为 UUID4")
+            if "fingerprint" in body and (not isinstance(body["fingerprint"], str)
+                                          or not re.fullmatch("[0-9a-f]{64}", body["fingerprint"])):
+                invalid("冲突指纹无效")
+            if resolution == "merged":
+                allowed.update(("title", "body", "tags", "primary_mid"))
+                validate_body(body.get("body"))
+                if "title" in body:
+                    line(body["title"], "title", 512)
+                if "tags" in body:
+                    if not isinstance(body["tags"], list):
+                        invalid("tags 必须是列表")
+                    validate_tags(body["tags"])
+                if "primary_mid" in body and (not isinstance(body["primary_mid"], str)
+                                              or not re.fullmatch("[0-9a-f]{32}", body["primary_mid"])):
+                    invalid("主记忆 ID 无效")
+            if body.keys() - allowed:
+                invalid("未知的裁决字段")
+            return cloud.resolve(int(key), **body)
+    except OSError as exc:
+        raise HubError("CLOUD_IO_ERROR", "无法读写云盘或本地文件，请检查目录和访问权限") from exc
+    raise HubError("NOT_FOUND", "未知云盘操作")
+
+
 def _write(hub, route, key, body):
+    if route.startswith("cloud_"):
+        return _cloud_request(hub, route, key, body)
     if route == "sync":
         if set(body) != {"check"} or type(body["check"]) is not bool:
             invalid("check 必须为布尔值")
@@ -233,8 +334,14 @@ _ROUTES = {
     "/api/lifecycle": ("lifecycle", "GET"),
     "/api/platforms": ("platforms", "GET, POST"),
     "/api/sync": ("sync", "POST"),
+    "/api/cloud/status": ("cloud_status", "GET"),
+    "/api/cloud/conflicts": ("cloud_conflicts", "GET"),
+    "/api/cloud/config": ("cloud_config", "POST"),
+    "/api/cloud/push": ("cloud_push", "POST"),
+    "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
     (r"/api/conflicts/([0-9]{1,19})/resolve", "resolve", "POST"),
     (r"/api/platforms/([^/]+)/reset", "reset", "POST"),
@@ -385,6 +492,8 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _timeline(hub, key)
             elif route == "conflicts":
                 data = _conflicts(hub)
+            elif route.startswith("cloud_"):
+                data = _cloud_request(hub, route)
             elif route == "platforms":
                 data = {"items": platforms.list_platforms(hub.root)}
             else:

@@ -18,6 +18,9 @@
     <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4q0-1-1-1H4Q3 3 3 4v10q0 1 1 1h1"/></symbol>
     <symbol id="history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2"/></symbol>
     <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
+    <symbol id="cloud-icon" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-.8-9.94A7 7 0 0 1 18.8 10 4.5 4.5 0 0 1 18 19Z"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></symbol>
   </svg>
@@ -25,7 +28,7 @@
     <div class="brand"><img src="/assets/icon.ico" alt="" width="36" height="36">MemHub</div>
     <nav aria-label="管理台">
       <button data-page="browse" aria-current="page"><svg><use href="#book"/></svg>记忆浏览</button>
-      <button data-page="sync"><svg><use href="#sync-icon"/></svg>同步与冲突<span id="badge" hidden></span></button>
+      <button data-page="sync"><svg><use href="#sync-icon"/></svg>同步与备份<span id="badge" hidden></span></button>
       <button data-page="platforms"><svg><use href="#grid"/></svg>平台接入</button>
     </nav>
     <footer>
@@ -36,7 +39,7 @@
   <main>
     <header class="row">
       <h1 id="heading">记忆浏览</h1>
-      <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg>刷新</button>
+      <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg><span id="refreshText">刷新</span></button>
     </header>
     <section id="browse">
       <div class="filters">
@@ -69,8 +72,31 @@
       </div>
     </section>
     <section id="sync" class="stack" hidden>
+      <article class="card" id="cloudCard" aria-labelledby="cloudTitle">
+        <div class="row wrap">
+          <h2 id="cloudTitle" class="row"><svg><use href="#cloud-icon"/></svg>云盘快照与双机同步</h2>
+          <button id="configureCloud" class="plain push"><svg><use href="#folder"/></svg>配置目录</button>
+        </div>
+        <div id="cloudError" class="error" role="alert" hidden></div>
+        <div id="cloudInfo" hidden>
+          <div class="cloud-summary" aria-live="polite">
+            <div><strong id="backupAge"></strong><small id="backupStatus"></small></div>
+            <div><div id="cloudState" class="row wrap"></div><small id="remoteSummary"></small></div>
+          </div>
+          <p id="copyWarning" class="error" role="alert" hidden></p>
+          <p id="cloudWarning" class="warning" hidden></p>
+          <div class="row wrap cloud-actions">
+            <span id="cloudPath" class="row"><svg><use href="#folder"/></svg><span class="ellipsis" id="directory"></span></span>
+            <select id="remoteDevice" aria-label="拉取来源设备" hidden></select>
+            <button class="primary" id="cloudPush" disabled><svg><use href="#upload"/></svg>推送快照</button>
+            <button id="cloudPull" disabled><svg><use href="#download"/></svg>拉取合并</button>
+          </div>
+        </div>
+        <p class="hint privacy">private 仅限制对外出站。私有云盘仍会备份这些记忆用于换机，本机接入的云端模型也可能看到它们。</p>
+      </article>
+      <div id="cloudConflicts" class="stack" hidden></div>
       <div class="card row wrap">
-        <div><h2 id="syncSummary"></h2><p class="hint" id="views"></p></div>
+        <div><h2 class="row wrap"><svg><use href="#file"/></svg>Markdown 视图同步<small id="syncSummary"></small></h2><p class="hint" id="views"></p></div>
         <div class="row push wrap">
           <button id="check">检查同步（只预览）</button>
           <button class="primary" id="apply"><svg><use href="#sync-icon"/></svg>立即同步</button>

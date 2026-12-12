@@ -283,16 +283,16 @@ class LauncherTests(IsolatedCLI):
             popup.assert_called_once()
 
     def test_web_rejects_old_and_future_schema_without_writing(self):
-        hub = Service(self.root)
-        for version, code in ((2, "NOT_FOUND"), (99, "INVALID_ARGUMENT")):
+        for version, code in ((2, "NOT_FOUND"), (3, "NOT_FOUND"), (99, "INVALID_ARGUMENT")):
             with self.subTest(version=version):
+                hub = Service(self.root / str(version))
                 with hub.db.write() as conn:
                     conn.execute(f"PRAGMA user_version={version}")
                 with patch.object(hub.db, "write", side_effect=AssertionError), self.assertRaises(HubError) as exc:
                     with web.make_server(hub):
                         self.fail("不兼容的数据库不能启动管理台")
                 self.assertEqual(exc.exception.code, code)
-                if version == 2:
+                if version < 4:
                     self.assertIn("init", str(exc.exception))
                 with hub.db.read() as conn:
                     self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], version)

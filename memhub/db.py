@@ -6,12 +6,13 @@ import msvcrt
 import sqlite3
 import threading
 import time
+import uuid
 import weakref
 
 from .config import LOCK_TIMEOUT, WAL_LIMIT, project_path
 from .models import HubError, fault
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
@@ -89,6 +90,73 @@ def _upgrade_v3(conn):
             BEGIN SELECT RAISE(ABORT,'blank scope or slot'); END""")
 
 
+@contextmanager
+def _transaction(conn):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _foreign_keys(conn, enabled):
+    conn.execute("PRAGMA foreign_keys = ON" if enabled else "PRAGMA foreign_keys = OFF")
+    if conn.execute("PRAGMA foreign_keys").fetchone()[0] != int(enabled):
+        raise HubError("DB_MODE", "迁移连接无法切换外键检查")
+
+
+def _check_fk(conn):
+    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise HubError("MIGRATION_FAILED", "迁移外键检查失败")
+
+
+def _upgrade_v4(conn, sql):
+    # 与新库共用两张表的完整定义。仅替换建表名，外键始终引用最终名称。
+    tables, objects = sql.split("-- v4 shared objects")
+    for name in ("memory", "version"):
+        tables = tables.replace(f"CREATE TABLE IF NOT EXISTS {name}(", f"CREATE TABLE {name}_v4(")
+    conn.execute("DROP VIEW current_version")
+    conn.executescript(tables)
+    conn.execute("CREATE TEMP TABLE _vuid_map(vid INTEGER PRIMARY KEY, vuid TEXT NOT NULL)")
+    conn.executemany("INSERT INTO _vuid_map VALUES(?,?)", (
+        (vid, str(uuid.uuid4())) for vid, in conn.execute("SELECT vid FROM version")))
+    conn.execute("""
+        INSERT INTO memory_v4(mid,scope,kind,slot,created_at,meta_updated_at,meta_device)
+        SELECT mid,scope,kind,slot,created_at,created_at,'legacy' FROM memory
+    """)
+    conn.execute("""
+        INSERT INTO version_v4(vid,mid,rev,supersedes,title,body,tags_json,importance,
+                               actor,reason,created_at,expires_at,vuid,parent_vuid,origin_device)
+        SELECT v.vid,v.mid,v.rev,v.supersedes,v.title,v.body,v.tags_json,v.importance,
+               v.actor,v.reason,v.created_at,v.expires_at,u.vuid,p.vuid,'legacy'
+        FROM version v JOIN _vuid_map u ON u.vid=v.vid
+        LEFT JOIN _vuid_map p ON p.vid=v.supersedes ORDER BY v.vid ASC
+    """)
+    conn.execute("DROP TABLE version")
+    conn.execute("DROP TABLE memory")
+    conn.execute("ALTER TABLE memory_v4 RENAME TO memory")
+    conn.execute("ALTER TABLE version_v4 RENAME TO version")
+    conn.execute("DROP TABLE _vuid_map")
+    conn.executescript(objects)
+    fault("v4_rebuilt")
+    _check_fk(conn)
+    if [r[0] for r in conn.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise HubError("MIGRATION_FAILED", "迁移完整性检查失败")
+    if invalid_parents(conn):
+        raise HubError("MIGRATION_FAILED", "迁移版本链检查失败")
+
+
+def invalid_parents(conn):
+    return conn.execute("""
+        SELECT count(*) FROM version v LEFT JOIN version p ON p.vid=v.supersedes
+        WHERE (v.rev=1 AND (v.supersedes IS NOT NULL OR v.parent_vuid IS NOT NULL))
+           OR (v.rev>1 AND (p.mid IS NOT v.mid OR p.rev+1<>v.rev OR p.vuid IS NOT v.parent_vuid))
+    """).fetchone()[0]
+
+
 class Database:
     def __init__(self, root):
         self.directory = project_path(Path(root) / "data")
@@ -98,22 +166,59 @@ class Database:
                      "sync.lock", "request.lock"):
             project_path(self.directory / name)
 
+    @contextmanager
+    def _writer(self):
+        # 调用者持有 write.lock，覆盖连接创建、检查点和关闭。
+        with closing(sqlite3.connect(self.path, autocommit=True)) as conn:
+            _setup(conn)
+            yield conn
+            # 提交已生效。检查点失败由后续写者重试，不能让调用者重建版本。
+            try:
+                wal = self.path.with_name(self.path.name + "-wal")
+                if wal.exists() and wal.stat().st_size >= WAL_LIMIT:
+                    fault("checkpoint_start")
+                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+                    fault("checkpoint_end")
+            except (OSError, sqlite3.Error):
+                logging.exception("WAL 检查点推迟至下次写入")
+
     def initialize(self):
         self.directory.mkdir(parents=True, exist_ok=True)
-        with self.write() as conn:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION:
-                return
-            if not version:
+        with file_lock(self.lock), _busy_errors():
+            with self._writer() as src:
+                version = src.execute("PRAGMA user_version").fetchone()[0]
+                if version == SCHEMA_VERSION:
+                    return
+                if version not in (0, 1, 2, 3):
+                    raise HubError("SCHEMA_VERSION", f"不支持的数据库版本 {version}")
                 sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-                conn.executescript(sql)
-            elif version in (1, 2):
-                if version == 1:
-                    conn.execute("ALTER TABLE md_state ADD COLUMN header_vid INTEGER REFERENCES version(vid)")
-                _upgrade_v3(conn)
-            else:
-                raise HubError("SCHEMA_VERSION", f"不支持的数据库版本 {version}")
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                if version == 0:
+                    with _transaction(src):
+                        src.executescript(sql)
+                        src.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                    return
+                if version in (1, 2):
+                    with _transaction(src):
+                        if version == 1:
+                            src.execute("ALTER TABLE md_state ADD COLUMN header_vid INTEGER REFERENCES version(vid)")
+                        _upgrade_v3(src)
+                        src.execute("PRAGMA user_version=3")
+                backup = project_path(self.directory / "hub.sqlite3.v3.bak")
+                if backup.exists() and backup.samefile(self.path):
+                    raise HubError("MIGRATION_FAILED", "备份路径指向原库")
+                with closing(sqlite3.connect(backup, autocommit=True)) as bak_conn:
+                    bak_conn.execute("PRAGMA wal_autocheckpoint=0")
+                    src.backup(bak_conn)
+
+            with self._writer() as conn:
+                _foreign_keys(conn, False)
+                try:
+                    with _transaction(conn):
+                        _upgrade_v4(conn, sql)
+                        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+                finally:
+                    _foreign_keys(conn, True)
+                _check_fk(conn)
 
     @contextmanager
     def read(self):
@@ -125,23 +230,7 @@ class Database:
 
     @contextmanager
     def write(self, timeout=LOCK_TIMEOUT):
-        with file_lock(self.lock, timeout), _busy_errors(), closing(
-                sqlite3.connect(self.path, autocommit=True)) as conn:
-            _setup(conn)
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            # 提交已生效。检查点失败由后续写者重试，不能让调用者重建版本。
-            try:
-                wal = self.path.with_name(self.path.name + "-wal")
-                if wal.exists() and wal.stat().st_size >= WAL_LIMIT:
-                    fault("checkpoint_start")
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
-                    fault("checkpoint_end")
-            except (OSError, sqlite3.Error):
-                logging.exception("WAL 检查点推迟至下次写入")
+        with file_lock(self.lock, timeout), _busy_errors(), self._writer() as conn, _transaction(conn):
+            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的 MemHub MCP 进程")
+            yield conn

@@ -8,6 +8,7 @@ import statistics
 import sys
 from time import perf_counter
 import unittest
+import uuid
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,11 +23,15 @@ from tests.test_crash import POINTS, exercise
 
 def add_history(conn, target):
     """批量生成夹具，整批仅一次提交。沿用真实父链约束和当前版索引。"""
+    ids = random.Random(SEEDS[1])
+    conn.create_function("bench_uuid", 0, lambda: str(uuid.UUID(int=ids.getrandbits(128), version=4)))
     remaining = target - conn.execute("SELECT count(supersedes) FROM version").fetchone()[0]
     while remaining > 0:
         added = conn.execute("""
-            INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,actor,reason,created_at)
-            SELECT mid,rev+1,vid,title,body,tags_json,importance,'bench','续写',created_at
+            INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,actor,reason,created_at,
+                                vuid,parent_vuid,origin_device)
+            SELECT mid,rev+1,vid,title,body,tags_json,importance,'bench','续写',created_at,
+                   bench_uuid(),vuid,'bench'
             FROM current_version ORDER BY vid LIMIT ?
         """, (remaining,)).rowcount
         if not added:

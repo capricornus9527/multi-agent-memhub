@@ -58,6 +58,24 @@ def index_version(conn, row, old_vid=None):
     conn.execute("INSERT INTO fts_tri(rowid,raw) VALUES(?,?)", (row["vid"], raw))
 
 
+def index_differences(conn, current):
+    diff = {table: len(current ^ {r[0] for r in conn.execute(f"SELECT rowid FROM {table}")})
+            for table in ("fts_terms", "fts_tri")}
+    content = dict(fts_terms=0, fts_tri=0)
+    for row in conn.execute("""
+        SELECT v.title,v.body,v.tags_json,t.rowid AS term_id,t.terms,t.singles,t.identifiers,
+               g.rowid AS tri_id,g.raw
+        FROM current_version v LEFT JOIN fts_terms t ON t.rowid=v.vid
+        LEFT JOIN fts_tri g ON g.rowid=v.vid
+    """):
+        terms, raw = index_text(row)
+        if row["term_id"] is not None and (row["terms"], row["singles"], row["identifiers"]) != terms:
+            content["fts_terms"] += 1
+        if row["tri_id"] is not None and row["raw"] != raw:
+            content["fts_tri"] += 1
+    return diff, content
+
+
 def _quote(term):
     return '"' + term.replace('"', '""') + '"'
 
@@ -76,13 +94,14 @@ def _queries(query):
 
 
 def _filters(scope, include_global, kinds, tags, clock):
-    where = ["(v.expires_at IS NULL OR v.expires_at > ?)"]
+    where = ["m.archived_at IS NULL", "(v.expires_at IS NULL OR v.expires_at > ?)"]
     params = [clock]
     if scope != "global" and include_global:
         where.extend(["m.scope IN (?, 'global')", """
             (m.scope <> 'global' OR m.slot IS NULL OR NOT EXISTS (
                 SELECT 1 FROM memory p JOIN current_version c ON p.mid=c.mid
                 WHERE p.scope=? AND p.kind=m.kind AND p.slot=m.slot
+                  AND p.archived_at IS NULL
                   AND (c.expires_at IS NULL OR c.expires_at > ?)))"""])
         params.extend((scope, scope, clock))
     else:
@@ -134,7 +153,8 @@ def _items(conn, scores, successors, limit):
     slots = ",".join("?" for _ in top)
     rows = conn.execute(f"""
         SELECT m.scope, m.kind, m.slot, v.mid, v.vid, v.rev, v.title, v.body, v.tags_json,
-               v.importance, v.created_at, v.expires_at
+               v.importance, v.created_at, v.expires_at, v.vuid, v.parent_vuid, v.origin_device,
+               m.archived_at, m.visibility, m.pinned
         FROM version v JOIN memory m ON m.mid=v.mid WHERE v.vid IN ({slots})
     """, top)
     by_vid = {row["vid"]: dict(row) for row in rows}
@@ -148,12 +168,14 @@ def _items(conn, scores, successors, limit):
 
 
 def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=False,
-           reference_time=None):
+           include_archived=False, reference_time=None):
     """在同一读快照中排序和计数，只为当前页读取完整正文。"""
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
     if type(include_expired) is not bool:
         invalid("include_expired 必须是布尔值")
+    if type(include_archived) is not bool:
+        invalid("include_archived 必须是布尔值")
     if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
                               or any(k not in KINDS for k in kinds)):
         invalid("kinds 必须是有效的类型列表")
@@ -165,6 +187,8 @@ def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=
         invalid("评测参考时间不能为空")
 
     where, params = [], []
+    if not include_archived:
+        where.append("m.archived_at IS NULL")
     if not include_expired:
         where.append("(v.expires_at IS NULL OR v.expires_at > ?)")
         params.append(clock)
@@ -183,7 +207,7 @@ def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=
     else:
         rows = conn.execute(f"""
             SELECT v.vid, count(*) OVER () FROM current_version v JOIN memory m USING(mid)
-            WHERE {filters} ORDER BY v.created_at DESC, v.vid DESC LIMIT ?
+            WHERE {filters} ORDER BY m.pinned DESC, v.created_at DESC, v.vid DESC LIMIT ?
         """, (*params, limit)).fetchall()
         total = rows[0][1] if rows else 0
         top = [row[0] for row in rows]
@@ -191,7 +215,8 @@ def browse(conn, *, scope=None, query="", kinds=None, limit=50, include_expired=
     items = []
     for row in conn.execute("""
         SELECT m.mid, v.vid, v.rev, m.scope, m.kind, m.slot, v.title, v.body, v.tags_json,
-               v.importance, v.actor, v.reason, v.created_at, v.expires_at
+               v.importance, v.actor, v.reason, v.created_at, v.expires_at,
+               v.vuid, v.parent_vuid, v.origin_device, m.archived_at, m.visibility, m.pinned
         FROM json_each(?) page JOIN version v ON v.vid=page.value JOIN memory m ON m.mid=v.mid
         ORDER BY page.key
     """, (json.dumps(top),)):

@@ -3,6 +3,7 @@
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 import random
+import uuid
 
 from memhub.search import index_version, recall
 
@@ -82,6 +83,7 @@ QUERIES.extend(("负例", query, None) for query in _NEGATIVE)
 def seed_corpus(conn, count=1000, seed=42):
     """在测试库一次事务内建样本，含同域近似项、跨域精确项、同域旧版。"""
     rng = random.Random(seed)
+    ids = random.Random(seed)
     anchor = datetime(2026, 1, 1, tzinfo=UTC)
     if count < 3 * len(_CASES):
         raise ValueError("样本数不足")
@@ -89,14 +91,17 @@ def seed_corpus(conn, count=1000, seed=42):
     def add(mid, scope, title, body, old=None):
         stamp = (anchor - timedelta(days=rng.randrange(180))).isoformat(
             timespec="microseconds").replace("+00:00", "Z")
-        conn.execute("INSERT INTO memory VALUES(?,?,?,?,?)", (mid, scope, "fact", None, stamp))
-        prev = None
+        conn.execute("""INSERT INTO memory(mid,scope,kind,created_at,meta_updated_at,meta_device)
+                        VALUES(?,?,'fact',?,?,'fixture')""", (mid, scope, stamp, stamp))
+        prev = parent = None
         for rev, (heading, text) in enumerate(([old] if old else []) + [(title, body)], 1):
+            vuid = str(uuid.UUID(int=ids.getrandbits(128), version=4))
             prev = conn.execute("""
                 INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,actor,
-                                    reason,created_at)
-                VALUES(?,?,?,?,?,'[]',?,'fixture','seed',?)
-            """, (mid, rev, prev, heading, text, rng.random(), stamp)).lastrowid
+                                    reason,created_at,vuid,parent_vuid,origin_device)
+                VALUES(?,?,?,?,?,'[]',?,'fixture','seed',?,?,?,'fixture')
+            """, (mid, rev, prev, heading, text, rng.random(), stamp, vuid, parent)).lastrowid
+            parent = vuid
         index_version(conn, dict(vid=prev, title=title, body=body, tags_json="[]"))
         conn.execute("INSERT INTO md_outbox(mid,vid) VALUES(?,?)", (mid, prev))
 

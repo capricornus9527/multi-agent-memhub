@@ -2,6 +2,7 @@
 from base64 import b64encode
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
 import re
@@ -10,8 +11,8 @@ import time
 import uuid
 
 from .db import file_lock
-from .markdown import digest, fields, header, parse, relative_path, render, render_index
-from .models import HubError, fault, now
+from .markdown import BEGIN, digest, fields, header, parse, relative_path, render, render_index
+from .models import HubError, compact, fault, now
 from .service import _check_vid
 
 _replace = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
@@ -57,14 +58,25 @@ def _flush(temp, data):
         os.fsync(stream.fileno())
 
 
+def _old_vid(file_hash):
+    if (file_hash or "").startswith("replace:"):
+        intent = json.loads(file_hash.removeprefix("replace:"))
+        if len(intent) == 3 and type(intent[2]) is int and intent[2] > 0:
+            return intent[2]
+    return None
+
+
 def parse_conflict_snapshot(row, conflict, *, conn=None):
     """预览和裁决共用冻结时的可信基线，不能从文件头反推。"""
     base_vid = conflict["base_vid"]
     if type(base_vid) is not int or base_vid <= 0:
         return None, "缺少可信基线版本"
-    if conn is not None and conn.execute("SELECT 1 FROM version WHERE mid=? AND vid=?",
-                                         (row["mid"], base_vid)).fetchone() is None:
-        return None, "基线版本不存在或不属于当前记忆"
+    if conn is not None:
+        state = conn.execute("SELECT base_vid,file_hash FROM md_state WHERE mid=?", (row["mid"],)).fetchone()
+        # 旧头只由重放意图授权。校验归属使用新库 vid，解析受控头仍用原文件 vid。
+        mapped = state[0] if state and _old_vid(state[1]) == base_vid else base_vid
+        if not conn.execute("SELECT 1 FROM version WHERE mid=? AND vid=?", (row["mid"], mapped)).fetchone():
+            return None, "基线版本不存在或不属于当前记忆"
     text = conflict["file_text"]
     if text is None or text == "":
         return None, "缺少文件快照或快照为空"
@@ -82,7 +94,7 @@ def _merge(base, db, file):
 
 
 _ROWS = """
-SELECT m.mid, m.scope, m.kind, m.slot, v.vid, v.title, v.tags_json, v.body,
+SELECT m.mid, m.scope, m.kind, m.slot, v.vid, v.vuid, v.title, v.tags_json, v.body,
        s.base_vid, coalesce(s.header_vid,s.base_vid) header_vid,
        s.file_hash, c.id blocked, c.base_vid frozen_header, c.db_vid frozen_db,
        o.vid pending, i.mid recovering
@@ -122,9 +134,11 @@ class Sync:
             text = "base64:" + b64encode(raw).decode()
             reason += "（非 UTF-8，原字节以 Base64 保存）"
         # 冻结期间库可以继续演进。只接受曾经可信的整段受控头，不能信任文件自报的任意 vid。
-        base = row["frozen_header"] or row["header_vid"]
+        trusted_old = _old_vid(row["file_hash"])
+        base = trusted_old or row["frozen_header"] or row["header_vid"]
         normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-        for candidate in (published, row["frozen_header"], row["header_vid"], row["frozen_db"], row["vid"]):
+        candidates = (published, row["frozen_header"], row["header_vid"], row["frozen_db"], row["vid"])
+        for candidate in ((published, trusted_old) if trusted_old else candidates):
             if candidate and normalized.startswith(header(row, candidate)):
                 base = candidate
                 break
@@ -241,7 +255,7 @@ class Sync:
         return self._finish(row, intent)
 
     def _human(self, row, values):
-        saved = self.hub.supersede(row["mid"], row["vid"], **values, actor="human",
+        saved = self.hub.supersede(row["mid"], row["vid"], expected_vuid=row["vuid"], **values, actor="human",
                                    reason="Markdown 同步", sync=False)
         self.report["imported"] += 1
         latest = self._row(row["mid"])
@@ -254,6 +268,20 @@ class Sync:
             return
         mid, vid = row["mid"], row["vid"]
         raw = _read(self._safe(relative_path(row)))
+        if row["pending"] and (row["file_hash"] or "").startswith("replace:"):
+            # 云盘替换后的旧文件头属于旧库，不能把旧 vid 当作新库的人工修改基线。
+            expected, previous = json.loads(row["file_hash"].removeprefix("replace:"))[:2]
+            if raw is not None and digest(raw) != expected:
+                if check:
+                    self.report["new_conflicts"] += 1
+                else:
+                    self._conflict(row, raw, "拉取后发布前文件被修改", digest(raw))
+                return
+            if previous and not check:
+                self._retire(mid, *previous)
+            if check or self._publish(row, raw):
+                self.report["exported"] += 1
+            return
         if raw is not None:
             base_vid, file_hash = row["base_vid"], digest(raw)
             if file_hash == row["file_hash"] and base_vid == vid and not row["pending"]:
@@ -288,10 +316,96 @@ class Sync:
         if check or self._publish(row, raw):
             self.report["exported"] += 1
 
+    def clean_before_replace(self, conn):
+        """调用方持有 sync.lock。只信任此前已确认的受管文件，保留目录中的个人文件。"""
+        old = {}
+        for row in conn.execute(_ROWS):
+            if row["blocked"] or row["recovering"] or (row["file_hash"] or "").startswith("replace:"):
+                raise HubError("SYNC_PENDING", "请先完成 Markdown 同步与冲突处理")
+            rel = relative_path(row)
+            raw = _read(self._safe(rel))
+            if raw is None:
+                continue
+            fingerprint = digest(raw)
+            if (fingerprint != row["file_hash"] and raw != render(row)) or BEGIN.encode() not in raw:
+                raise HubError("DIRTY_VIEWS", f"存在未入库的 Markdown 修改 {rel}")
+            old[rel] = (row["mid"], fingerprint, row["header_vid"] if fingerprint == row["file_hash"] else row["vid"])
+        return old
+
+    @staticmethod
+    def queue_replacement(conn, mid, vid, expected, previous=None, *, old_vid=None):
+        """保存旧文件指纹。发布时若发生人工保存则冻结冲突，不能按新库 vid 直接解析旧文件头。"""
+        conn.execute("INSERT INTO md_state(mid,base_vid,file_hash) VALUES(?,?,?)",
+                     (mid, vid, "replace:" + compact([expected, previous, old_vid])))
+
+    def prepare_after_replace(self, conn, old):
+        """在本地目标库预置可重试的发布队列，调用方持有 sync.lock。"""
+        previous = {mid: (str(rel), fingerprint) for rel, (mid, fingerprint, _) in old.items()}
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO md_outbox(mid,vid) SELECT mid,vid FROM current_version")
+        for row in conn.execute(_ROWS):
+            rel = relative_path(row)
+            if rel not in old and self._safe(rel).exists():
+                raise HubError("DIRTY_VIEWS", f"目标路径存在未受管文件 {rel}")
+            expected = old[rel][1] if rel in old else ""
+            # 旧目录文件也可能被编辑器占用。把清理意图与新文件发布任务一起持久化。
+            self.queue_replacement(conn, row["mid"], row["vid"], expected,
+                                   None if rel in old else previous.get(row["mid"]))
+        conn.execute("COMMIT")
+
+    def _retire(self, mid, relative, expected):
+        rel = Path(relative)
+        if (rel.anchor or ".." in rel.parts or len(rel.parts) != 3 or rel.name != mid + ".md"
+                or not re.fullmatch("[0-9a-f]{64}", expected)):
+            raise HubError("INVALID_MD", "旧文件清理意图无效")
+        path = self._safe(rel)
+        _, recovery = self._slots(path, expected[:32])
+        if not recovery.exists():
+            raw = _read(path)
+            if raw is None:
+                return
+            if (digest(raw) != expected or BEGIN.encode() not in raw
+                    or not raw.decode("utf-8-sig").startswith(f"<!-- memhub:v1 mid={mid} ")):
+                raise HubError("DIRTY_VIEWS", "旧文件已变化，保留原文")
+            _retry(os.rename, path, recovery)
+        # 进程在移动后中断时可按持久化的意图复核恢复槽。绝不删除移动时抢存的修改。
+        if digest(_read(recovery)) != expected:
+            if not path.exists():
+                _retry(os.rename, recovery, path)
+            raise HubError("DIRTY_VIEWS", "移动时文件已变化，保留原文")
+        _retry(recovery.unlink)
+        self.report["removed"] = self.report.get("removed", 0) + 1
+
+    def refresh_all_after_replace(self):
+        """调用方持续持有 sync.lock，已释放 write.lock。发布失败不撤销已提交的库。"""
+        self.report = dict(imported=0, exported=0, new_conflicts=0, errors=[], removed=0)
+        with self.db.read() as conn:
+            rows = conn.execute(_ROWS).fetchall()
+        for row in rows:
+            try:
+                self._one(row, False)
+            except (HubError, OSError, UnicodeError) as exc:
+                self._error(row["mid"], exc)
+        try:
+            self._index()
+        except (HubError, OSError, UnicodeError) as exc:
+            self._error("INDEX.md", exc)
+        with self.db.read() as conn:
+            self.report["pending"] = conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0]
+        return self.report
+
+    def refresh_index(self):
+        with file_lock(self.lock):
+            self._index()
+
     def _index(self):
         with self.db.read() as conn:
-            data = render_index(conn.execute("""SELECT m.mid,m.scope,m.kind,v.title
-                FROM memory m JOIN current_version v USING(mid) ORDER BY m.scope,m.kind,m.mid"""))
+            data = render_index(conn.execute("""
+                SELECT m.mid,m.scope,m.kind,
+                       CASE WHEN m.pinned THEN '置顶 · ' ELSE '' END ||
+                       CASE WHEN m.visibility='private' THEN '私有 · ' ELSE '' END || v.title AS title
+                FROM memory m JOIN current_version v USING(mid) WHERE m.archived_at IS NULL
+                ORDER BY m.scope,m.kind,m.pinned DESC,m.mid"""))
         path = self._safe(Path("INDEX.md"))
         for orphan in path.parent.glob(".index-*.tmp"):
             if re.fullmatch(r"\.index-[0-9a-f]{32}\.tmp", orphan.name):
@@ -325,7 +439,7 @@ class Sync:
                 if rel.suffix.lower() == ".md" and rel != Path("INDEX.md") and rel not in known:
                     self._error(str(rel), "路径、记忆 ID 或类型未知，已忽略")
 
-    def run(self, *, check=False, limit=None, mid=None):
+    def run(self, *, check=False, limit=None, mid=None, mids=None):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise HubError("INVALID_ARGUMENT", "limit 必须为正整数")
         with file_lock(self.lock):
@@ -333,6 +447,9 @@ class Sync:
             sql, args = _ROWS, ()
             if mid is not None:
                 sql, args = sql + " WHERE m.mid=?", (mid,)
+            elif mids is not None:
+                sql += " WHERE m.mid IN (SELECT value FROM json_each(?))"
+                args = (compact(mids),)
             elif limit is not None:
                 # 恢复和导出共用一个按 mid 去重的队列。同一条恢复后需要重发也只占一个名额。
                 sql += """ WHERE i.mid IS NOT NULL OR (o.vid IS NOT NULL AND c.id IS NULL)
@@ -355,7 +472,7 @@ class Sync:
                             conn.execute("UPDATE md_outbox SET failures=failures+1 WHERE mid=? AND vid=?",
                                          (row["mid"], row["vid"]))
             try:
-                if mid is None and limit is None:
+                if mid is None and limit is None and mids is None:
                     self._unknown(rows)
                 if not check:
                     self._index()
@@ -365,9 +482,13 @@ class Sync:
                 for field, table in (("pending", "md_outbox"), ("conflicts", "md_conflict"),
                                      ("intents", "md_intent")):
                     query = f"SELECT count(*) FROM {table} WHERE (? IS NULL OR mid=?)"
+                    params = (mid, mid)
+                    if mids is not None:
+                        query = f"SELECT count(*) FROM {table} WHERE mid IN (SELECT value FROM json_each(?))"
+                        params = args
                     if field == "conflicts":
                         query += " AND resolved_at IS NULL"
-                    self.report[field] = conn.execute(query, (mid, mid)).fetchone()[0]
+                    self.report[field] = conn.execute(query, params).fetchone()[0]
             return self.report
 
     def resolve(self, conflict_id, use, *, expected_vid=None):

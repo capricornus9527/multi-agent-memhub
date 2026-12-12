@@ -33,6 +33,11 @@ def parser(json_errors=False):
     command("doctor", "检查运行环境和 SQLite 能力")
     command("verify", "核对数据库、版本链和索引")
     command("rebuild-index", "重建双路 FTS")
+    for name, option, desc in (("export-jsonl", "--output", "导出全部当前版本（含归档与私有）"),
+                               ("import-jsonl", "--input", "作为新记忆导入，撞槽条目自动归档")):
+        paths = command(name, desc).add_mutually_exclusive_group(required=True)
+        paths.add_argument("path", nargs="?", default=argparse.SUPPRESS)
+        paths.add_argument(option, dest="path", default=argparse.SUPPRESS)
     p = command("config", "仅生成项目内接入片段")
     p.add_argument("action", choices=["generate"])
     targets = p.add_mutually_exclusive_group()
@@ -58,6 +63,8 @@ def parser(json_errors=False):
         p = command(name, desc)
         if name != "supersede":
             p.add_argument("--scope", required=True)
+            p.add_argument("--visibility", choices=("shareable", "private"), default=argparse.SUPPRESS)
+            p.add_argument("--pinned", action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS)
         if name == "record":
             p.add_argument("--kind", choices=KINDS, required=True)
             p.add_argument("--slot")
@@ -67,6 +74,7 @@ def parser(json_errors=False):
             p.add_argument("--mid", required=True)
         if name != "record":
             p.add_argument("--expected-vid", type=int, required=name == "supersede")
+            p.add_argument("--expected-vuid")
         for flag in ("--title", "--body"):
             p.add_argument(flag, required=name != "supersede")
         tags = p.add_mutually_exclusive_group()
@@ -93,6 +101,35 @@ def parser(json_errors=False):
     p.add_argument("action", choices=["list", "resolve"])
     p.add_argument("id", type=int, nargs="?")
     p.add_argument("--use", choices=["db", "file"])
+    cloud = command("cloud", "云盘快照与双机同步").add_subparsers(dest="operation", required=True)
+
+    def cloud_command(parent, name):
+        sub = parent.add_parser(name)
+        sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        return sub
+
+    for name in ("config", "reconfig"):
+        paths = cloud_command(cloud, name).add_mutually_exclusive_group(required=True)
+        paths.add_argument("cloud_dir", nargs="?", default=argparse.SUPPRESS)
+        paths.add_argument("--cloud-dir", dest="cloud_dir", default=argparse.SUPPRESS)
+    cloud_command(cloud, "status")
+    cloud_command(cloud, "push")
+    cloud_command(cloud, "auto-push")
+    ids = cloud_command(cloud, "pull").add_mutually_exclusive_group()
+    ids.add_argument("snapshot_id", nargs="?", default=argparse.SUPPRESS)
+    ids.add_argument("--snapshot-id", default=argparse.SUPPRESS)
+    p = cloud_command(cloud, "schedule")
+    p.add_argument("action", choices=("install", "remove"), nargs="?", default="install")
+    p.add_argument("--dry-run", action="store_true")
+    sub = cloud_command(cloud, "conflicts").add_subparsers(dest="action", required=True)
+    cloud_command(sub, "list")
+    p = cloud_command(sub, "resolve")
+    p.add_argument("conflict_id", type=int)
+    p.add_argument("--expected-vuid", help="已复核的主链当前版本标识")
+    p.add_argument("--resolution", "--use", required=True,
+                   choices=("keep_local", "keep_remote", "merged", "archive_both"))
+    p.add_argument("--body")
+    p.add_argument("--title")
     return cli
 
 
@@ -108,7 +145,7 @@ def doctor(hub):
     with hub.db.read() as conn:
         idx = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                for name in ("fts_terms", "fts_tri")}
-    ok = (sys.version_info[:3] == (3, 12, 3) and sqlite3.sqlite_version == "3.45.1"
+    ok = (sys.version_info >= (3, 12) and sqlite3.sqlite_version_info >= (3, 45, 0)
           and sdk == "2.3.0" and list(pragmas.values()) == ["wal", 2, 1, 1, 3000, 0])
     return dict(ok=ok, python=sys.version.split()[0], executable=sys.executable,
                 sqlite=sqlite3.sqlite_version, mcp=sdk, database=str(hub.db.path),
@@ -117,6 +154,13 @@ def doctor(hub):
 
 def dispatch(command, root, **params):
     root = project_path(root)
+    if command == "cloud":
+        from .cloud import Cloud
+        operation = params.pop("operation").replace("-", "_")
+        if operation == "conflicts":
+            operation = "resolve" if params.pop("action") == "resolve" else "conflicts"
+        cloud = Cloud(Service(root, initialize=operation not in ("status", "conflicts", "schedule")))
+        return getattr(cloud, operation)(**params)
     if command == "config":
         return generate(root, platform_ids=params.get("platform_ids"),
                         all_platforms=params.get("all_platforms", False))
@@ -153,6 +197,8 @@ def main(argv=None):
         result = dispatch(**args)
     except Exception as exc:
         if sys.stderr is None:
+            if "auto-push" in argv:
+                return 2
             from .launcher import notify_error
             notify_error("MemHub 启动失败", str(exc))
             return 2
@@ -165,6 +211,7 @@ def main(argv=None):
         return 130
     if result is not None:
         compact_output = as_json or args["command"] == "recall"
-        print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))
+        if sys.stdout is not None:
+            print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result.get("ok", True) else 1
     return 0

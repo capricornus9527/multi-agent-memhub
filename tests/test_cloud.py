@@ -1,0 +1,498 @@
+"""两台真实 SQLite 设备与一个隔离模拟云盘，所有子进程都继承隔离根。"""
+from contextlib import closing
+from hashlib import sha256
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+from unittest.mock import patch
+import zipfile
+
+from memhub import models, platforms
+from memhub.cloud import Cloud, MESSAGE, PUSH_POINTS, RESOLUTIONS, _conflict, _payload
+from memhub.db import file_lock
+from memhub.models import HubError, compact, now
+from memhub.service import Service
+from memhub.sync import Sync
+from tests.common import HubCase, ROOT, ENTRY, PYTHON, FLAGS, environment
+
+
+def view(hub, mid):
+    return next((hub.root / "views").glob(f"*/*/{mid}.md"))
+
+
+class CloudTests(HubCase):
+    def setUp(self):
+        super().setUp()
+        self.directory = self.root / "cloud"
+        self.snapshots = self.directory / "snapshots"
+        self.a = Cloud(self.hub)
+        self.b = Cloud(Service(self.root / "B"))
+        for machine in (self.a, self.b):
+            machine.config(self.directory)
+
+    def cli(self, machine, *args):
+        result = subprocess.run([PYTHON, *FLAGS, ENTRY, "--root", machine.hub.root,
+                                 "cloud", *args, "--json"], cwd=ROOT, env=environment(self.root),
+                                capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def share(self):
+        first = self.hub.record("工程", "fact", "标题", "基线", request_id="request")
+        self.a.push()
+        result = self.b.pull()
+        self.assertFalse(result["merged"])
+        self.assertFalse(self.b.status()["dirty"])
+        return first
+
+    def blocked(self, code, fn, *args):
+        with self.assertRaises(HubError) as error:
+            fn(*args)
+        self.assertEqual(error.exception.code, code, error.exception)
+
+    def test_five_crash_windows_and_frozen_watermark(self):
+        self.hub.record("项目", "fact", "开始", "内容")
+        for i, point in enumerate(PUSH_POINTS, 1):
+            with self.subTest(point=point):
+                seq = self.hub.verify()["change_seq"]
+
+                def crash(stage):
+                    if stage == point:
+                        raise RuntimeError("模拟断电")
+
+                with patch.object(models, "fault_hook", crash), self.assertRaisesRegex(RuntimeError, "模拟断电"):
+                    self.a.push()
+                pending = self.a._pending()
+                sid = pending["manifest"]["snapshot_id"]
+                Service(self.root).record("并发", "fact", point, "稍后写入", sync=False)
+                restored = Cloud(Service(self.root))
+                done = restored.push()
+                self.assertEqual(done["snapshot_id"], sid)
+                self.assertEqual(len(list(self.snapshots.glob("*.zip"))), i)
+                self.assertEqual(len(list(self.snapshots.glob("*.manifest.json"))), i)
+                state = restored.status()
+                self.assertTrue(state["dirty"])
+                self.assertFalse(state["pending_push"])
+                self.assertEqual(state["synced_change_seq"], seq)
+                self.assertEqual(state["change_seq"], seq + 2)
+                self.assertFalse(restored.stage.exists())
+                self.assertEqual(state["heads"][self.hub.device_id]["snapshot_id"], sid)
+
+        def concurrent(point):
+            if point == PUSH_POINTS[3]:
+                Service(self.root).record("同时", "fact", "追加", "写入", sync=False)
+        with patch.object(models, "fault_hook", concurrent):
+            result = self.a.push()
+        status = self.a.status()
+        self.assertEqual(status["synced_change_seq"], result["change_seq"])
+        self.assertTrue(status["dirty"])
+
+    def test_snapshot_contents_no_cloud_temp_or_local_state(self):
+        parents = [self.a.push()["snapshot_id"], self.a.push()["snapshot_id"]]
+        platforms.save_platform({"id": "mybot", "name": "平台"}, root=self.root)
+        item = self.hub.record("项目", "fact", "中文", "保密", visibility="private", request_id="a")
+        self.hub.supersede(item["mid"], item["vid"], body="当前版", sync=False)
+        with self.hub.db.write() as conn:
+            conn.execute("INSERT INTO hub_meta VALUES('pending_merge_parents',NULL,?)",
+                         (compact(parents),))
+        writes, original = [], Path.open
+
+        def inspect(path, *args, **kwargs):
+            if path.is_relative_to(self.directory):
+                if any(flag in kwargs.get("mode", args[0] if args else "r") for flag in "wx+a"):
+                    writes.append(path)
+                self.assertNotEqual(path.suffix, ".tmp")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "open", inspect):
+            result = self.a.push()
+        sid = result["snapshot_id"]
+        path = self.snapshots / (sid + ".zip")
+        self.assertEqual(writes, [path, path.with_suffix(".manifest.json"),
+                                  self.directory / "heads" / (self.hub.device_id + ".json")])
+        self.assertEqual(result["zip_sha256"], sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(result["zip_size"], path.stat().st_size)
+        self.assertFalse(list(self.directory.rglob("*.tmp")))
+        with zipfile.ZipFile(path) as z:
+            self.assertCountEqual(z.namelist(), ["snapshot.sqlite3", "platforms.json",
+                                                 "memories_latest.jsonl", "manifest.json"])
+            m = json.loads(z.read("manifest.json"))
+            self.assertEqual((m["memory_count"], m["version_count"], m["schema_version"]), (1, 2, 4))
+            self.assertEqual(m["parent_snapshot_ids"], parents)
+            self.assertEqual(sha256(z.read("platforms.json")).hexdigest(), m["platforms_sha256"])
+            self.assertEqual(sha256(z.read("snapshot.sqlite3")).hexdigest(), m["db_sha256"])
+            self.assertEqual(json.loads(z.read("memories_latest.jsonl"))["body"], "当前版")
+            db = self.root / "inspect.sqlite3"
+            db.write_bytes(z.read("snapshot.sqlite3"))
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            for table in ("md_state", "md_intent", "md_outbox", "md_conflict", "request_log"):
+                self.assertEqual(conn.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertFalse(conn.execute("SELECT key FROM hub_meta WHERE key LIKE 'pending_%'").fetchall())
+        self.assertFalse(self.a.status()["pending_merge_parents"])
+
+    def test_readonly_status_and_head_repair_never_download_zip(self):
+        self.b.push()
+        self.a.push()
+        latest = self.a.push()
+        path = self.directory / "heads" / (self.hub.device_id + ".json")
+        other = path.with_name(self.b.hub.device_id + ".json")
+        original = other.read_bytes()
+        old_open = Path.open
+
+        def no_zip(p, *args, **kwargs):
+            if p.suffix == ".zip":
+                self.fail("查询触发整包读取")
+            return old_open(p, *args, **kwargs)
+
+        for missing in (True, False):
+            if missing:
+                path.unlink()
+            else:
+                path.write_bytes(b"broken")
+            with patch.object(Path, "open", no_zip), patch("zipfile.ZipFile", side_effect=AssertionError):
+                with patch.object(self.a.db, "write", side_effect=AssertionError), \
+                        patch.object(self.a.state, "read", side_effect=AssertionError):
+                    status = self.a.status()
+                    self.assertEqual(status["days_since_last_push"], 0)
+                    self.assertEqual(status["message"], MESSAGE)
+                    self.assertTrue(status["needs_head_repair"])
+                    self.assertEqual(path.exists(), not missing)
+                    if not missing:
+                        self.assertEqual(path.read_bytes(), b"broken")
+                self.assertTrue(self.a.repair_head()["repaired"])
+                self.assertEqual(json.loads(path.read_bytes())["snapshot_id"], latest["snapshot_id"])
+                self.assertEqual(other.read_bytes(), original)
+        self.assertFalse(self.a.status()["needs_head_repair"])
+
+    def test_cloud_copy_missing_digest_and_schema_guards(self):
+        sid = self.a.push()["snapshot_id"]
+        path = self.snapshots / (sid + ".zip")
+        side = path.with_suffix(".manifest.json")
+        copy = self.snapshots / (sid + " (1).zip")
+        copy.write_bytes(b"conflicting")
+        self.assertTrue(self.b.status()["warnings"])
+        self.blocked("CLOUD_CONFLICT_COPY", self.b.pull, sid)
+        copy.unlink()
+        m = json.loads(side.read_bytes())
+        side.write_text(compact(dict(m, schema_version=5)), encoding="utf-8")
+        self.blocked("SCHEMA_MISMATCH", self.b.pull, sid)
+        side.write_text(compact(m), encoding="utf-8")
+        path.write_bytes(bytes(path.stat().st_size))
+        self.blocked("CLOUD_SYNCING", self.b.pull, sid)
+        path.unlink()
+        self.blocked("CLOUD_SYNCING", self.b.pull, sid)
+
+    def test_dirty_views_and_write_races(self):
+        row = self.share()
+        path = view(self.b.hub, row["mid"])
+        previous = path.read_bytes()
+        self.hub.supersede(row["mid"], row["vid"], body="更新")
+        self.a.push()
+        path.write_bytes(previous.replace("基线".encode(), b"human"))
+        self.blocked("DIRTY_VIEWS", self.b.pull)
+        path.write_bytes(previous)
+
+        def race(stage):
+            if stage == "pull_before_replace":
+                with self.assertRaises(HubError), file_lock(Sync(self.b.hub).lock, timeout=0):
+                    self.fail("脏检后提前释放了同步锁")
+                path.write_bytes(previous.replace("基线".encode(), b"again"))
+
+        with patch.object(models, "fault_hook", race):
+            self.blocked("DIRTY_VIEWS", self.b.pull)
+        self.assertIn(b"again", path.read_bytes())
+        path.write_bytes(previous)
+
+        def write(stage):
+            if stage == "pull_before_replace":
+                Service(self.b.hub.root).record("其他", "fact", "MCP", "并发", sync=False)
+
+        with patch.object(models, "fault_hook", write):
+            self.blocked("VERSION_CONFLICT", self.b.pull)
+        self.assertEqual(self.b.hub.browse(query="MCP")["total_matched"], 1)
+        self.assertEqual(path.read_bytes(), previous)
+
+    def test_fast_forward_open_reader_scope_cleanup_and_locked_file(self):
+        row = self.share()
+        old = view(self.b.hub, row["mid"])
+        note = old.with_name("用户文件.md")
+        note.write_bytes(b"manual")
+        with self.hub.db.write() as conn:
+            conn.execute("UPDATE memory SET scope='新项目',meta_updated_at=?", (now(),))
+        self.a.push()
+        with self.b.db.read() as reader:
+            self.assertEqual(reader.execute("SELECT scope FROM memory").fetchone()[0], "工程")
+            result = self.b.pull()
+            self.assertEqual(reader.execute("SELECT scope FROM memory").fetchone()[0], "工程")
+        self.assertFalse(result["merged"])
+        self.assertFalse(old.exists())
+        self.assertEqual(note.read_bytes(), b"manual")
+        self.assertEqual(result["sync"]["removed"], 1)
+        self.assertTrue(self.b.hub.verify()["ok"])
+        self.assertIn("新项目", (self.b.hub.root / "views/INDEX.md").read_text("utf-8"))
+        bak = self.b.backups / "hub.sqlite3.pre_pull.bak"
+        with closing(sqlite3.connect(bak.as_uri() + "?mode=ro", uri=True)) as before:
+            self.assertEqual(before.execute("SELECT scope FROM memory").fetchone()[0], "工程")
+        self.hub.supersede(row["mid"], row["vid"], body="替换后", sync=False)
+        self.a.push()
+        path = view(self.b.hub, row["mid"])
+        with path.open("rb"), patch("memhub.sync.time.sleep"):
+            result = self.b.pull()
+            self.assertEqual(result["sync"]["pending"], 1)
+            self.assertEqual(self.b.hub.browse()["items"][0]["body"], "替换后")
+        self.assertEqual(self.b.hub.sync(limit=1)["pending"], 0)
+        self.assertIn("替换后", path.read_text(encoding="utf-8"))
+        self.assertFalse(self.b.status()["dirty"])
+
+    def test_open_markdown_and_sync_conflicts(self):
+        row = self.share()
+        path = view(self.hub, row["mid"])
+        path.write_bytes(path.read_bytes().replace("基线".encode(), b"human"))
+        self.hub.supersede(row["mid"], row["vid"], body="machine")
+        self.assertTrue(self.a.push()["has_open_conflicts"])
+        self.blocked("OPEN_CONFLICTS", self.b.pull)
+        self.blocked("OPEN_CONFLICTS", self.a.pull)
+        self.hub.resolve(self.hub.conflicts()["items"][0]["id"], "db")
+        self.a.push()
+        self.b.hub.supersede(row["mid"], row["vid"], body="branch")
+        self.b.pull()
+        self.blocked("OPEN_CONFLICTS", self.b.pull)
+        blocked = self.b.push()
+        self.assertTrue(blocked["has_open_conflicts"])
+        self.blocked("OPEN_CONFLICTS", self.a.pull)
+        with zipfile.ZipFile(self.snapshots / (blocked["snapshot_id"] + ".zip")) as z:
+            path = self.root / "conflict.sqlite3"
+            path.write_bytes(z.read("snapshot.sqlite3"))
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM sync_conflict").fetchone()[0], 1)
+
+    def test_branch_and_slot_four_resolutions_and_repeat_fingerprints(self):
+        forks, slots = {}, {}
+        for name in RESOLUTIONS:
+            forks[name] = self.hub.record("分叉", "fact", name, "初始", sync=False)
+        self.a.push()
+        self.b.pull()
+        for name, row in forks.items():
+            for machine, label in ((self.a, "远端"), (self.b, "本地")):
+                hub = machine.hub
+                hub.supersede(row["mid"], row["vid"], body=label, sync=False)
+                added = hub.record("槽位", "decision", name, label, slot=name, sync=False)
+                slots.setdefault(name, []).append(added["mid"])
+                hub.supersede(added["mid"], added["vid"], body=label + "续写", sync=False)
+        remote = self.a.push()
+        local_seq = self.b.hub.verify()["change_seq"]
+        result = self.b.pull()
+        self.assertTrue(result["merged"])
+        self.assertEqual(result["change_seq"], max(local_seq, remote["change_seq"]) + 1)
+        status = self.b.status()
+        self.assertTrue(status["dirty"])
+        parents = status["pending_merge_parents"]
+        self.assertEqual(parents[0], remote["snapshot_id"])
+        self.assertEqual(parents[1], status["heads"][self.b.hub.device_id]["snapshot_id"])
+        rows = self.b.conflicts()["items"]
+        self.assertEqual(len(rows), 8)
+        with self.b.db.write() as conn:
+            for conflict in rows:
+                local = json.loads(conflict["local_json"])
+                other = json.loads(conflict["remote_json"])
+                self.assertEqual(len(local["versions"]), 2)
+                self.assertEqual(_payload(conn, other["memory"]["mid"])["versions"][-1]["vuid"],
+                                 other["versions"][-1]["vuid"])
+                local["versions"][-1]["vid"] += 123
+                _conflict(conn, conflict["entity_type"], conflict["entity_key"], other, local)
+        self.assertEqual(self.b.conflicts()["items"], rows)
+        for row in rows:
+            name = json.loads(row["local_json"])["versions"][-1]["title"]
+            with self.subTest(kind=row["entity_type"], name=name):
+                self.b.resolve(row["id"], name, body="合并版" if name == "merged" else None)
+                if row["entity_type"] == "version_fork":
+                    history = self.b.hub.timeline(mid=forks[name]["mid"])["items"]
+                    self.assertEqual(history[0]["body"], {"keep_local": "本地", "merged": "合并版"}.get(name, "远端"))
+                    self.assertEqual(len(history), 3 if name in ("keep_local", "merged") else 2)
+                    self.assertEqual(bool(history[0]["archived_at"]), name == "archive_both")
+                else:
+                    a, b = [self.b.hub.timeline(mid=mid)["items"] for mid in slots[name]]
+                    self.assertEqual(len(b), 2)
+                    self.assertEqual(bool(a[0]["archived_at"]), name in ("keep_local", "archive_both"))
+                    self.assertEqual(bool(b[0]["archived_at"]), name != "keep_local")
+                    if name == "merged":
+                        self.assertEqual(a[0]["body"], "合并版")
+                self.assertTrue(self.b.hub.verify()["ok"])
+        self.assertFalse(self.b.conflicts()["items"])
+        final = self.b.push()
+        self.assertEqual(final["parent_snapshot_ids"], parents)
+        self.assertFalse(self.b.status()["pending_merge_parents"])
+        self.assertFalse(self.a.pull()["merged"])
+        self.assertTrue(self.hub.verify()["ok"])
+        self.assertEqual(self.hub.verify()["versions"], self.b.hub.verify()["versions"])
+
+    def test_lww_scope_alias_union_platforms_and_nonfork_replay(self):
+        first = self.share()
+        self.hub.set_visibility(first["mid"], "private")
+        self.b.hub.set_pinned(first["mid"], True)
+        extra = self.b.hub.record("旧项目", "fact", "别名", "旧名")
+        self.hub.record("其他", "fact", "错开编号", "编号不同")
+        self.b.hub.supersede(first["mid"], first["vid"], body="本地进展")
+        for i, machine in enumerate((self.a, self.b)):
+            with machine.db.write() as conn:
+                conn.execute("INSERT INTO scope_meta VALUES('新项目',?,?,?,?)",
+                             ("远端" if not i else "本地", compact(["别名" if i else "旧项目"]),
+                              f"2026-12-1{i}T00:00:00Z", machine.hub.device_id))
+            platforms.save_platform(dict(id="shared", name="本地" if i else "远端"), root=machine.hub.root)
+            platforms.save_platform(dict(id=f"extra{i}", name="独立"), root=machine.hub.root)
+        self.a.push()
+        self.b.push()
+        result = self.b.pull()
+        self.assertTrue(result["merged"])
+        self.assertFalse(result["has_open_conflicts"])
+        self.assertEqual(self.b.hub.browse(scope="新项目")["items"][0]["mid"], extra["mid"])
+        latest = self.b.hub.timeline(mid=first["mid"])["items"][0]
+        self.assertEqual((latest["pinned"], latest["visibility"], latest["body"]), (1, "shareable", "本地进展"))
+        self.assertEqual(latest["parent_vuid"], first["vuid"])
+        with self.b.db.read() as conn:
+            scope = conn.execute("SELECT * FROM scope_meta").fetchone()
+            self.assertEqual(scope["display_name"], "本地")
+            self.assertCountEqual(json.loads(scope["aliases_json"]), ["旧项目", "别名"])
+        log, = self.b.backups.glob("merge_log.*.json")
+        self.assertGreaterEqual(len(json.loads(log.read_bytes())["metadata"]), 2)
+        backup, = self.b.backups.glob("platforms.conflict.*.json")
+        self.assertEqual(json.loads(backup.read_bytes())["shared"]["local"]["name"], "本地")
+        items = platforms._read(self.b.hub.root)
+        self.assertEqual(items["shared"]["name"], "远端")
+        self.assertTrue({"extra0", "extra1"} <= items.keys())
+        self.assertTrue(self.b.hub.verify()["ok"])
+
+    def test_auto_push_idle_rate_lock_and_platform_only(self):
+        self.hub.record("A", "fact", "a", "自动")
+        self.assertFalse(self.a.auto_push(idle_seconds=599)["pushed"])
+        with file_lock(self.a.lock):
+            self.assertFalse(self.a.auto_push(idle_seconds=600)["pushed"])
+        with patch("memhub.cloud.os.access", return_value=False):
+            self.assertFalse(self.a.auto_push(idle_seconds=600)["pushed"])
+        with patch.object(self.a, "pull", side_effect=AssertionError):
+            self.assertTrue(self.a.auto_push(idle_seconds=600)["pushed"])
+        self.assertTrue(self.a.status()["last_auto_push_at"])
+        platforms.save_platform(dict(id="client", name="新平台"), root=self.root)
+        self.assertFalse(self.a.auto_push(idle_seconds=3600)["pushed"])
+        self.assertIn("1 小时", self.a.status()["last_auto_skip_reason"])
+        self.a.state.update(last_auto_push_at="2000-01-01T00:00:00Z")
+        self.assertTrue(self.a.auto_push(idle_seconds=601)["pushed"])
+        self.a.state.update(last_auto_push_at="2000-01-01T00:00:00Z")
+        self.assertFalse(self.a.auto_push(idle_seconds=601)["pushed"])
+        self.assertEqual(len(list(self.snapshots.glob("*.zip"))), 2)
+
+    def test_cli_reconfig_schedule_preview_and_conflicts(self):
+        self.cli(self.a, "config", "--cloud-dir", self.directory)
+        first = self.hub.record("项目", "fact", "标题", "基线")
+        sid = self.cli(self.a, "push")["snapshot_id"]
+        result = self.cli(self.b, "reconfig", self.directory)
+        self.assertEqual(result["device_id"], self.b.hub.device_id)
+        self.assertEqual(result["available_snapshots"][0]["snapshot_id"], sid)
+        for path in result["files"]:
+            self.assertTrue(Path(path).is_relative_to(self.b.hub.root / "integrations"))
+        self.assertFalse(self.cli(self.b, "pull", "--snapshot-id", sid)["merged"])
+        self.b.hub.supersede(first["mid"], first["vid"], body="分支")
+        self.hub.supersede(first["mid"], first["vid"], body="主链")
+        self.a.push()
+        self.assertTrue(self.cli(self.b, "pull")["merged"])
+        conflict, = self.cli(self.b, "conflicts", "list")["items"]
+        self.cli(self.b, "conflicts", "resolve", str(conflict["id"]), "--use", "merged", "--body", "结果")
+        self.assertFalse(self.cli(self.b, "status")["has_open_conflicts"])
+        preview = self.cli(self.b, "schedule", "--dry-run")
+        self.assertTrue(preview["dry_run"])
+        self.assertIn("pythonw.exe", str(preview["command"]))
+        self.assertIn("auto-push", str(preview["command"]))
+        calls = []
+        with patch("memhub.cloud.subprocess.run", side_effect=AssertionError):
+            self.b.schedule(executor=calls.append)
+            self.b.schedule("remove", executor=calls.append)
+        self.assertEqual(calls[0], preview["command"])
+        self.assertIn("/Delete", calls[1])
+
+
+    def test_locked_old_scope_retry_keeps_cleanup_intent(self):
+        item = self.share()
+        path = view(self.b.hub, item["mid"])
+        with self.hub.db.write() as conn:
+            conn.execute("UPDATE memory SET scope='迁移后',meta_updated_at=?", (now(),))
+        self.a.push()
+        with path.open("rb"), patch("memhub.sync.time.sleep"):
+            report = self.b.pull()
+            self.assertEqual(report["sync"]["pending"], 1)
+            self.assertTrue(path.exists())
+        result = Service(self.b.hub.root).sync(limit=1)
+        self.assertEqual(result["pending"], 0)
+        self.assertFalse(path.exists())
+        self.assertIn("迁移后", view(self.b.hub, item["mid"]).read_text(encoding="utf-8"))
+
+    def test_unsynced_legacy_zero_seq_and_platform_hash(self):
+        self.b.hub.record("旧库", "fact", "遗留", "不能覆盖")
+        with self.b.db.write() as conn:
+            conn.execute("UPDATE hub_meta SET int_val=0 WHERE key='change_seq'")
+        self.assertTrue(self.b.status()["dirty"])
+        self.hub.record("新库", "fact", "远端", "新内容")
+        platforms.save_platform(dict(id="extra", name="新平台"), root=self.root)
+        self.a.push()
+        report = self.b.pull()
+        self.assertTrue(report["merged"])
+        self.assertEqual(report["memory_count"], 2)
+        self.assertEqual(len(self.b.status()["pending_merge_parents"]), 2)
+        self.b.push()
+        self.assertFalse(self.a.pull()["merged"])
+        state = self.a.state.read()
+        raw = (self.root / "integrations/platforms.json").read_bytes()
+        self.assertEqual(sha256(raw).hexdigest(), state["synced_platforms_hash"])
+        self.assertFalse(self.a.auto_push(idle_seconds=601)["pushed"])
+
+    def test_recovery_of_incomplete_cloud_writes(self):
+        for point in PUSH_POINTS[:2]:
+            def interrupt(stage):
+                if stage == point:
+                    raise RuntimeError("断开")
+            with patch.object(models, "fault_hook", interrupt), self.assertRaises(RuntimeError):
+                self.a.push()
+            m = self.a._pending()["manifest"]
+            path = self.snapshots / (m["snapshot_id"] + ".zip")
+            if point == PUSH_POINTS[0]:
+                path.write_bytes(self.a.stage.read_bytes()[:120])
+            else:
+                path.with_suffix(".manifest.json").write_bytes(compact(m).encode()[:50])
+            self.assertEqual(self.a.push()["snapshot_id"], m["snapshot_id"])
+            self.assertEqual(sha256(path.read_bytes()).hexdigest(), m["zip_sha256"])
+            self.assertEqual(json.loads(path.with_suffix(".manifest.json").read_bytes()), m)
+
+    def test_apply_registry_failure_restores_live_database(self):
+        row = self.share()
+        self.hub.supersede(row["mid"], row["vid"], body="更新")
+        platforms.save_platform(dict(id="changed", name="变更"), root=self.root)
+        self.a.push()
+        with patch("memhub.cloud.os.replace", side_effect=OSError("注册表占用")), self.assertRaises(OSError):
+            self.b.pull()
+        self.assertEqual(self.b.hub.browse()["items"][0]["body"], "基线")
+        self.assertTrue(self.b.hub.verify()["ok"])
+        self.assertFalse(self.b.status()["dirty"])
+        self.assertFalse(self.b.pull()["merged"])
+
+
+    def test_status_idle_creates_nothing_and_active_wal_is_visible(self):
+        self.a.push()
+
+        def files():
+            return {p: (p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in self.root.rglob("*") if p.is_file()}
+
+        before = files()
+        self.assertFalse(self.cli(self.a, "status")["dirty"])
+        self.assertEqual(files(), before)
+        with self.a.db.read() as reader:
+            reader.execute("SELECT count(*) FROM memory").fetchone()
+            self.hub.record("并发", "fact", "新提交", "仍在 WAL", sync=False)
+            with patch.object(self.a.db, "read", wraps=self.a.db.read) as read:
+                status = self.a.status()
+                self.assertTrue(read.called)
+            self.assertTrue(status["dirty"])
+            self.assertEqual(status["change_seq"], 2)

@@ -13,6 +13,8 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 `init` 可重复执行。命令默认以 `hub.py` 所在目录为根，可在子命令前加 `--root <项目内目录>`。无选项的 `config generate` 固定按原始定义生成 [antigravity.json](../integrations/antigravity.json) 和 [codex.toml](../integrations/codex.toml)，忽略平台偏好。此时 `--root` 仅改变导出位置，生成的命令仍指向默认库。**隔离实例请使用管理台或指定平台导出**，片段会显式带上数据根目录。
 
+**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** 旧版没有架构守卫，继续写入会触发 SQL 错误。运行 `init` 时，v1/v2 会先升至 v3，再通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak` 后升级到 v4。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的 MemHub MCP。v4 及以后常驻进程遇到架构升级时会拒写并返回 `SCHEMA_MISMATCH`，请核对版本并重启。
+
 ### 平台接入
 
 在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。
@@ -60,7 +62,7 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 ### 写入约定
 
 - `scope` 为非空单行项目名，`global` 是保留的全局作用域。记忆标识 `mid` 为 32 位小写十六进制。版本 `vid` 是全库整数，`rev` 在单条记忆内从 1 递增。
-- `decision`、`preference`、`handoff` 要求非空 `slot`。`fact`、`pitfall` 可省略槽位，多条无槽记录互不排斥。非空槽在作用域和类型内唯一。交接任务按 NFKC、大小写折叠、分隔符合并规范化，示例任务归入 `task:review-wal`。
+- `decision`、`preference`、`handoff` 要求非空 `slot`。`fact`、`pitfall` 可省略槽位，多条无槽记录互不排斥。同一作用域和类型中，每个非空槽只能有一条活跃记忆，归档会释放槽位。交接任务按 NFKC、大小写折叠、分隔符合并规范化，示例任务归入 `task:review-wal`。
 - 标题单行 1..512 字，正文可含多行 Markdown，不得含保留的正文标记。公共写入参数包括 `tags`、`importance`、`actor`、`reason`、`expires_at` 和 `request_id`。新建默认权重 0.5，范围 0..1。CLI 写入默认操作者为 `user`，MCP 使用进程的 `--agent`，默认理由为空。过期时间须含时区，如 `2027-03-01T09:00:00+08:00`，续写时传空串可取消过期。
 - 标签传字符串数组，最多 32 项，每项至多 64 字。去首尾空白并按首次出现去重，禁空项、换行和内嵌英文逗号。CLI 用可重复的 `--tag`，续写可用 `--clear-tags`。
 - 同一次逻辑请求重试时复用原 `request_id` 和所有参数。响应返回首次结果，包括当时的同步状态。更换参数需使用新请求号。`SLOT_CONFLICT` 先查已有记录，`VERSION_CONFLICT` 先重读并合并变更，`IDEMPOTENCY_CONFLICT` 应核对请求号。`LOCK_TIMEOUT` 和 `DB_BUSY` 可重试。
@@ -82,7 +84,7 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 
 普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选仅用于查找。
 
-在「记忆浏览」按作用域、类型、关键词和有效期筛选，选择记忆查看完整正文、复制 Markdown 路径或展开时间线比较版本。新增和修改记忆沿用智能体工具、命令行或 Markdown 编辑。进入「同步与冲突」先检查预览，再应用同步。裁决前核对数据库与文件快照，若版本已更新，页面会刷新并要求重新确认。
+在「记忆浏览」按作用域、类型、关键词和有效期筛选，选择记忆查看完整正文、复制 Markdown 路径或展开时间线比较版本。新增和修改记忆沿用智能体工具、命令行或 Markdown 编辑。进入「同步与备份」的 Markdown 视图同步区，先检查预览，再应用同步。裁决前核对数据库与文件快照，若版本已更新，页面会刷新并要求重新确认。
 
 ```powershell
 & $py -B -u -X utf8 hub.py web --port 0
@@ -105,3 +107,67 @@ $task = & $py -B -u -X utf8 hub.py handoff --scope 演示项目 --task 'Review W
 `--use db` 发布当前库版。**`--use file` 会用冻结的完整三字段快照覆盖标题、标签和正文**，包括冲突期间数据库对其余字段所做的更新。若希望保留部分库端改动，请先核对并整理文件。内容不同时会追加人工版本，原版本仍可从时间线追溯。冲突登记后文件再次改变会冻结新快照，请重新审阅。替换竞态若遇非 UTF-8，原始字节以 `base64:` 前缀保存，需先恢复为合法 UTF-8。
 
 遇到中断先跑 `sync --apply` 恢复发布意图，再用 `verify` 检查完整性、外键、版本链和两路索引。`index_differences` 记录行号差异，`index_content_differences` 记录全量重算后内容不匹配的行数。仅当索引不一致时，执行 `hub.py rebuild-index` 后复查。重建索引不修改历史记录。
+
+## 云盘快照与双机同步
+
+将项目和活跃 SQLite 留在本地磁盘，两台设备各自配置指向同一私有云盘文件夹的路径。**不要把项目、`data/` 或 `views/` 放进 Google Drive 流式盘，也不要复制另一台设备的 `local_state.json`。** 先应用 Markdown 手改，再从管理台「同步与备份」操作，或使用下面的命令。
+
+### 从源机到新机
+
+```powershell
+# 源机，替换为实际目录
+& $py -B -u -X utf8 hub.py cloud config --cloud-dir 'G:\我的云端硬盘\MemHub'
+& $py -B -u -X utf8 hub.py cloud push
+& $py -B -u -X utf8 hub.py cloud status --json
+
+# 新机，先完成本机 init，等云盘同步后再拉取
+& $py -B -u -X utf8 hub.py cloud reconfig --cloud-dir 'G:\我的云端硬盘\MemHub'
+& $py -B -u -X utf8 hub.py cloud pull
+& $py -B -u -X utf8 hub.py verify
+```
+
+- `reconfig` 保留本机独立设备标识，在项目内重新生成接入片段并列出可拉取快照。若拉取改变了平台设置，再执行 `config generate --all` 更新片段。全局客户端配置保持原样。
+- 推送只追加不可变快照。**已写入本地云盘目录，待 Google Drive 同步**。卡片上的天数按本机上次成功写入计算，无法证明云端已上传。`status` 仅读头指针和伴随清单等轻量信息，不下载 ZIP。中断后再次 `push` 可续完，期间的新改动仍待下一次推送。
+- `pull` 默认取另一台设备的最新头指针，可用 `cloud pull --snapshot-id <快照ID>` 指定快照。遇到 `CLOUD_SYNCING` 请等待云盘同步完成，发现 `* (1).*` 冲突副本时先核对处理。拉取前本机未备份改动会先生成检查点，原库热备保存在 `data/backups/hub.sqlite3.pre_pull.bak`。
+- 合并以远端为底，按 `vuid` 接入本地版本。可变元数据按更新时间和设备标识决胜，详见 `data/backups/merge_log.*.json`。同 ID 的平台配置冲突保留远端，两份内容另存于 `platforms.conflict.*.json`。拉取后重新读取本库的 `vid`，CLI 续写可再传 `--expected-vuid`。
+
+### 裁决与自动备份
+
+有未解决的 Markdown 或双机冲突时仍可推送备份，但不能拉取含冲突的快照。先在「同步与备份」对照左侧远端与右侧本地，或运行下列命令。将 7 换成实际冲突 ID。
+
+```powershell
+& $py -B -u -X utf8 hub.py cloud conflicts list --json
+& $py -B -u -X utf8 hub.py cloud conflicts resolve 7 --resolution merged --title '最新决定' --body '合并后的内容'
+& $py -B -u -X utf8 hub.py cloud push
+```
+
+| 选择 | 版本分叉 | 槽位冲突 |
+| --- | --- | --- |
+| 保留远端 `keep_remote` | 保留主链，本地分支留在裁决记录 | 归档本地记忆 |
+| 保留本地 `keep_local` | 将本地内容追加至主链 | 归档远端，激活本地 |
+| 合并内容 `merged` | 追加合并版 | 合并到主记忆，归档另一条。管理台可选主记忆和编辑标签，CLI 默认以远端为主 |
+| 双方归档 `archive_both` | 归档该记忆 | 两条记忆都入库并归档 |
+
+若主链在冲突登记后已更新，裁决会返回 `VERSION_CONFLICT`。重新执行 `cloud conflicts list`，核对 `current` 中的最新内容，再给裁决命令加上 `--expected-vuid <current_vuid>`。管理台会保留合并草稿供重新核对。
+
+分叉合并完成后再推送一次，另一台即可拉取双亲快照。自动推送只在空闲至少 10 分钟、距上次自动推送至少 1 小时、有未备份变更且目录可写时执行。它不会自动拉取或裁决。
+
+```powershell
+& $py -B -u -X utf8 hub.py cloud auto-push
+& $py -B -u -X utf8 hub.py cloud schedule install --dry-run
+```
+
+第二条仅预览 Windows 定时任务。确需启用时去掉 `--dry-run`，此后每 10 分钟用项目的 `pythonw.exe` 检查一次。用 `cloud schedule remove` 移除，也可先加 `--dry-run` 预览。
+
+### 无共同祖先的独立旧库
+
+先分别升级，再在源项目导出、目标项目导入。将文件放到目标项目内，示例使用相对路径。
+
+```powershell
+& $py -B -u -X utf8 hub.py export-jsonl --output memories.jsonl
+& $py -B -u -X utf8 hub.py import-jsonl --input memories.jsonl
+```
+
+JSONL 仅包含每条记忆的当前版及元数据，含私有、归档和过期项。导入整批生成新 `mid` 和 `vuid`，撞槽项归档并在 `slot_conflicts` 中列出。只导入一次，重复执行会新增记录。
+
+**隐私边界**　CLI 新建记忆可传 `--visibility private`，默认 `shareable`。`private` 仅限制对外出站，私有云盘正常备份换机，本机 MCP 仍可读取，接入的云端模型也可能看到内容。请妥善保管快照和 JSONL，不要存入账号密码。

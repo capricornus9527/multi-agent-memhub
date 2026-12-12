@@ -127,6 +127,33 @@ pre { font: 13px/1.75 var(--mono); tab-size: 2; white-space: pre-wrap; overflow-
 .illustration { width: 148px; height: auto; margin-bottom: 6px }
 .empty p { color: var(--mute); max-width: 410px; margin-bottom: 8px }
 #views { font: 12px var(--mono) }
+#sync h2 svg { color: var(--teal); width: 21px; height: 21px }
+#configureCloud { color: var(--teal); padding: 5px 8px; font-size: 13px }
+.cloud-summary {
+  display: grid; grid-template-columns: 1fr 1fr; margin: 15px 0; padding: 17px 20px;
+  border-radius: 11px; background: linear-gradient(110deg, #e8f6f2, #f5f9f8);
+}
+.cloud-summary > div { display: grid; align-content: center; gap: 4px }
+.cloud-summary > div + div { border-left: 1px solid #cde4dc; padding-left: 22px }
+#backupAge { color: #115e56; font-size: 20px; letter-spacing: .01em }
+#backupAge b { font-size: 27px; line-height: 1; font-variant-numeric: tabular-nums }
+#cloudState { gap: 7px }
+#cloudState .pill { font-size: 13px; background: white; padding: 3px 9px }
+#cloudState .pitfall, #cloudState .handoff { background: var(--bg) }
+#cloudPath { flex: 1 1 170px; font-size: 13px; color: #435f57; gap: 7px }
+#cloudPath svg { color: var(--mute) }
+.privacy { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 12px }
+#cloudConflicts > h2 { margin: 7px 0 0 }
+#cloudConflicts .compare { margin: 14px 0 }
+#cloudConflicts .compare > div { border-top: 3px solid #90b6da }
+#cloudConflicts .compare > div + div { border-color: #6ebbaa }
+#cloudConflicts .compare .body { max-height: 200px }
+.decisions { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 14px }
+.fields.merge-fields { grid-template-columns: 1fr }
+.merge-fields textarea { min-height: 130px; max-height: 35vh }
+#conflicts .empty { padding: 21px; gap: 5px }
+#conflicts .empty h2 { font-size: 15px }
+#conflicts .empty p { margin: 0; font-size: 13px }
 #pending { padding-block: 16px }
 .queue, .metrics { padding-top: 13px; margin-top: 13px; border-top: 1px solid var(--line) }
 .queue { display: flex; flex-wrap: wrap; gap: 10px }
@@ -172,6 +199,12 @@ dialog::backdrop { background: #112a2870; backdrop-filter: blur(3px) }
   #list, #reader { max-height: calc(100dvh - 280px) }
 }
 @media (max-width: 760px) {
+  .cloud-summary { grid-template-columns: 1fr; gap: 12px; padding: 14px }
+  .cloud-summary > div + div { border-left: 0; padding-left: 0; border-top: 1px solid #cde4dc; padding-top: 10px }
+  #cloudPath { flex-basis: 100% }
+  .cloud-actions button, .decisions button { flex: 1 1 40% }
+  .decisions .push { margin-left: 0 }
+  #cloudTitle { font-size: 16px }
   aside { flex-wrap: wrap; gap: 12px; justify-content: space-between; padding: 12px 14px }
   .brand img { width: 28px; height: 28px }
   nav { order: 3; flex-basis: 100%; gap: 3px }

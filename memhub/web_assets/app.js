@@ -6,7 +6,7 @@ const lifecycle = document.documentElement.dataset.appMode === 'true'
 const $ = id => document.getElementById(id);
 const kinds = {fact: '事实', decision: '决策', preference: '偏好', pitfall: '避坑', handoff: '交接'};
 const formats = {mcp_json: 'MCP JSON', mcp_toml: 'MCP TOML', cli: '通用 CLI'};
-const pages = {browse: '记忆浏览', sync: '同步与冲突', platforms: '平台接入'};
+const pages = {browse: '记忆浏览', sync: '同步与备份', platforms: '平台接入'};
 let page = 'browse', overview, kind = '', selected, platformId;
 let refreshId = 0, searchId = 0, readerId = 0, timer, toastTimer;
 
@@ -88,8 +88,7 @@ function showDialog(title, content, label, action) {
     if ($('submit').disabled) return;
     $('cancel').disabled = $('submit').disabled = true;
     try {
-      await action();
-      modal.close();
+      if (await action() !== false) modal.close();
     } catch (error) {
       if (error.status === 409) {
         modal.close();
@@ -110,6 +109,7 @@ $('modal').addEventListener('cancel', event => {
 function navigate(next) {
   page = next;
   $('heading').textContent = pages[next];
+  $('refreshText').textContent = next === 'sync' ? '刷新状态' : '刷新';
   document.title = pages[next] + ' · MemHub';
   for (const link of document.querySelectorAll('nav button')) {
     const active = link.dataset.page === page;
@@ -135,16 +135,34 @@ async function refresh() {
     overview = state;
     $('stats').textContent = state.memories + ' 条记忆 · ' + state.versions + ' 个版本';
     $('online').classList.add('connected');
-    $('badge').hidden = !state.conflicts;
-    $('badge').textContent = state.conflicts;
+    const conflicts = state.conflicts + state.open_sync_conflicts;
+    $('badge').hidden = !conflicts;
+    $('badge').textContent = conflicts;
     const scope = $('scope').value;
     $('scope').replaceChildren(new Option('全部作用域', ''));
     for (const s of state.scopes) $('scope').add(new Option(s.scope + ' · ' + s.count, s.scope));
     if (state.scopes.some(s => s.scope === scope)) $('scope').value = scope;
     if (page === 'browse') return await search();
     if (page === 'sync') {
-      const data = await api('/api/conflicts');
-      if (id === refreshId) renderSync(data);
+      const [md, cloud, conflicts] = await Promise.allSettled([
+        api('/api/conflicts'), api('/api/cloud/status'), api('/api/cloud/conflicts')
+      ]);
+      if (id !== refreshId) return;
+      if (md.status === 'fulfilled') renderSync(md.value);
+      else {
+        $('syncSummary').textContent = '读取失败';
+        $('pending').replaceChildren();
+        $('conflicts').replaceChildren(el('p', 'error', md.reason.message));
+      }
+      $('cloudError').hidden = cloud.status === 'fulfilled';
+      $('cloudInfo').hidden = !$('cloudError').hidden;
+      if ($('cloudError').hidden) renderCloud(cloud.value);
+      else $('cloudError').textContent = cloud.reason.message;
+      if (conflicts.status === 'fulfilled') renderCloudConflicts(conflicts.value.items);
+      else {
+        $('cloudConflicts').hidden = false;
+        $('cloudConflicts').replaceChildren(el('p', 'error', conflicts.reason.message));
+      }
     } else {
       const data = await api('/api/platforms');
       if (id === refreshId) renderPlatforms(data.items);
@@ -154,7 +172,11 @@ async function refresh() {
     if (id !== refreshId) return;
     $('online').classList.remove('connected');
     $('stats').textContent = '加载失败，请刷新';
-    if (page === 'sync') $('conflicts').replaceChildren();
+    if (page === 'sync') {
+      $('conflicts').replaceChildren();
+      $('cloudConflicts').replaceChildren();
+      $('cloudInfo').hidden = true;
+    }
     failure(error);
     return false;
   } finally {
@@ -310,6 +332,214 @@ async function read(item, jump = false) {
   } catch (error) {
     if (id === readerId) failure(error);
   }
+}
+
+let cloudState, cloudBusy = false;
+
+function renderCloud(state) {
+  cloudState = state;
+  const age = $('backupAge');
+  if (state.days_since_last_push === null) age.textContent = '本机尚未备份';
+  else age.replaceChildren('距上次成功备份 ', el('b', '', state.days_since_last_push), ' 天');
+  $('backupStatus').textContent = state.last_push ? state.message :
+    state.cloud_dir ? '推送快照后，可在另一台设备拉取。' : '先选择私有云盘中的专用目录。';
+  $('directory').textContent = state.cloud_dir || '尚未配置云盘目录';
+  $('directory').title = state.cloud_dir || '';
+  $('copyWarning').hidden = !state.warnings.length;
+  $('copyWarning').textContent = '发现云盘冲突副本，已暂停拉取。请先核对并处理 ' + state.warnings.join('、');
+  const select = $('remoteDevice');
+  const previous = select.value;
+  select.replaceChildren();
+  for (const h of state.remote_heads) select.add(new Option('设备 ' + h.device_id.slice(0, 8), h.device_id));
+  select.hidden = state.remote_heads.length < 2;
+  if (state.remote_heads.some(h => h.device_id === previous)) select.value = previous;
+  renderRemote();
+}
+
+function remoteHead() {
+  return cloudState.remote_heads.find(h => h.device_id === $('remoteDevice').value);
+}
+
+function renderRemote() {
+  const s = cloudState, remote = remoteHead();
+  const flags = $('cloudState');
+  const flag = (text, tone) => flags.append(el('span', 'pill ' + tone, text));
+  flags.replaceChildren();
+  if (!s.cloud_dir) flag('未配置', 'fact');
+  else if (s.pending_push) flag('待续传', 'pitfall');
+  else if (s.dirty) flag('待备份', 'pitfall');
+  else flag('记忆无待备份变更', 'decision');
+  if (remote?.diverged) flag('双机分叉', 'handoff');
+  else if (remote?.needs_pull) flag('待拉取', 'fact');
+  if (s.has_open_conflicts) flag('待裁决', 'handoff');
+  $('remoteSummary').textContent = remote
+    ? '设备 ' + remote.device_id.slice(0, 8) + ' · ' + date(remote.created_at, true) +
+      (remote.needs_pull ? '' : ' · 已合入')
+    : s.cloud_dir ? '暂未发现其他设备的快照' : '活跃数据库始终保存在本机';
+  const warnings = [];
+  if (s.has_open_conflicts) warnings.push('请先裁决本机冲突。仍可推送备份，对端暂不能拉取。');
+  else if (s.pending_merge_parents) warnings.push('合并结果待推送，请生成包含两台设备历史的新快照。');
+  if (remote?.has_open_conflicts) warnings.push('远端快照含未决冲突，请在对端处理后重新推送。');
+  if (remote && !remote.compatible) warnings.push('两端数据库版本不一致，请先升级。');
+  if (s.needs_head_repair) warnings.push('已从清单找回本机快照。重新保存目录可修复头指针。');
+  $('cloudWarning').hidden = !warnings.length;
+  $('cloudWarning').textContent = warnings.join(' ');
+  $('cloudPush').disabled = cloudBusy || !s.cloud_dir;
+  $('cloudPull').disabled = cloudBusy || !remote?.needs_pull || !remote.compatible ||
+    remote.has_open_conflicts || s.has_open_conflicts || !!s.warnings.length;
+}
+
+$('remoteDevice').addEventListener('change', renderRemote);
+
+function setCloudBusy(busy) {
+  cloudBusy = busy;
+  for (const control of $('cloudConflicts').querySelectorAll('.decisions button')) {
+    control.disabled = cloudBusy;
+  }
+}
+
+async function cloudWrite(path, body, message) {
+  if (cloudBusy) return false;
+  setCloudBusy(true);
+  $('cloudCard').setAttribute('aria-busy', 'true');
+  $('cloudPush').disabled = $('cloudPull').disabled = $('configureCloud').disabled = true;
+  try {
+    const result = await api('/api/cloud/' + path, body);
+    $('report').hidden = true;
+    const pending = result.sync?.errors?.length || result.sync?.pending || result.sync?.new_conflicts;
+    if (await refresh()) toast(pending ? '数据库已更新，请检查 Markdown 待办或文件冲突。' :
+      result.has_open_conflicts && path === 'pull' ? '拉取完成，请核对双机合并冲突。' :
+      path === 'push' ? result.message : message, !!pending);
+    return true;
+  } finally {
+    setCloudBusy(false);
+    $('cloudCard').removeAttribute('aria-busy');
+    $('configureCloud').disabled = false;
+    if (cloudState) renderRemote();
+  }
+}
+
+$('configureCloud').addEventListener('click', () => {
+  const fields = el('div', 'fields merge-fields');
+  const label = el('label', '', '私有云盘中的专用目录');
+  const input = el('input');
+  input.name = 'cloud_dir';
+  input.value = cloudState?.cloud_dir || '';
+  input.placeholder = '例如 G:\\我的云端硬盘\\MemHub';
+  input.required = true;
+  label.append(input);
+  fields.append(label, el('small', '', '输入绝对路径。仅存放快照，请勿将整个项目或活跃数据库放进云盘。'));
+  showDialog('配置云盘目录', fields, '保存目录', () =>
+    cloudWrite('config', {cloud_dir: input.value.trim()}, '云盘目录已保存'));
+});
+
+$('cloudPush').addEventListener('click', () => {
+  cloudWrite('push', {}, '快照已写入本地目录').catch(error => failure(error));
+});
+$('cloudPull').addEventListener('click', () => {
+  const head = remoteHead();
+  showDialog('拉取合并？', '来源设备 ' + head.device_id.slice(0, 8) + ' · ' + date(head.created_at, true) +
+    '\n\n将先备份本机数据库，再合入所选快照并刷新 Markdown 视图。请先保存并同步手动编辑。', '拉取合并',
+    () => cloudWrite('pull', {snapshot_id: head.snapshot_id, device_id: head.device_id}, '拉取完成'));
+});
+
+function mergeCloud(item, submit) {
+  const fields = el('div', 'fields merge-fields');
+  function field(name, text, type, value) {
+    const label = el('label', '', text);
+    const input = el(type);
+    input.name = name;
+    input.value = value;
+    label.append(input);
+    fields.append(label);
+    return input;
+  }
+  let primary;
+  if (item.entity_type === 'slot_collision') {
+    primary = field('primary_mid', '保留为主记忆，另一条将归档', 'select', '');
+    for (const [side, entry] of [['远端', item.remote], ['本地', item.local]]) {
+      primary.add(new Option(side + ' · ' + entry.title, entry.mid));
+    }
+  }
+  const title = field('title', '标题', 'input', item.remote.title);
+  title.maxLength = 512;
+  title.required = true;
+  const body = field('body', '正文', 'textarea', item.remote.body);
+  const labels = field('tags', '标签（英文逗号分隔）', 'input', item.remote.tags.join(', '));
+  const review = el('div');
+  fields.append(review);
+  let expected = item.current_vuid;
+  showDialog('合并内容', fields, '保存合并版', async () => {
+    try {
+      return await submit('merged', {
+        title: title.value, body: body.value, tags: labels.value.split(',').map(t => t.trim()).filter(Boolean),
+        primary_mid: primary?.value, expected_vuid: expected
+      });
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      $('modalError').textContent = error.message + '。已保留了合并草稿，请核对后再提交。';
+      const {items} = await api('/api/cloud/conflicts');
+      const fresh = items.find(c => c.id === item.id && c.fingerprint === item.fingerprint);
+      if (fresh && fresh.current_vuid !== expected) {
+        expected = fresh.current_vuid;
+        review.replaceChildren(el('h3', '', '最新主链 · ' + fresh.current.title),
+          tags(fresh.current), el('div', 'body', fresh.current.body));
+        $('submit').textContent = '已核对，保存合并版';
+      }
+      return false;
+    }
+  });
+}
+
+function renderCloudConflicts(items) {
+  const panel = $('cloudConflicts');
+  panel.hidden = !items.length;
+  panel.replaceChildren();
+  if (!items.length) return;
+  panel.append(el('h2', '', '双机合并冲突（' + items.length + '）'));
+  for (const item of items) {
+    const slot = item.entity_type === 'slot_collision';
+    const card = el('article', 'card');
+    card.dataset.conflict = item.entity_type;
+    const head = el('div', 'row wrap');
+    head.append(el('span', 'pill ' + (slot ? 'pitfall' : 'handoff'), slot ? '槽位冲突' : '版本分叉'),
+      el('strong', '', item.remote.scope + (item.remote.slot ? ' / ' + item.remote.slot : '')),
+      el('small', 'push', date(item.created_at, true)));
+    const compare = el('div', 'compare');
+    for (const [name, tip] of [['远端', item.remote], ['本地', item.local]]) {
+      const side = el('div');
+      side.append(el('small', '', name + ' · 第 ' + tip.rev + ' 版 · ' + tip.actor + ' · ' +
+        date(tip.created_at, true) + (tip.visibility === 'private' ? ' · 私有' : '')),
+        el('h3', '', tip.title), tags(tip), el('div', 'body', tip.body));
+      compare.append(side);
+    }
+    card.append(head, compare);
+    if (item.db_advanced) {
+      const current = item.current;
+      card.append(el('p', 'warning', '冲突登记后主链已推进至第 ' + current.rev + ' 版，请先核对最新内容。'),
+        el('h3', '', current.title), tags(current), el('div', 'body', current.body));
+    }
+    if (item.diff) {
+      const changes = el('details');
+      changes.append(el('summary', '', '逐行差异 · 远端 → 本地'), diff(item.diff));
+      card.append(changes);
+    }
+    const submit = (resolution, extra = {}) => cloudWrite('conflicts/' + item.id + '/resolve',
+      {resolution, fingerprint: item.fingerprint, expected_vuid: item.current_vuid, ...extra}, '冲突已裁决，请推送合并结果。');
+    const actions = el('div', 'row wrap decisions');
+    const choose = (text, action, hint, cls) => button(text, () => {
+      showDialog(text + '？', hint, text, () => submit(action));
+    }, cls);
+    actions.append(
+      choose('保留远端', 'keep_remote', slot ? '保留远端记忆，归档本地记忆。' : '保留远端主链，本地分支留在裁决记录中。'),
+      choose('保留本地', 'keep_local', slot ? '归档远端记忆，启用本地记忆。' : '把本地内容作为新版本追加到主链。'),
+      button('合并内容', () => mergeCloud(item, submit), 'primary'),
+      choose('双方归档', 'archive_both', slot ? '归档两条记忆并释放槽位。' : '归档这条记忆，保留主链和分支记录。', 'danger push')
+    );
+    card.append(actions);
+    panel.append(card);
+  }
+  setCloudBusy(cloudBusy);
 }
 
 function renderSync({items, pending}) {

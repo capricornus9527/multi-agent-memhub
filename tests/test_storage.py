@@ -7,20 +7,14 @@ from memhub.db import file_lock
 from memhub.models import HubError, now
 from memhub.service import Service
 from tests.common import HubCase
+from tests.test_v4_migration import legacy_database
 
 
 class StorageTests(HubCase):
     def test_v2_in_place_upgrade_keeps_pending_version(self):
         # 在临时库还原上版结构，保留一条未导出的真实版本，验证就地升级和重复启动。
         old = Service(self.root / "v2", initialize=False)
-        old.db.directory.mkdir(parents=True)
-        ddl = Path(__file__).parents[1].joinpath("memhub/schema.sql").read_text(encoding="utf-8")
-        with old.db.write() as conn:
-            conn.executescript(ddl)
-            conn.execute("ALTER TABLE md_intent DROP COLUMN resolution")
-            conn.execute("ALTER TABLE md_intent DROP COLUMN conflict_id")
-            conn.execute("ALTER TABLE md_outbox DROP COLUMN failures")
-            conn.execute("PRAGMA user_version=2")
+        with legacy_database(old.db, 2) as conn:
             conn.execute("INSERT INTO memory VALUES(?, '旧库', 'fact', NULL, ?)", ("a" * 32, now()))
             conn.execute("""INSERT INTO version(mid,rev,title,body,tags_json,importance,actor,reason,created_at)
                             VALUES(?,1,'旧标题','待导出','[]',0.5,'user','',?)""", ("a" * 32, now()))
@@ -28,9 +22,9 @@ class StorageTests(HubCase):
         hub = Service(old.root)
         hub.db.initialize()
         with hub.db.write() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(tuple(conn.execute("SELECT vid,failures FROM md_outbox").fetchone()), (1, 0))
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "blank scope or slot"):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
                 conn.execute("UPDATE memory SET scope=?", ("\u2003",))
         self.assertEqual(hub.sync(limit=1)["pending"], 0)
         self.assertEqual(hub.timeline(scope="旧库")["items"][0]["body"], "待导出")
@@ -43,7 +37,8 @@ class StorageTests(HubCase):
                     args = dict(scope="项目", slot="存储", mid=f"{field}-{i}")
                     args[field] = " " + blank + "\t"
                     with self.subTest(field=field, char=ascii(blank)), self.assertRaises(sqlite3.IntegrityError):
-                        conn.execute("INSERT INTO memory VALUES(:mid,:scope,'fact',:slot,'time')", args)
+                        conn.execute("""INSERT INTO memory(mid,scope,kind,slot,created_at,meta_updated_at,meta_device)
+                                        VALUES(:mid,:scope,'fact',:slot,'time','time','test')""", args)
 
     def test_verify_checks_both_index_contents(self):
         self.hub.record("项目", "fact", "HTTPServer2", "中文正文", sync=False)
@@ -87,8 +82,9 @@ class StorageTests(HubCase):
         mid, parent = first["mid"], first["vid"]
         second = self.hub.supersede(mid, parent, body="下一版", sync=False)
         insert = """INSERT INTO version(vid,mid,rev,supersedes,title,body,tags_json,importance,
-                                         actor,reason,created_at)
-                    VALUES(?,?,?,?, '测试', '正文', '[]', ?, 'test', '', ?)"""
+                                         actor,reason,created_at,vuid,origin_device,parent_vuid)
+                    VALUES(?,?,?,?, '测试', '正文', '[]', ?, 'test', '', ?, 'child','test',
+                           (SELECT vuid FROM version WHERE vid=?))"""
         with self.hub.db.write() as conn:
             for label, rev, prev, importance in [
                 ("自引用", 3, 99, .5), ("跨链", 2, other["vid"], .5),
@@ -98,7 +94,7 @@ class StorageTests(HubCase):
                 ("权重过高", 3, second["vid"], 1.1), ("权重过低", 3, second["vid"], -.1)
             ]:
                 with self.subTest(case=label), self.assertRaises(sqlite3.IntegrityError):
-                    conn.execute(insert, (99, mid, rev, prev, importance, now()))
+                    conn.execute(insert, (99, mid, rev, prev, importance, now(), prev))
             for sql in ["UPDATE version SET body='篡改' WHERE vid=3", "DELETE FROM version WHERE vid=3",
                         "INSERT OR REPLACE INTO version SELECT * FROM version WHERE vid=3"]:
                 with self.subTest(sql=sql), self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
@@ -113,7 +109,8 @@ class StorageTests(HubCase):
                     with self.assertRaises(HubError):
                         self.hub.record("项目", kind, "a", "", slot=slot, sync=False)
                     with self.hub.db.write() as conn, self.assertRaises(sqlite3.IntegrityError):
-                        conn.execute("INSERT INTO memory VALUES(?,?,?,?,?)",
+                        conn.execute("""INSERT INTO memory(mid,scope,kind,slot,created_at,meta_updated_at,meta_device)
+                                        VALUES(?,?,?,?,?,'time','test')""",
                                      ("1" * 32, "项目", kind, slot, now()))
         for kind in ("fact", "pitfall"):
             for _ in range(2):

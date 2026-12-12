@@ -7,7 +7,11 @@ CREATE TABLE IF NOT EXISTS memory(
     slot TEXT CHECK(slot IS NULL OR length(trim(slot, char(9,10,11,12,13,28,29,30,31,32,133,160,5760,
         8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) > 0),
     created_at TEXT NOT NULL,
-    UNIQUE(scope, kind, slot),
+    archived_at TEXT,
+    visibility TEXT NOT NULL DEFAULT 'shareable' CHECK(visibility IN ('shareable','private')),
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+    meta_updated_at TEXT NOT NULL,
+    meta_device TEXT NOT NULL,
     CHECK(kind IN ('fact','pitfall') OR slot IS NOT NULL)
 ) STRICT;
 
@@ -24,14 +28,52 @@ CREATE TABLE IF NOT EXISTS version(
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
     expires_at TEXT,
+    vuid TEXT NOT NULL UNIQUE,
+    parent_vuid TEXT,
+    origin_device TEXT NOT NULL,
     UNIQUE(mid, rev),
     CHECK((rev = 1) = (supersedes IS NULL)),
-    CHECK(supersedes IS NULL OR supersedes <> vid)
+    CHECK((rev = 1) = (parent_vuid IS NULL)),
+    CHECK(supersedes IS NULL OR supersedes <> vid),
+    CHECK(parent_vuid IS NULL OR parent_vuid <> vuid)
 ) STRICT;
+
+-- v4 shared objects
+CREATE UNIQUE INDEX IF NOT EXISTS memory_active_slot
+    ON memory(scope,kind,slot) WHERE archived_at IS NULL;
+CREATE TABLE IF NOT EXISTS hub_meta(
+    key TEXT PRIMARY KEY NOT NULL,
+    int_val INTEGER,
+    text_val TEXT
+) STRICT;
+INSERT OR IGNORE INTO hub_meta VALUES('change_seq', 0, NULL);
+CREATE TABLE IF NOT EXISTS scope_meta(
+    scope TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    updated_device TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS sync_conflict(
+    id INTEGER PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    entity_type TEXT NOT NULL CHECK(entity_type IN ('version_fork','slot_collision')),
+    entity_key TEXT NOT NULL,
+    local_json TEXT NOT NULL,
+    remote_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolution TEXT CHECK(resolution IS NULL OR resolution IN (
+        'keep_remote','keep_local','merged','archive_both'
+    ))
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS sync_conflict_open_fp
+    ON sync_conflict(fingerprint) WHERE resolved_at IS NULL;
 
 CREATE TRIGGER IF NOT EXISTS version_parent BEFORE INSERT ON version
 WHEN NEW.supersedes IS NOT NULL AND NOT EXISTS (
     SELECT 1 FROM version WHERE vid=NEW.supersedes AND mid=NEW.mid AND rev+1=NEW.rev
+        AND vuid=NEW.parent_vuid
 )
 BEGIN
     SELECT RAISE(ABORT, 'invalid version parent');
@@ -47,6 +89,55 @@ END;
 CREATE VIEW IF NOT EXISTS current_version AS
     SELECT v.* FROM version v
     WHERE NOT EXISTS (SELECT 1 FROM version n WHERE n.supersedes = v.vid);
+
+CREATE TRIGGER IF NOT EXISTS change_seq_memory_insert AFTER INSERT ON memory
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_memory_update AFTER UPDATE ON memory
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_memory_delete AFTER DELETE ON memory
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_version_insert AFTER INSERT ON version
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_version_update AFTER UPDATE ON version
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_version_delete AFTER DELETE ON version
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_scope_meta_insert AFTER INSERT ON scope_meta
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_scope_meta_update AFTER UPDATE ON scope_meta
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_scope_meta_delete AFTER DELETE ON scope_meta
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_sync_conflict_insert AFTER INSERT ON sync_conflict
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_sync_conflict_update AFTER UPDATE ON sync_conflict
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
+CREATE TRIGGER IF NOT EXISTS change_seq_sync_conflict_delete AFTER DELETE ON sync_conflict
+BEGIN
+    UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
+END;
 
 CREATE TABLE IF NOT EXISTS request_log(
     request_id TEXT PRIMARY KEY,

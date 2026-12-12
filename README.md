@@ -1,6 +1,6 @@
 # 共享记忆中枢 MemHub
 
-多个本机智能体可以通过各自的 stdio 服务共用同一份 SQLite 数据。记忆有稳定的 `mid`，每次变更新增一个 `vid`。日常检索只返回当前版本，人工可在 Markdown 视图中编辑标题、标签和正文。
+多个本机智能体通过各自的 stdio 服务共用同一份 SQLite 数据。记忆有稳定的 `mid`，每次续写生成本库版本号 `vid` 和跨设备版本标识 `vuid`。日常检索返回未归档的当前版本。标题、标签和正文可在 Markdown 视图中编辑。
 
 ## 在项目根目录启动
 
@@ -16,17 +16,32 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 在普通浏览器中使用 `web --open`，或用 `web` 打印启动地址，这两种模式按 Ctrl+C 停止。详细操作见[使用手册](docs/USAGE.md)。[设计说明](docs/DESIGN.md)记录版本链、检索计分、同步恢复、测试方法和实测数据。
 
+## 同步与备份
+
+**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** 再运行 `init`，迁移前会通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak`。升级后用新版重启各客户端的 MemHub MCP。v3 进程没有 `SCHEMA_MISMATCH` 守卫，旧 SQL 会直接失败。
+
+在管理台「同步与备份」中先同步 Markdown 手改，再配置私有云盘专用目录。源机推送快照，等 Google Drive 同步后在另一台拉取合并。有冲突时对照远端和本地版本裁决，完成后再推送一次。
+
+```powershell
+& $py -B -u -X utf8 hub.py cloud config --cloud-dir 'G:\我的云端硬盘\MemHub'
+& $py -B -u -X utf8 hub.py cloud status
+& $py -B -u -X utf8 hub.py cloud push
+```
+
+**活跃数据库始终留在本地。** 推送成功表示「已写入本地云盘目录，待 Google Drive 同步」。`private` 仅限制对外出站，私有快照仍包含这些记忆，本机接入的云端模型也可能读取它们。新机重配、自动推送、冲突裁决及独立旧库的 JSONL 合入见[双机同步指南](docs/USAGE.md#云盘快照与双机同步)。
+
 | 位置 | 内容 |
 | --- | --- |
 | `hub.py`、`memhub/` | CLI、领域服务、数据库与同步、检索、Web、MCP |
 | `integrations/` | Antigravity、Codex、预留或自定义平台的接入片段及可选的 `platforms.json` |
 | `data/hub.sqlite3` | 本机权威数据，含不可变历史、幂等结果、同步状态与冲突 |
+| `data/local_state.json` | 本机设备标识、云盘目录与同步水位，换机时不要复制 |
 | `views/` | 可编辑记忆与自动生成的只读 `INDEX.md` |
 | `tests/` | 标注语料、自动化测试、独立重压脚本 |
 
 ## 本地验证
 
-固定环境为 Windows、Python 3.12.3、SQLite 3.45.1 与官方 `mcp==2.3.0`。测试在项目根下建立并清理独立的 `.test-*` 目录。
+本机验证环境为 Windows、Python 3.12.3、SQLite 3.45.1 与官方 `mcp==2.3.0`。`doctor` 要求 Python ≥ 3.12、SQLite ≥ 3.45。测试在项目根下建立并清理独立的 `.test-*` 目录。
 
 ```powershell
 & $py -B -u -X utf8 -m unittest discover -s tests -t . -v
