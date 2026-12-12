@@ -168,11 +168,16 @@ def _items(conn, scores, successors, limit):
     return result
 
 
-def _features(text):
+def _duplicate_key(text):
     text = fold_text(text)
     normalized = "".join(c for c in text if c.isalnum() or c in "+#")
+    return normalized, re.findall(r"\d+", text)
+
+
+def _features(text):
+    normalized, numbers = _duplicate_key(text)
     pairs = {normalized[i:i + 2] for i in range(len(normalized) - 1)}
-    return normalized, pairs, re.findall(r"\d+", text)
+    return normalized, pairs, numbers
 
 
 def _similarity(left, right):
@@ -209,21 +214,38 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
     tri = " OR ".join(_quote(s) for s in list(phrases)[:_MAX_TERMS])
     filters, params = _filters(line(scope, "scope"), False, [kind], [], clock)
     scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, limit, clock)
+    # 两路 FTS 都可能截掉同模板的旧记录。只为标题命中的候选比对完整正文。
+    added = 0
+    for vid, candidate in conn.execute(f"""
+            SELECT v.vid,v.title FROM current_version v JOIN memory m USING(mid)
+            WHERE {filters} ORDER BY v.vid DESC""", params):
+        if vid in scores or _duplicate_key(candidate) != (title_key[0], title_key[2]):
+            continue
+        candidate_body = conn.execute("SELECT body FROM version WHERE vid=?", (vid,)).fetchone()[0]
+        if _duplicate_key(candidate_body) == (body_key[0], body_key[2]):
+            scores[vid] = 1.0
+            added += 1
+            if added >= limit:
+                break
     matches = []
     for row in _items(conn, scores, {}, len(scores)):
-        title_score = _similarity(title_key, _features(row["title"]))
+        row_title_key = _features(row["title"])
+        title_score = _similarity(title_key, row_title_key)
         if title_score < (0.85 if short else 0.65):
             continue
         row_body_key = _features(row["body"])
-        if short and body_key[0] != row_body_key[0]:
+        if short and body_key != row_body_key:
             continue
         body_score = 1.0 if short else _similarity(body_key, row_body_key)
         score = 0.35 * title_score + 0.65 * body_score
         if body_score >= 0.80 and score >= 0.86:
             item = {key: row[key] for key in ("mid", "vid", "vuid", "rev", "kind", "title",
                                                "tags", "created_at")}
-            matches.append(dict(item, snippet=row["body"][:200], score=round(score, 6)))
-    return sorted(matches, key=lambda r: (r["score"], r["vid"]), reverse=True)[:limit]
+            # 重复短语可能有相同的二元组集合。完全一致的记录始终排在近似项之前。
+            exact = title_key == row_title_key and body_key == row_body_key
+            rank = (exact, round(score, 6), row["vid"])
+            matches.append((rank, dict(item, snippet=row["body"][:200], score=rank[1])))
+    return [item for _, item in sorted(matches, reverse=True)[:limit]]
 
 
 def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,

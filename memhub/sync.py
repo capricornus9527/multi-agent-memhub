@@ -1,5 +1,6 @@
 """串行协调 Markdown 发布、三方合并和未完成发布的恢复。"""
 from base64 import b64encode
+from contextlib import nullcontext
 import ctypes
 from ctypes import wintypes
 import json
@@ -299,7 +300,7 @@ class Sync:
                     self._remember(mid, vid, file_hash, header_vid)
                 return
             if file != db:
-                with self.db.read() as conn:
+                with (self.db.read_strict() if check else self.db.read()) as conn:
                     base = conn.execute("SELECT * FROM version WHERE mid=? AND vid=?",
                                         (mid, base_vid)).fetchone()
                 if base is None:
@@ -370,7 +371,8 @@ class Sync:
             expected = old[rel][1] if rel in old else ""
             # 旧目录文件也可能被编辑器占用。把清理意图与新文件发布任务一起持久化。
             self.queue_replacement(conn, row["mid"], row["vid"], expected,
-                                   None if rel in old else previous.get(row["mid"]))
+                                   None if rel in old else previous.get(row["mid"]),
+                                   old_vid=old[rel][2] if rel in old else None)
         conn.execute("COMMIT")
 
     def _retire(self, mid, relative, expected):
@@ -464,7 +466,8 @@ class Sync:
     def run(self, *, check=False, limit=None, mid=None, mids=None):
         if limit is not None and (type(limit) is not int or limit < 1):
             raise HubError("INVALID_ARGUMENT", "limit 必须为正整数")
-        with file_lock(self.lock):
+        read = self.db.read_strict if check else self.db.read
+        with nullcontext() if check else file_lock(self.lock):
             self.report = {"check": check, "imported": 0, "exported": 0, "new_conflicts": 0, "errors": []}
             sql, args = _ROWS, ()
             if mid is not None:
@@ -477,7 +480,7 @@ class Sync:
                 sql += """ WHERE i.mid IS NOT NULL OR (o.vid IS NOT NULL AND c.id IS NULL)
                            ORDER BY coalesce(o.failures,0), i.mid IS NULL, coalesce(i.vid,o.vid),m.mid LIMIT ?"""
                 args = (limit,)
-            with self.db.read() as conn:
+            with read() as conn:
                 rows = conn.execute(sql, args).fetchall()
             for row in rows:
                 try:
@@ -500,7 +503,7 @@ class Sync:
                     self._index()
             except (HubError, OSError, UnicodeError) as exc:
                 self._error("INDEX.md", exc)
-            with self.db.read() as conn:
+            with read() as conn:
                 for field, table in (("pending", "md_outbox"), ("conflicts", "md_conflict"),
                                      ("intents", "md_intent")):
                     query = f"SELECT count(*) FROM {table} WHERE (? IS NULL OR mid=?)"

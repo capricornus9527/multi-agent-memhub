@@ -26,7 +26,7 @@ MCP 共 7 个工具。先用 `memory_meta` 和 `memory_recall` 查上下文，�
 
 ## 同步与备份
 
-**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** 再运行 `init`，迁移前会通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak`。升级后用新版重启各客户端的 MemHub MCP。v3 进程没有 `SCHEMA_MISMATCH` 守卫，旧 SQL 会直接失败。
+**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** v3 没有架构守卫。关闭后运行 `init`，迁移前会通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak`。升级后用新版重启各客户端的 MemHub MCP。自 v4 起，常驻进程检测到架构版本不匹配时会拒绝写入并返回 `SCHEMA_MISMATCH`。
 
 在管理台「同步与备份」中先同步 Markdown 手改，再配置私有云盘专用目录。源机推送快照，等 Google Drive 同步后在另一台拉取合并。有冲突时对照远端和本地版本裁决，完成后再推送一次。
 

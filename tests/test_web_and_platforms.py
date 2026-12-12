@@ -37,8 +37,11 @@ class BrowseTests(HubCase):
             with self.subTest(query=query), patch("memhub.db.sqlite3.connect",
                                                   wraps=sqlite3.connect) as connect:
                 result = self.hub.browse(query=query)
-                connect.assert_called_once_with(self.hub.db.path.as_uri() + "?mode=ro",
-                                                uri=True, autocommit=True)
+                connect.assert_called_once()
+                self.assertEqual(connect.call_args.args, (self.hub.db.path.as_uri() + "?mode=ro",))
+                self.assertIs(connect.call_args.kwargs["uri"], True)
+                self.assertIs(connect.call_args.kwargs["autocommit"], True)
+                self.assertFalse(list(self.hub.db.directory.glob("hub.sqlite3-*")))
                 self.assertEqual(result["total_matched"], count)
                 self.assertEqual({r["scope"] for r in result["items"]}, {"项目", "__all__"})
                 row, = self.hub.browse(query=query, scope="__all__")["items"]

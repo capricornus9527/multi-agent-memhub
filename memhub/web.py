@@ -16,7 +16,7 @@ from time import monotonic
 from urllib.parse import parse_qsl
 
 from . import launcher, platforms
-from .cloud import Cloud, RESOLUTIONS, _descends
+from .cloud import Cloud, RESOLUTIONS, _ancestors
 from .db import SCHEMA_VERSION
 from .markdown import relative_path
 from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
@@ -32,7 +32,7 @@ _STATUS = {
     "LENGTH_REQUIRED": 411, "PAYLOAD_TOO_LARGE": 413, "UNSUPPORTED_MEDIA_TYPE": 415,
     "INVALID_MD": 422, "LOCK_TIMEOUT": 503, "DB_BUSY": 503, "STOPPING": 503,
     "VERSION_CONFLICT": 409, "MD_CONFLICT": 409, "SLOT_CONFLICT": 409,
-    "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409,
+    "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409, "CONFLICT_PENDING": 409,
     "DIRTY_VIEWS": 409, "OPEN_CONFLICTS": 409, "CLOUD_CONFLICT_COPY": 409,
     "NOT_CONFIGURED": 409, "PUSH_PENDING": 409, "SCHEMA_MISMATCH": 409,
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
@@ -143,15 +143,15 @@ def _cloud_status(state):
     # 仅比较小清单中的父链。快进后本机可能尚未推送，以同步基准为准。
     snapshots = {m["snapshot_id"]: m for m in state["snapshots"]}
     base = state["base_snapshot_id"]
-    parents = state["pending_merge_parents"] or ([base] if base else [])
+    known = _ancestors(snapshots, base, *(state["pending_merge_parents"] or []))
     remote = []
     for device, head in state["heads"].items():
         if device == state["device_id"]:
             continue
         sid = head["snapshot_id"]
         m = snapshots[sid]
-        included = any(_descends(snapshots, p, sid) for p in parents)
-        branched = not included and (state["dirty"] or (base and not _descends(snapshots, sid, base)))
+        included = sid in known
+        branched = not included and (state["dirty"] or (base and base not in _ancestors(snapshots, sid)))
         remote.append(dict(head, needs_pull=not included, diverged=bool(branched),
                            has_open_conflicts=m["has_open_conflicts"], schema_version=m["schema_version"],
                            compatible=m["schema_version"] == SCHEMA_VERSION))
@@ -235,7 +235,7 @@ def _cloud_request(hub, route, key=None, body=None):
 def _markdown_path(hub, mid):
     if not re.fullmatch("[0-9a-f]{32}", mid):
         invalid("无效 mid")
-    with hub.db.read() as conn:
+    with hub.db.read_strict() as conn:
         row = conn.execute("SELECT mid, scope, kind FROM memory WHERE mid=?", (mid,)).fetchone()
     if row is None:
         raise HubError("NOT_FOUND", "记忆不存在")

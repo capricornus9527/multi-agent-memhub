@@ -346,12 +346,13 @@ class CloudTests(HubCase):
         self.assertFalse(result["sync"]["errors"])
         for name in ("旧", "新"):
             items = self.hub.recall(name)["items"]
-            self.assertEqual({r["mid"] for r in items}, {shared["mid"], extra["mid"], active["mid"]})
+            self.assertEqual({r["mid"] for r in items}, {shared["mid"], extra["mid"], collision["mid"]})
             rows = self.hub.timeline(scope=name)["items"]
             self.assertEqual({r["vuid"] for r in rows},
                              {r["vuid"] for r in (shared, extra, active, collision)})
         self.assertTrue(self.hub.timeline(mid=shared["mid"])["items"][0]["pinned"])
-        self.assertTrue(self.hub.timeline(mid=collision["mid"])["items"][0]["archived_at"])
+        self.assertTrue(self.hub.timeline(mid=active["mid"])["items"][0]["archived_at"])
+        self.assertIsNone(self.hub.timeline(mid=collision["mid"])["items"][0]["archived_at"])
         conflict, = self.a.conflicts()["items"]
         self.assertEqual(conflict["entity_type"], "slot_collision")
         self.assertEqual(json.loads(conflict["entity_key"]), ["新", "decision", "路线"])
@@ -366,6 +367,95 @@ class CloudTests(HubCase):
         winner, = self.hub.recall("新", kinds=["decision"])["items"]
         self.assertEqual(winner["mid"], collision["mid"])
         self.assertTrue(self.hub.verify()["ok"])
+
+    def test_alias_slot_resolution_preserves_live_governance_on_both_sides(self):
+        self.hub.record("旧", "fact", "基线", "内容")
+        self.a.push()
+        self.b.pull()
+        self.hub.merge_scope("旧", "新")
+        pairs = {}
+        for name in ("keep_local", "keep_remote"):
+            local = self.hub.record("新", "decision", name, "本机", slot=name)
+            remote = self.b.hub.record("旧", "decision", name, "远端", slot=name)
+            pairs[name] = local["mid"], remote["mid"]
+        self.b.push()
+        self.a.pull()
+        for conflict in self.a.conflicts()["items"]:
+            name = conflict["current"]["title"]
+            for mid in pairs[name]:
+                self.hub.set_visibility(mid, "private")
+                self.hub.set_pinned(mid, True)
+            self.a.resolve(conflict["id"], name)
+            for mid, side in zip(pairs[name], ("keep_local", "keep_remote")):
+                row = self.hub.timeline(mid=mid)["items"][0]
+                self.assertEqual((row["visibility"], row["pinned"], row["scope"]), ("private", 1, "新"))
+                self.assertEqual(row["archived_at"] is None, side == name)
+        self.assertEqual(self.hub.browse()["total_matched"], 3)
+
+    def test_pending_conflict_blocks_scope_merge_and_resolution_rechecks_alias(self):
+        self.share()
+        local = self.hub.record("旧", "decision", "本机", "决定", slot="路线")
+        remote = self.b.hub.record("旧", "decision", "远端", "决定", slot="路线")
+        self.b.push()
+        self.a.pull()
+        conflict, = self.a.conflicts()["items"]
+        report = self.hub.merge_scope("旧", "新", dry_run=True)
+        self.assertFalse(report["can_merge"])
+        self.assertEqual(report["conflicts"][0]["code"], "CONFLICT_PENDING")
+        self.blocked("CONFLICT_PENDING", self.hub.merge_scope, "旧", "新")
+        # 模拟早期版本已在冲突冻结后合并作用域。
+        with self.a.db.write() as conn:
+            conn.execute("INSERT INTO scope_meta VALUES(?,?,?,?,?)",
+                         ("新", "", compact(["旧"]), now(), self.hub.device_id))
+            conn.execute("UPDATE memory SET scope='新' WHERE mid=?", (remote["mid"],))
+        self.hub.set_archived(remote["mid"], True)
+        third = self.hub.record("新", "decision", "第三条", "决定", slot="路线")
+        self.blocked("SLOT_CONFLICT", self.a.resolve, conflict["id"], "keep_local")
+        self.hub.set_archived(third["mid"], True)
+        self.a.resolve(conflict["id"], "keep_local")
+        self.assertEqual(self.hub.timeline(mid=local["mid"])["items"][0]["scope"], "新")
+        self.assertIn("scope: 新", view(self.hub, local["mid"]).read_text("utf-8"))
+
+    def test_alias_ownership_and_reserved_scopes_survive_both_merge_directions(self):
+        self.share()
+        for cloud, scope, stamp in ((self.a, "Z", "2026-01-01"), (self.b, "A", "2026-01-02")):
+            with cloud.db.write() as conn:
+                conn.execute("INSERT INTO scope_meta VALUES(?,?,?,?,?)",
+                             (scope, scope, compact(["共享", "global", "domain:ai"]), stamp, cloud.hub.device_id))
+        for name in ("global", "domain:ai"):
+            self.hub.record(name, "fact", name, "保留")
+        left, right = self.a.push(), self.b.push()
+        for cloud, other in ((self.a, right), (self.b, left)):
+            cloud.pull(other["snapshot_id"])
+            meta = cloud.hub.meta(scope="共享")
+            self.assertEqual(meta["resolved_scope"], "A")
+            names = {row["scope"]: row["aliases"] for row in meta["scopes"]}
+            self.assertEqual((names["A"], names["Z"]), (["共享"], []))
+            self.assertTrue({"global", "domain:ai"} <= names.keys())
+            path, = cloud.backups.glob("merge_log.*.json")
+            log = json.loads(path.read_bytes())["metadata"]
+            self.assertTrue(any(r.get("alias") == "共享" and r.get("chosen") == "A" for r in log))
+
+    def test_resolve_reactivates_primary_and_downgrades_sync_timeout(self):
+        first = self.share()
+        self.hub.supersede(first["mid"], first["vid"], body="本机")
+        self.b.hub.supersede(first["mid"], first["vid"], body="远端")
+        self.b.push()
+        self.a.pull()
+        conflict, = self.a.conflicts()["items"]
+        self.hub.set_archived(first["mid"], True)
+        with self.assertRaises(HubError) as invalid:
+            self.a.resolve(conflict["id"], "merged", body="裁决结果", expected_vuid="bad")
+        self.assertEqual(invalid.exception.code, "INVALID_ARGUMENT")
+        with patch.object(Sync, "run", side_effect=HubError("LOCK_TIMEOUT", "同步锁超时")):
+            report = self.a.resolve(conflict["id"], "merged", body="裁决结果")
+        self.assertEqual(report["sync_status"], "pending")
+        self.assertEqual(report["sync"]["errors"][0]["code"], "LOCK_TIMEOUT")
+        self.assertFalse(self.a.conflicts()["items"])
+        self.assertEqual(self.hub.recall("工程")["items"][0]["body"], "裁决结果")
+        self.assertEqual(self.hub.sync(check=True)["pending"], 1)
+        self.assertEqual(self.hub.sync()["pending"], 0)
+        self.assertIn("裁决结果", view(self.hub, first["mid"]).read_text("utf-8"))
 
     def test_lww_scope_alias_union_platforms_and_nonfork_replay(self):
         first = self.share()
@@ -402,6 +492,60 @@ class CloudTests(HubCase):
         self.assertEqual(items["shared"]["name"], "远端")
         self.assertTrue({"extra0", "extra1"} <= items.keys())
         self.assertTrue(self.b.hub.verify()["ok"])
+
+    def test_fast_forward_edit_after_db_replace_accepts_trusted_old_header(self):
+        first = self.share()
+        path = view(self.b.hub, first["mid"])
+        self.hub.supersede(first["mid"], first["vid"], body="远端更新")
+        self.a.push()
+
+        def edit(point):
+            if point == "pull_db":
+                path.write_bytes(path.read_bytes().replace("基线".encode(), b"manual"))
+
+        with patch.object(models, "fault_hook", edit):
+            self.assertFalse(self.b.pull()["merged"])
+        frozen, = self.b.hub.conflicts()["items"]
+        self.assertEqual(frozen["base_vid"], first["vid"])
+        self.b.hub.resolve(frozen["id"], "file")
+        history = self.b.hub.timeline(mid=first["mid"])["items"]
+        self.assertEqual([r["body"] for r in history], ["manual", "远端更新", "基线"])
+
+    def test_auto_push_uses_first_publish_confirmation_after_resume(self):
+        self.hub.record("工程", "fact", "快照", "内容")
+        created, published, retry = [f"2026-12-01T0{h}:00:00Z" for h in (1, 4, 5)]
+
+        def stop(point):
+            if point == stage:
+                raise RuntimeError(stage)
+
+        for stage, stamp in ((PUSH_POINTS[0], created), (PUSH_POINTS[4], published)):
+            with patch("memhub.cloud.now", return_value=stamp), patch.object(models, "fault_hook", stop):
+                with self.assertRaisesRegex(RuntimeError, stage):
+                    self.a.auto_push(idle_seconds=600)
+        with patch("memhub.cloud.now", return_value=retry):
+            resumed = self.a.auto_push(idle_seconds=600)
+        self.assertEqual(resumed["created_at"], created)
+        state = self.a.status()
+        self.assertEqual(state["last_push"]["time"], published)
+        self.assertEqual(state["last_auto_push_at"], published)
+        self.assertFalse(state["pending_push"])
+
+    def test_status_fills_optional_fields_without_writing_state(self):
+        path = self.a.state.path
+        self.a.state.lock.unlink()
+        raw = compact(dict(device_id=self.hub.device_id)).encode()
+        path.write_bytes(raw)
+        self.assertFalse(self.a.status()["dirty"])
+        self.assertEqual(path.read_bytes(), raw)
+        for bad in (b'{}', b'{"device_id":"bad"}', None):
+            if bad is None:
+                path.unlink()
+            else:
+                path.write_bytes(bad)
+            self.blocked("INVALID_STATE", self.a.status)
+        self.assertFalse(self.a.state.lock.exists())
+        self.assertFalse(path.exists())
 
     def test_auto_push_idle_rate_lock_and_platform_only(self):
         self.hub.record("A", "fact", "a", "自动")

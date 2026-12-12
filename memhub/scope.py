@@ -103,6 +103,7 @@ def resolve_scope(conn, local_state_data, *, explicit_scope, workspace_path):
     directories = list(_ancestors(workspace)) if workspace else []
     config_scope, _ = _config(directories)
     mapping = local_state_data.get("path_to_scope", {})
+    result["binding_basis"] = (mapping.get(workspace), config_scope)
     local_scope = next((line(mapping[str(d)], "scope") for d in directories if str(d) in mapping), None)
 
     original = explicit or config_scope or local_scope

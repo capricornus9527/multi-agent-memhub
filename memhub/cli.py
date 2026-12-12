@@ -178,7 +178,9 @@ def dispatch(command, root, **params):
     if command == "launcher":
         from .launcher import create_shortcut
         return create_shortcut(root, **params)
-    readonly = (command in ("meta", "recall", "timeline")
+    readonly = (command in ("meta", "recall", "timeline", "verify")
+                or command == "conflicts" and params["action"] == "list"
+                or command == "sync" and params["check"]
                 or command == "web" and not params.get("app")
                 or command == "merge_scope" and params["dry_run"])
     hub = Service(root, initialize=not readonly)

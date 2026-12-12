@@ -25,6 +25,7 @@ class BrowseTests(WebCase):
         for title in ("记忆浏览", "同步与备份", "平台接入"):
             self.assertIn(title, nav)
         self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
+        self.assertRegex(script, r"items\[0\]\.vid !== item\.vid \|\| items\[0\]\.vuid !== item\.vuid")
         for name in ("actor", "status", "mergeScope"):
             self.assertIn(f'id="{name}"', html)
             self.assertIn(f"$('{name}')", script)

@@ -7,7 +7,7 @@ import uuid
 from .config import project_path
 from .db import file_lock
 from .models import HubError, compact, invalid, is_uuid4, line
-from .scope import is_reserved_scope, normalize_workspace_path
+from .scope import find_memhub_config, is_reserved_scope, normalize_workspace_path
 
 
 def _defaults():
@@ -49,7 +49,7 @@ class LocalState:
         # 写者用同目录原子替换，读者无需创建锁或分配设备标识。
         return _defaults() | self._load()
 
-    def record_scope_binding(self, workspace_path, scope):
+    def record_scope_binding(self, workspace_path, scope, *, expected=None):
         path = normalize_workspace_path(workspace_path)
         scope = line(scope, "scope")
         if not path or is_reserved_scope(scope):
@@ -57,6 +57,10 @@ class LocalState:
 
         def bind(mapping, hints):
             old = mapping.get(path)
+            if expected is not None:
+                prior, config = expected
+                if old not in (prior, scope) or find_memhub_config(path)[0] not in (config, scope):
+                    return False
             if old and old != scope and old in hints:
                 hints[old] = [p for p in hints[old] if p != path]
                 if not hints[old]:
@@ -103,7 +107,8 @@ class LocalState:
             if edit:
                 state["path_to_scope"] = dict(state["path_to_scope"])
                 state["dir_hints"] = {s: list(paths) for s, paths in state["dir_hints"].items()}
-                edit(state["path_to_scope"], state["dir_hints"])
+                if edit(state["path_to_scope"], state["dir_hints"]) is False:
+                    return state
             if state != saved:
                 temp = self.path.with_name(f".local_state.{uuid.uuid4().hex}.tmp")
                 try:

@@ -342,7 +342,7 @@ class ServiceTests(HubCase):
         mid = a["mid"]
         with self.assertRaises(HubError) as err:
             hub.handoff("项目", "任务", "标题", "错链", expected_vid=a["vid"], expected_vuid="bad")
-        self.assertEqual(err.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(err.exception.code, "INVALID_ARGUMENT")
         hub.handoff("项目", "任务", "标题", "续写", expected_vid=a["vid"], expected_vuid=a["vuid"])
         path, = (self.root / "views").glob(f"*/*/{mid}.md")
         path.write_bytes(path.read_bytes().replace("续写".encode(), b"human"))
@@ -425,6 +425,13 @@ class ServiceTests(HubCase):
         with self.assertRaisesRegex(HubError, "第 4 行"):
             target.import_jsonl(path)
         self.assertEqual(target.verify()["memories"], 4)
+
+    def test_docs_explain_first_upgrade_and_resident_guard(self):
+        for filename in ("README.md", "docs/USAGE.md"):
+            with self.subTest(filename=filename):
+                text = (ROOT / filename).read_text("utf-8")
+                self.assertRegex(text, r"首次从 v3 升到 v4 前.*关闭.*旧版 v3 MCP 进程")
+                self.assertRegex(text, r"v4 (?:起|及以后).*常驻进程.*SCHEMA_MISMATCH")
 
     def test_doctor_minimums(self):
         for python, sqlite, expected in [((3, 12), (3, 45, 0), True), ((3, 13), (3, 48, 1), True),

@@ -261,13 +261,21 @@ class CloudWebTests(WebCase):
         conflict, path = self.make_conflict(slot=True)
         self.hub.set_archived(conflict["remote"]["mid"], True)
         winner = self.hub.record("项目", "decision", "第三条", "在用", slot="目标")
-        for params in [dict(resolution="keep_local"),
+        for params in [dict(resolution="keep_local"), dict(resolution="keep_remote"),
+                       dict(resolution="merged", body="合并"),
                        dict(resolution="merged", primary_mid=conflict["local"]["mid"], body="合并")]:
             self.assertEqual(self.api(path, params, status=409)["code"], "SLOT_CONFLICT")
         self.assertEqual(self.hub.browse()["items"][0]["mid"], winner["mid"])
         self.assertEqual(len(self.api("/api/cloud/conflicts")["items"]), 1)
         self.api("/api/cloud/conflicts/9999999999999999999999/resolve",
                  {"resolution": "keep_remote"}, status=400)
+        self.hub.set_archived(winner["mid"], True)
+        self.hub.set_visibility(conflict["remote"]["mid"], "private")
+        self.hub.set_pinned(conflict["remote"]["mid"], True)
+        self.assertEqual(self.api(path, {"resolution": "keep_remote"})["sync_status"], "synced")
+        active, = self.hub.browse()["items"]
+        self.assertEqual((active["mid"], active["visibility"], active["pinned"]),
+                         (conflict["remote"]["mid"], "private", 1))
 
     def test_offline_three_navigation_assets(self):
         def asset(url):

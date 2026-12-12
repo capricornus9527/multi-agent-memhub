@@ -20,6 +20,7 @@ from .config import ENTRY, PYTHON, ROOT, generate, project_path
 from .db import SCHEMA_VERSION, _transaction, file_lock, invalid_parents
 from .markdown import digest, relative_path, render
 from .models import HubError, compact, fault, invalid, is_uuid4, now
+from .scope import is_reserved_scope
 from .search import index_differences, index_version
 from .sync import Sync
 
@@ -240,10 +241,6 @@ def _dirty(conn, state, seq, registry):
                 or ((state.get("last_push") or {}).get("has_open_conflicts") and not _blocked(conn)))
 
 
-def _status_reader(db):
-    return db.read_strict()
-
-
 class Cloud:
     def __init__(self, hub):
         self.hub = hub
@@ -291,9 +288,8 @@ class Cloud:
             return self.status()
 
     def status(self, *, connection=None):
-        # LocalState.read() 可能补齐默认值或创建锁文件。查询路径只读原子发布的 JSON。
-        state = _load(self.state.path)
-        if not isinstance(state, dict) or not is_uuid4(state.get("device_id")):
+        state = self.state.read_readonly()
+        if not is_uuid4(state.get("device_id")):
             raise HubError("INVALID_STATE", "请先初始化本机状态")
         directory = self._directory(state) if state.get("cloud_dir") else None
         snapshots, heads, warnings = _catalog(directory)
@@ -303,7 +299,7 @@ class Cloud:
         repair = device not in heads and local is not None
         if repair:
             heads[device] = _head(local)
-        with (nullcontext(connection) if connection is not None else _status_reader(self.db)) as conn:
+        with (nullcontext(connection) if connection is not None else self.db.read_strict()) as conn:
             seq = _seq(conn)
             pending = _get(conn, "pending_push")
             merging = _get(conn, "pending_merge_parents")
@@ -446,12 +442,14 @@ class Cloud:
         if _load(head) != _head(m):
             _syncing()
         _ensure_package(self.stage, package, m)
+        last = self.state.read_readonly()["last_push"]
+        published_at = last["time"] if last and last["snapshot_id"] == sid else now()
         changes = dict(base_snapshot_id=sid, synced_change_seq=m["change_seq"],
                        synced_platforms_hash=m["platforms_sha256"],
-                       last_push=dict(time=m["created_at"], snapshot_id=sid, message=MESSAGE,
+                       last_push=dict(time=published_at, snapshot_id=sid, message=MESSAGE,
                                       has_open_conflicts=m["has_open_conflicts"]))
         if pending["automatic"]:
-            changes.update(last_auto_push_at=m["created_at"], last_auto_skip_reason=None)
+            changes.update(last_auto_push_at=published_at, last_auto_skip_reason=None)
         self.state.update(**changes)
         fault(PUSH_POINTS[4])
         with self.db.write() as conn:
@@ -559,13 +557,12 @@ class Cloud:
             if pending:
                 self._finish_push(directory, pending)
                 state = self.state.read()
+            local_id = state["base_snapshot_id"]
             with self.db.read() as conn:
                 seq = _seq(conn)
                 if _blocked(conn):
                     raise HubError("OPEN_CONFLICTS", "请先裁决本机未决冲突")
-                old = sync.clean_before_replace(conn)
-                registry = _registry(self.hub.root)
-                dirty = _dirty(conn, state, seq, registry)
+                parents = _get(conn, "pending_merge_parents") or []
             snapshots, heads, warnings = _catalog(directory)
             if warnings:
                 raise HubError("CLOUD_CONFLICT_COPY", "发现云盘冲突副本 " + "、".join(warnings))
@@ -583,16 +580,22 @@ class Cloud:
             m = snapshots[snapshot_id]
             if device_id is not None and m["device_id"] != device_id:
                 invalid("快照不属于指定设备")
+            if snapshot_id in _ancestors(snapshots, local_id, *parents):
+                return dict(snapshot_id=snapshot_id, merged=False, already_included=True,
+                            change_seq=seq, has_open_conflicts=False)
+            with self.db.read() as conn:
+                old = sync.clean_before_replace(conn)
+                registry = _registry(self.hub.root)
+                dirty = _dirty(conn, state, seq, registry)
             with self._temp(directory) as directory_name:
                 temp = Path(directory_name)
                 remote, incoming = self._receive(directory, m, temp)
-                local_id = state["base_snapshot_id"]
                 if dirty:
                     checkpoint = self._push()
                     if checkpoint["change_seq"] != seq or checkpoint["platforms_sha256"] != _digest(registry):
                         _changed()
                     local_id = checkpoint["snapshot_id"]
-                diverged = bool(local_id and not _descends(snapshots, snapshot_id, local_id))
+                diverged = bool(local_id and local_id not in _ancestors(snapshots, snapshot_id))
                 stamp = now().replace(":", "-")
                 self.backups.mkdir(parents=True, exist_ok=True)
                 if diverged:
@@ -634,8 +637,17 @@ class Cloud:
         incoming = b64decode(data, validate=True) if data is not None else None
         if _digest(incoming) != intent["platforms_sha256"]:
             raise HubError("INVALID_STATE", "待恢复的平台注册表校验失败")
+        current = _digest(_registry(self.hub.root))
+        changed = current not in (intent["old_platforms_sha256"], intent["platforms_sha256"])
         try:
-            if _registry(self.hub.root) != incoming:
+            if changed:
+                if incoming is not None:
+                    stamp = now().replace(":", "-")
+                    with (self.backups / f"platforms.recovery.{stamp}.json").open("xb") as stream:
+                        stream.write(incoming)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+            elif current != intent["platforms_sha256"]:
                 path = platforms._path(self.hub.root, "platforms.json")
                 if incoming is None:
                     path.unlink(missing_ok=True)
@@ -656,8 +668,9 @@ class Cloud:
             raise
         fault("pull_platforms")
         if not intent["diverged"]:
+            synced_hash = intent["old_platforms_sha256"] if changed else intent["platforms_sha256"]
             self.state.update(base_snapshot_id=intent["snapshot_id"], synced_change_seq=intent["change_seq"],
-                              synced_platforms_hash=intent["platforms_sha256"])
+                              synced_platforms_hash=synced_hash)
         fault("pull_state")
         with _transaction(live):
             live.execute("DELETE FROM hub_meta WHERE key='pending_pull'")
@@ -706,6 +719,8 @@ class Cloud:
             invalid("无效的冲突 ID 或裁决方式")
         if resolution == "merged" and body is None:
             invalid("合并裁决需要提供 body")
+        if expected_vuid is not None and not is_uuid4(expected_vuid):
+            invalid("expected_vuid 必须是 UUID4")
         with file_lock(self.lock):
             with self.db.write() as conn:
                 conflict = conn.execute("SELECT * FROM sync_conflict WHERE id=? AND resolved_at IS NULL",
@@ -727,24 +742,16 @@ class Cloud:
                 slot = conflict["entity_type"] == "slot_collision"
                 use_local_slot = slot and (resolution == "keep_local" or
                                            (resolution == "merged" and primary_mid == local["memory"]["mid"]))
-                # 旧作用域归一化撞槽时，暂存为归档的是远端候选，规范槽位仍由本机占用。
-                restore_remote = (slot and remote.get("archived_by_merge") and not use_local_slot
-                                  and resolution != "archive_both")
-                if use_local_slot or restore_remote:
-                    m = local["memory"]
-                    if conn.execute("""SELECT 1 FROM memory WHERE scope=? AND kind=? AND slot=?
-                                       AND archived_at IS NULL AND mid NOT IN (?,?)""",
-                                    (m["scope"], m["kind"], m["slot"], mid, m["mid"])).fetchone():
-                        raise HubError("SLOT_CONFLICT", "槽位已被其他记忆占用，请先核对")
-                if resolution == "archive_both" or use_local_slot:
-                    _archive(conn, mid, self.hub.device_id)
+                aliases = _aliases(conn)
+                # 先释放另一方，再检查并激活主记忆。此时占用目标槽位的只可能是第三方。
+                primary = local if use_local_slot else current
                 if slot:
-                    _adopt_slot(conn, local, self.hub.device_id, active=use_local_slot)
-                    if restore_remote:
-                        _adopt_slot(conn, current, self.hub.device_id, active=True)
-                    if use_local_slot and resolution == "merged":
-                        mid = primary_mid
-                        current = _payload(conn, mid)  # 重放后须使用目标库重新分配的 vid。
+                    _adopt_slot(conn, current if use_local_slot else local, self.hub.device_id, aliases,
+                                active=False)
+                _adopt_slot(conn, primary, self.hub.device_id, aliases, active=resolution != "archive_both")
+                if use_local_slot and resolution == "merged":
+                    mid = primary_mid
+                    current = _payload(conn, mid)  # 重放后须使用目标库重新分配的 vid。
                 if resolution == "merged" or (not slot and resolution == "keep_local"):
                     tip = local["versions"][-1]
                     parent = current["versions"][-1]
@@ -758,24 +765,32 @@ class Cloud:
                                      expires_at=(tip["expires_at"] or "") if use_local else None)
                 conn.execute("UPDATE sync_conflict SET resolution=?,resolved_at=? WHERE id=?",
                              (resolution, now(), conflict_id))
-            report = Sync(self.hub).run(mids=sorted(mids))
-            return dict(id=conflict_id, resolution=resolution, sync=report)
+            try:
+                report = Sync(self.hub).run(mids=sorted(mids))
+                pending = report["pending"] or report["errors"] or report["conflicts"]
+            except (HubError, OSError, sqlite3.Error) as exc:
+                error = (exc.as_dict()["error"] if isinstance(exc, HubError)
+                         else dict(code="IO_ERROR", message=str(exc)))
+                report = dict(errors=[error])
+                pending = True
+            return dict(id=conflict_id, resolution=resolution, sync=report,
+                        sync_status="pending" if pending else "synced")
 
 
 def _changed():
     raise HubError("VERSION_CONFLICT", "拉取期间本机发生变化，已停止替换，请重试")
 
 
-def _descends(snapshots, tip, base):
-    seen, pending = set(), [tip]
+def _ancestors(snapshots, *tips):
+    seen, pending = set(), [sid for sid in tips if sid]
     while pending:
         sid = pending.pop()
-        if sid == base:
-            return True
-        if sid not in seen and sid in snapshots:
+        if sid in seen:
+            continue
+        seen.add(sid)
+        if sid in snapshots:
             pending.extend(snapshots[sid]["parent_snapshot_ids"])
-            seen.add(sid)
-    return False
+    return seen
 
 
 def _validate_registry(raw):
@@ -836,17 +851,25 @@ def _signature(payload):
     return [payload["versions"][-1]["vuid"], _digest(compact(fields).encode())]
 
 
-def _conflict(conn, kind, key, local, remote):
+def _fingerprint(kind, key, local, remote):
     signatures = sorted([_signature(local), _signature(remote)])
-    fp = _digest(compact([kind, key, signatures]).encode())
+    return _digest(compact([kind, key, signatures]).encode())
+
+
+def _decided(conn, kind, key, fp, branch):
     if conn.execute("SELECT 1 FROM sync_conflict WHERE fingerprint=? AND resolved_at IS NOT NULL",
                     (fp,)).fetchone():
-        return
-    # 主链追加了裁决版本时指纹会改变，但已裁决的本地分支仍是同一条。
-    if kind == "version_fork" and conn.execute("""
+        return True
+    # 裁决始终沿当时的远端主链续写，local_json 保存的是退出主链的分支头。
+    return kind == "version_fork" and conn.execute("""
             SELECT 1 FROM sync_conflict WHERE entity_type='version_fork' AND entity_key=?
             AND resolved_at IS NOT NULL AND json_extract(local_json,'$.versions[#-1].vuid')=?
-            LIMIT 1""", (key, local["versions"][-1]["vuid"])).fetchone():
+            LIMIT 1""", (key, branch["versions"][-1]["vuid"])).fetchone() is not None
+
+
+def _conflict(conn, kind, key, local, remote):
+    fp = _fingerprint(kind, key, local, remote)
+    if _decided(conn, kind, key, fp, local):
         return
     conn.execute("""
         INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,local_json,remote_json,created_at)
@@ -876,18 +899,18 @@ def _replay(conn, versions):
         """, row)
 
 
-def _archive(conn, mid, device):
+def _adopt_slot(conn, local, device, aliases, *, active):
     stamp = now()
-    conn.execute("UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=? WHERE mid=?",
-                 (stamp, stamp, device, mid))
-
-
-def _adopt_slot(conn, local, device, *, active):
-    stamp = now()
-    m = dict(local["memory"], archived_at=None if active else stamp, meta_updated_at=stamp, meta_device=device)
-    previous = _payload(conn, m["mid"])
+    previous = conn.execute("SELECT * FROM memory WHERE mid=?", (local["memory"]["mid"],)).fetchone()
+    m = dict(previous or local["memory"], archived_at=None if active else stamp,
+             meta_updated_at=stamp, meta_device=device)
+    m["scope"] = aliases.get(m["scope"], m["scope"])
+    if _occupied_slot(conn, m):
+        raise HubError("SLOT_CONFLICT", "槽位已被其他记忆占用，请先核对")
     if previous:
-        _update_memory(conn, m)
+        if previous["scope"] != m["scope"] or previous["archived_at"] != m["archived_at"]:
+            conn.execute("""UPDATE memory SET scope=:scope,archived_at=:archived_at,
+                            meta_updated_at=:meta_updated_at,meta_device=:meta_device WHERE mid=:mid""", m)
     else:
         _insert_memory(conn, m)
         _replay(conn, local["versions"])
@@ -905,12 +928,17 @@ def _adopt_slot(conn, local, device, *, active):
                                previous, old_vid=None if moved else view["vid"])
 
 
-def _aliases(conn):
+def _alias_owners(conn):
     aliases = {}
-    for row in conn.execute("SELECT scope,aliases_json FROM scope_meta ORDER BY scope"):
+    for row in conn.execute("SELECT scope,aliases_json FROM scope_meta ORDER BY updated_at,updated_device,scope"):
         for name in json.loads(row["aliases_json"]):
-            if name != row["scope"]:
+            if name != row["scope"] and not is_reserved_scope(name):
                 aliases[name] = row["scope"]
+    return aliases
+
+
+def _aliases(conn):
+    aliases = _alias_owners(conn)
     for name in aliases:
         seen, target = set(), name
         while target in aliases:
@@ -938,6 +966,14 @@ def _merge_scopes(local, dest, log):
             a = dict(winner, aliases_json=compact(sorted(names)))
         dest.execute("""INSERT OR REPLACE INTO scope_meta(scope,display_name,aliases_json,updated_at,updated_device)
                         VALUES(:scope,:display_name,:aliases_json,:updated_at,:updated_device)""", a)
+    owners = _alias_owners(dest)
+    for scope, raw in dest.execute("SELECT scope,aliases_json FROM scope_meta").fetchall():
+        names = json.loads(raw)
+        kept = sorted({name for name in names if owners.get(name) == scope})
+        if kept != names:
+            for name in sorted(set(names) - set(kept)):
+                log.append(dict(alias=name, removed_from=scope, chosen=owners.get(name)))
+            dest.execute("UPDATE scope_meta SET aliases_json=? WHERE scope=?", (compact(kept), scope))
     return _aliases(dest)
 
 
@@ -947,12 +983,39 @@ def _occupied_slot(conn, m):
                                AND slot=:slot AND mid<>:mid AND archived_at IS NULL""", m).fetchone()
 
 
+def _restore_forks(local, dest):
+    """仅在隔离的合并副本事务内替换败方后缀，保留公共前缀和双方裁决记录。"""
+    query = "SELECT DISTINCT entity_key FROM sync_conflict WHERE entity_type='version_fork' AND resolved_at IS NOT NULL"
+    winners = {}
+    for mid in sorted({r[0] for db in (local, dest) for r in db.execute(query)}):
+        a, b = _payload(local, mid), _payload(dest, mid)
+        if not a or not b:
+            continue
+        fork = next((i for i, (x, y) in enumerate(zip(a["versions"], b["versions"]))
+                     if x["vuid"] != y["vuid"]), None)
+        if fork is None:
+            continue
+        fp = _fingerprint("version_fork", mid, a, b)
+        if _decided(local, "version_fork", mid, fp, b):
+            guard = dest.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' "
+                                 "AND name='version_immutable_delete'").fetchone()[0]
+            dest.execute("DROP TRIGGER version_immutable_delete")
+            dest.execute("DELETE FROM version WHERE mid=? AND rev>?", (mid, fork))
+            dest.execute(guard)
+            _replay(dest, a["versions"][fork:])
+            winners[mid] = "local"
+        elif _decided(dest, "version_fork", mid, fp, a):
+            winners[mid] = "remote"
+    return winners
+
+
 def _merge(local, dest, parents, old):
     """远端库为底。先释放被归档/移走的槽位，再依次应用共享元数据和新增记忆。"""
     final_seq = max(_seq(local), _seq(dest)) + 1
     log = []
     dest.execute("BEGIN IMMEDIATE")
     aliases = _merge_scopes(local, dest, log)
+    winners = _restore_forks(local, dest)
     for row in local.execute("SELECT * FROM sync_conflict WHERE resolved_at IS NOT NULL"):
         dest.execute("""INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,local_json,remote_json,
                             created_at,resolved_at,resolution)
@@ -969,6 +1032,8 @@ def _merge(local, dest, parents, old):
             added.append(a)
             continue
         latest = (a["meta_updated_at"], a["meta_device"]) > (b["meta_updated_at"], b["meta_device"])
+        if a["mid"] in winners:
+            latest = winners[a["mid"]] == "local"
         if any(a[k] != b[k] for k in _META):
             log.append(dict(mid=a["mid"], local={k: a[k] for k in _META}, remote={k: b[k] for k in _META},
                             chosen="local" if latest else "remote"))
@@ -1012,10 +1077,9 @@ def _merge(local, dest, parents, old):
             if occupied:
                 remote = _payload(dest, m["mid"])
                 remote["memory"] = m.copy()
-                remote["archived_by_merge"] = True
                 key = compact([m["scope"], m["kind"], m["slot"]])
                 _conflict(dest, "slot_collision", key, _payload(dest, occupied[0]), remote)
-                m["archived_at"] = now()
+                dest.execute("UPDATE memory SET archived_at=? WHERE mid=?", (now(), occupied[0]))
             _update_memory(dest, m)
             log.append(dict(mid=m["mid"], old_scope=row["scope"], scope=m["scope"],
                             slot_collision=bool(occupied)))

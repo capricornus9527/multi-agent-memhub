@@ -83,6 +83,41 @@ class CoreTests(HubCase):
             self.assertIn("mid", put(other, body))
         self.assertIn("mid", put("编码", "UTF-8"))
 
+    def test_short_numeric_segments(self):
+        put = self.hub.record
+        title = "工程默认版本编号"
+        first = put("项目", "fact", title, "1.2", sync=False)
+        self.assertIn("mid", put("项目", "fact", title, "12", sync=False))
+        self.assertEqual(put("项目", "fact", title, "１．２")["candidates"][0]["mid"], first["mid"])
+
+    def test_normalized_duplicate_behind_two_hundred_newer_templates(self):
+        title = "部署检查统一模板"
+        prefix = "部署前核对版本与系统环境。" * 44
+        first = self.hub.record("项目", "pitfall", title, prefix + "1000", sync=False)
+        for number in range(1001, 1202):
+            self.hub.record("项目", "pitfall", title, prefix + str(number), force=True, sync=False)
+        result = self.hub.record("项目", "pitfall", title, prefix + "１０００", sync=False)
+        self.assertEqual(result.get("status"), "near_duplicate")
+        self.assertEqual(result["candidates"][0]["vuid"], first["vuid"])
+
+    def test_exact_duplicate_precedes_tied_bigram_sets(self):
+        text = "release workflow release workflow"
+        first = self.hub.record("项目", "fact", "部署流程", text, sync=False)
+        for _ in range(6):
+            self.hub.record("项目", "fact", "部署流程", text + " release workflow", force=True, sync=False)
+        result = self.hub.record("项目", "fact", "部署流程", text, sync=False)
+        self.assertEqual(result["candidates"][0]["mid"], first["mid"])
+
+    def test_invalid_fields_cannot_return_duplicate_success(self):
+        args = ("项目", "fact", "工程默认部署规范", "必须先执行数据库检查")
+        self.hub.record(*args, sync=False)
+        before = self.counts()
+        for field, bad in dict(actor="  ", tags=["a,b"], importance=2, expires_at="明天",
+                               visibility="公开", pinned="yes", reason=1, slot=" ").items():
+            with self.subTest(field=field):
+                self.assert_error("INVALID_ARGUMENT", self.hub.record, *args, request_id=field, **{field: bad})
+        self.assertEqual(self.counts(), before)
+
     def test_expected_vuid(self):
         a = self.hub.record("甲", "fact", "版本", "初稿")
         b = self.hub.handoff("甲", "发布", "检查", "初稿")
@@ -91,6 +126,8 @@ class CoreTests(HubCase):
                                    (b, self.hub.handoff, ("甲", "发布", "检查"))):
             for bad in ("bad", str(uuid.UUID(int=0)), 123):
                 self.assert_error("INVALID_ARGUMENT", method, *args, body="错", expected_vuid=bad)
+                self.assert_error("INVALID_ARGUMENT", method, *args, body="错",
+                                  expected_vid=item["vid"], expected_vuid=bad)
             for vid, vuid in ((None, str(uuid.uuid4())), (item["vid"] + 1, item["vuid"]),
                               (item["vid"], str(uuid.uuid4()))):
                 self.assert_error("VERSION_CONFLICT", method, *args, body="错",
@@ -210,6 +247,39 @@ class CoreTests(HubCase):
             self.assertTrue(self.hub.merge_scope(source, "新", dry_run=True)["can_merge"])
             self.assertEqual(self.hub.merge_scope(source, "新")["local_state_status"], "synced")
 
+    def test_strict_reads_leave_idle_wal_absent_including_manual_edit_check(self):
+        self.hub.record("甲", "fact", "标题", "原文")
+        self.hub.db.initialize()
+        path, = (self.root / "views").glob("*/*/*.md")
+        path.write_bytes(path.read_bytes().replace("原文".encode(), b"manual"))
+        directory = self.hub.db.directory
+        (directory / "sync.lock").unlink()
+        for action in (lambda: self.hub.recall("甲"), self.hub.conflicts, self.hub.verify, self.hub.browse,
+                       lambda: self.hub.sync(check=True, workspace_path=self.path)):
+            with self.subTest(action=action):
+                action()
+                self.assertFalse(list(directory.glob("hub.sqlite3-*")))
+                self.assertFalse((directory / "sync.lock").exists())
+
+    def test_strict_reader_retries_when_wal_disappears_after_stat(self):
+        self.hub.record("甲", "fact", "标题", "原文", sync=False)
+        db = self.hub.db.path
+        wal, shm = (db.with_name(db.name + suffix) for suffix in ("-wal", "-shm"))
+        wal.write_bytes(b"closing")
+        shm.touch()
+        stat_path = Path.stat
+
+        def finish_cleanup(path, *args, **kwargs):
+            info = stat_path(path, *args, **kwargs)
+            if path == wal:
+                wal.unlink()
+                shm.unlink()
+            return info
+
+        with patch.object(Path, "stat", finish_cleanup):
+            self.assertEqual(self.hub.meta(scope="甲")["kind_counts"]["fact"], 1)
+        self.assertFalse(wal.exists() or shm.exists())
+
     def test_strict_reader_rejects_concurrent_database_change(self):
         with self.assertRaises(HubError) as caught:
             with self.hub.db.read_strict() as conn:
@@ -268,6 +338,29 @@ class CoreTests(HubCase):
         self.assertEqual(len(meta["slots"]), 1)
         with self.hub.db.read() as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM scope_meta").fetchone()[0], 0)
+
+    def test_jsonl_normalizes_before_slot_check(self):
+        self.hub.record("旧", "decision", "已有", "原文", slot="路线")
+        self.hub.merge_scope("旧", "新")
+        path = self.root / "input.jsonl"
+        path.write_text(compact(dict(scope=" 旧 ", kind="decision", slot="路线", title="导入", body="正文")),
+                        encoding="utf-8")
+        collision, = self.hub.import_jsonl(path)["slot_conflicts"]
+        row, = self.hub.timeline(mid=collision["mid"])["items"]
+        self.assertEqual(row["scope"], "新")
+        self.assertTrue(row["archived_at"])
+
+    def test_merge_checks_each_pending_scope_source_independently(self):
+        with self.hub.db.write() as conn:
+            conn.execute("""INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,
+                            local_json,remote_json,created_at) VALUES(?,?,?,?,?,?)""",
+                         ("f", "slot_collision", compact(["键", "decision", "路线"]),
+                          compact({"memory": {"scope": "本地"}}), compact({"memory": {"scope": "远端"}}), now()))
+        for source in ("键", "本地", "远端"):
+            with self.subTest(source=source):
+                report = self.hub.merge_scope(source, "新", dry_run=True)
+                self.assertEqual(report["conflicts"][0]["code"], "CONFLICT_PENDING")
+                self.assert_error("CONFLICT_PENDING", self.hub.merge_scope, source, "新")
 
     def test_merge_conflicts_and_dirty_views(self):
         for name in ("旧", "新"):
@@ -392,6 +485,26 @@ class CoreTests(HubCase):
             local.unlink()
             git.rmdir() if directory else git.unlink()
 
+    def test_committed_write_cannot_revert_new_binding_or_config(self):
+        normalized = os.path.normcase(self.path)
+        for change in ("config", "mapping"):
+            self.config("原项目")
+
+            def race(stage):
+                if stage == "committed":
+                    if change == "mapping":
+                        LocalState(self.root).record_scope_binding(self.path, "新项目")
+                    else:
+                        self.config("新项目")
+
+            with self.subTest(change=change), patch("memhub.models.fault_hook", race):
+                saved = self.hub.record(None, "fact", change, "提交", workspace_path=self.path, sync=False)
+                self.assertEqual(self.hub.timeline(mid=saved["mid"])["items"][0]["scope"], "原项目")
+                state = self.state.read_readonly()
+                expected = {normalized: "新项目"} if change == "mapping" else {}
+                self.assertEqual(state["path_to_scope"], expected)
+                self.assertNotIn("原项目", state["dir_hints"])
+
     def test_matching_ancestor_binding_allows_child_binding(self):
         child = self.workspace / "子目录"
         child.mkdir()
@@ -456,6 +569,19 @@ class CoreTests(HubCase):
         self.config("坏\n配置")
         self.assertIsNone(self.hub.meta(workspace_path=self.path)["resolved_scope"])
         self.assertEqual(self.state.read_readonly()["path_to_scope"], {})
+
+    def test_duplicate_alias_uses_device_then_scope_as_tiebreakers(self):
+        with self.hub.db.write() as conn:
+            for name, device in (("A", "2"), ("B", "2"), ("Z", "1")):
+                conn.execute("INSERT INTO scope_meta VALUES(?,?,?,?,?)",
+                             (name, "", compact(["旧", "global", "domain:ai"]), "2026-12-12", device))
+        self.config("旧")
+        self.assertEqual(self.hub.meta(workspace_path=self.path)["resolved_scope"], "B")
+        path = self.root / "reserved.jsonl"
+        path.write_text("\n".join(compact(dict(scope=s, kind="fact", title=s, body="保留"))
+                                  for s in ("global", "domain:ai")), encoding="utf-8")
+        self.hub.import_jsonl(path)
+        self.assertEqual({row["scope"] for row in self.hub.browse()["items"]}, {"global", "domain:ai"})
 
     def test_alias_chain_cycle_reserved_and_readonly(self):
         self.config("最终")

@@ -61,6 +61,28 @@ class CLITests(HubCase):
         self.assertEqual(stream["items"][0]["slot"], "task:daily-build")
         self.assertTrue(self.cli("verify")["ok"])
 
+    def test_cold_readonly_commands_leave_no_state_or_sidecars(self):
+        self.hub.record("工程", "fact", "标题", "原文")
+        self.hub.db.initialize()  # 关闭最后一个写连接，收回此前发布视图时的空边车。
+        path, = (self.root / "views").glob("*/*/*.md")
+        path.write_bytes(path.read_bytes().replace("原文".encode(), b"manual"))
+        for file in (self.hub.local_state.path, *self.hub.db.directory.glob("*.lock")):
+            file.unlink()
+
+        def snapshot():
+            return {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in self.root.rglob("*")}
+
+        before = snapshot()
+        self.assertFalse(any(p.name.endswith(("-wal", "-shm", ".lock")) for p in before))
+        for args in (("recall", "--scope", "工程"), ("timeline", "--scope", "工程"), ("meta",),
+                     ("conflicts", "list"), ("verify",), ("sync", "--check", "--workspace-path", self.root),
+                     ("scope", "merge", "工程", "新", "--dry-run"), ("cloud", "status")):
+            with self.subTest(args=args):
+                result = self.cli(*args, error="INVALID_STATE" if args[0] == "cloud" else None)
+                if args[0] == "sync":
+                    self.assertEqual(result["imported"], 1)
+                self.assertEqual(snapshot(), before)
+
     def test_sync_and_conflicts(self):
         for use in ("db", "file"):
             with self.subTest(use=use):

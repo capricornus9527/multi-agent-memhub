@@ -96,11 +96,10 @@ class Service:
 
     def _bind(self, resolution):
         if resolution["should_persist"]:
-            self.local_state.record_scope_binding(resolution["workspace_dir"], resolution["scope"])
+            self.local_state.record_scope_binding(resolution["workspace_dir"], resolution["scope"],
+                                                  expected=resolution["binding_basis"])
 
     def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, **payload):
-        from .search import find_near_duplicates
-
         # 延迟初始化的实例也必须在写锁外取得设备身份。
         if self._device_id is None:
             self._device_id = self.local_state.read()["device_id"]
@@ -143,14 +142,10 @@ class Service:
                 if operation != "supersede":
                     payload["scope"] = line(resolution["scope"], "scope")
                 extra = _alignment(resolution)
-                if operation == "record" and payload["kind"] in ("fact", "pitfall") and not force:
-                    candidates = find_near_duplicates(conn, payload["scope"], payload["kind"],
-                                                      payload["title"], payload["body"])
-                    if candidates:
-                        return dict(status="near_duplicate", scope=payload["scope"], kind=payload["kind"],
-                                    candidates=candidates, hint="请核对已有记忆，确认新增可用 force=true 重试。",
-                                    **extra)
-                result = self._append(conn, operation, **payload) | extra
+                result = self._append(conn, operation, check_duplicates=operation == "record" and not force,
+                                      **payload) | extra
+                if result.get("status") == "near_duplicate":
+                    return result
                 if request_id is not None:
                     conn.execute("INSERT INTO request_log VALUES(?,?,?,?)",
                                  (request_id, digest, compact(result), now()))
@@ -178,8 +173,8 @@ class Service:
 
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
                 scope=None, kind=None, slot=None, task=None, mid=None, expected_vid=None,
-                expected_vuid=None, visibility="shareable", pinned=0, archived_at=None):
-        from .search import index_version
+                expected_vuid=None, visibility="shareable", pinned=0, archived_at=None, check_duplicates=False):
+        from .search import find_near_duplicates, index_version
 
         created = now()
         parent_vuid = None
@@ -188,9 +183,6 @@ class Service:
         if expected_vid is not None:
             _check_vid(expected_vid)
         if expected_vuid is not None and not is_uuid4(expected_vuid):
-            # v4 的交接调用把双标识视作一组版本前提，任一不符均报告版本冲突。
-            if operation == "handoff" and expected_vid is not None:
-                raise HubError("VERSION_CONFLICT", "交接版本标识不匹配，expected_vuid 必须是 UUID4")
             invalid("expected_vuid 必须是 UUID4")
         continuing = expected_vid is not None or expected_vuid is not None
         if operation != "supersede":
@@ -241,13 +233,6 @@ class Service:
             rev, mid = 1, uuid.uuid4().hex
             if importance is None and operation == "handoff":
                 importance = 0.5
-            inserted = conn.execute("""
-                INSERT INTO memory(mid,scope,kind,slot,created_at,archived_at,visibility,pinned,
-                                   meta_updated_at,meta_device) VALUES(?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(scope,kind,slot) WHERE archived_at IS NULL DO NOTHING
-            """, (mid, scope, kind, slot, created, archived_at, visibility, pinned, created, self.device_id))
-            if not inserted.rowcount:
-                raise HubError("SLOT_CONFLICT", "槽位已占用，请按当前 vid 续写")
         if not isinstance(reason, str):
             invalid("reason 必须为文本")
         version = dict(mid=mid, rev=rev, supersedes=expected_vid, title=line(title, "title", 512),
@@ -255,6 +240,19 @@ class Service:
                        importance=weight(importance), actor=line(actor, "actor"), reason=reason,
                        created_at=created, expires_at=expiration(expires_at), vuid=str(uuid.uuid4()),
                        parent_vuid=parent_vuid, origin_device=self.device_id)
+        if rev == 1:
+            if check_duplicates:
+                candidates = find_near_duplicates(conn, scope, kind, version["title"], version["body"])
+                if candidates:
+                    return dict(status="near_duplicate", scope=scope, kind=kind, candidates=candidates,
+                                hint="请核对已有记忆，确认新增可用 force=true 重试。")
+            inserted = conn.execute("""
+                INSERT INTO memory(mid,scope,kind,slot,created_at,archived_at,visibility,pinned,
+                                   meta_updated_at,meta_device) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(scope,kind,slot) WHERE archived_at IS NULL DO NOTHING
+            """, (mid, scope, kind, slot, created, archived_at, visibility, pinned, created, self.device_id))
+            if not inserted.rowcount:
+                raise HubError("SLOT_CONFLICT", "槽位已占用，请按当前 vid 续写")
         vid = conn.execute("""
             INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,
                                 actor,reason,created_at,expires_at,vuid,parent_vuid,origin_device)
@@ -324,17 +322,20 @@ class Service:
 
     def import_jsonl(self, path):
         """整批提交。仅接收内容和治理字段，源库的标识和父链不参与本库写入。"""
+        from .cloud import _aliases
         from .sync import Sync
 
         path = project_path(Path(path))
         mids, collisions = [], []
         with path.open("rb") as stream, self.db.write() as conn:
+            aliases = _aliases(conn)
             for number, raw in enumerate(stream, 1):
                 try:
                     item = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
                     if not isinstance(item, dict):
                         invalid("需要 JSON 对象")
-                    params = dict(scope=item["scope"], kind=item["kind"], slot=item.get("slot"),
+                    scope = line(item["scope"], "scope")
+                    params = dict(scope=aliases.get(scope, scope), kind=item["kind"], slot=item.get("slot"),
                                   title=item["title"], body=item["body"], tags=item.get("tags"),
                                   importance=item.get("importance", 0.5), actor=item.get("actor", "user"),
                                   reason=item.get("reason", ""), expires_at=item.get("expires_at"),
@@ -365,12 +366,12 @@ class Service:
 
     def recall(self, scope=None, query="", *, workspace_path=None, **options):
         from .search import recall
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
             resolution = self._scope(conn, scope, workspace_path)
             return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution), **options)
 
     def browse(self, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
-               include_expired=False, include_archived=False, reference_time=None, strict=False):
+               include_expired=False, include_archived=False, reference_time=None, strict=True):
         from .search import browse
         with (self.db.read_strict() if strict else self.db.read()) as conn:
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
@@ -432,6 +433,7 @@ class Service:
             if scope is None and workspace_path is None:
                 return result
             resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+            resolution.pop("binding_basis", None)
             name = resolution["scope"]
             counts = dict.fromkeys(KINDS, 0)
             slots, handoffs = [], []
@@ -464,6 +466,18 @@ class Service:
             if source in aliases or (target in aliases and not is_reserved_scope(target)):
                 invalid("请使用合并后的规范作用域名称")
             count = conn.execute("SELECT count(*) FROM memory WHERE scope=?", (source,)).fetchone()[0]
+            if conn.execute("""
+                    SELECT 1 FROM sync_conflict WHERE resolved_at IS NULL AND (
+                        entity_key=:scope OR (CASE WHEN json_valid(entity_key)
+                            THEN json_extract(entity_key,'$[0]') END)=:scope
+                        OR json_extract(local_json,'$.memory.scope')=:scope
+                        OR json_extract(remote_json,'$.memory.scope')=:scope)
+                    LIMIT 1""", {"scope": source}).fetchone():
+                error = HubError("CONFLICT_PENDING", "存在涉及该作用域的未决同步冲突，请先处理冲突")
+                if not dry_run:
+                    raise error
+                return dict(dry_run=True, source_scope=source, target_scope=target,
+                            move_count=count, conflicts=[error.as_dict()["error"]], can_merge=False)
             if not count and not conn.execute("SELECT 1 FROM scope_meta WHERE scope=?", (source,)).fetchone():
                 state = self.local_state.read_readonly()
                 if source not in state["path_to_scope"].values() and source not in state["dir_hints"]:
@@ -507,7 +521,7 @@ class Service:
                 for row in conn.execute("SELECT aliases_json FROM scope_meta WHERE scope IN (?,?)",
                                         (source, target)):
                     names.update(json.loads(row[0]))
-                names.discard(target)
+                names = {name for name in names if name != target and not is_reserved_scope(name)}
                 conn.execute("DELETE FROM scope_meta WHERE scope=?", (source,))
                 conn.execute("""
                     INSERT INTO scope_meta(scope,aliases_json,updated_at,updated_device) VALUES(?,?,?,?)
@@ -531,7 +545,7 @@ class Service:
             invalid("同步条数须在 1..100000")
         if workspace_path is None:
             return Sync(self).run(check=check, limit=limit, mid=mid)
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
             row = conn.execute("SELECT scope FROM memory WHERE mid=?", (mid,)).fetchone() if mid else None
             resolution = self._scope(conn, row["scope"] if row else None, workspace_path)
         report = Sync(self).run(check=check, limit=limit, mid=mid)
@@ -544,7 +558,7 @@ class Service:
         return Sync(self).resolve(conflict_id, use, expected_vid=expected_vid)
 
     def conflicts(self):
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
             return {"items": [dict(r) for r in conn.execute(
                 "SELECT * FROM md_conflict WHERE resolved_at IS NULL ORDER BY id")]}
 
@@ -561,7 +575,7 @@ class Service:
 
     def verify(self):
         from .search import index_differences
-        with self.db.read() as conn:
+        with self.db.read_strict() as conn:
             checks = [row[0] for row in conn.execute("PRAGMA integrity_check")]
             fk = [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")]
             current = {r[0] for r in conn.execute("SELECT vid FROM current_version")}

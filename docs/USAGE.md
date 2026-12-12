@@ -13,7 +13,9 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 `init` 可重复执行。命令默认以 `hub.py` 所在目录为根，可在子命令前加 `--root <项目内目录>`。无选项的 `config generate` 固定按原始定义生成 [antigravity.json](../integrations/antigravity.json) 和 [codex.toml](../integrations/codex.toml)，忽略平台偏好。此时 `--root` 仅改变导出位置，生成的命令仍指向默认库。**隔离实例请使用管理台或指定平台导出**，片段会显式带上数据根目录。
 
-**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** 旧版没有架构守卫，继续写入会触发 SQL 错误。运行 `init` 时，v1/v2 会先升至 v3，再通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak` 后升级到 v4。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的 MemHub MCP。v4 及以后常驻进程遇到架构升级时会拒写并返回 `SCHEMA_MISMATCH`，请核对版本并重启。
+**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** v3 没有架构守卫，继续写入会触发 SQL 错误。运行 `init` 时，v1/v2 会先升至 v3，再通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak` 后升级到 v4。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的 MemHub MCP。
+
+自 v4 起，常驻进程检测到架构版本不匹配时会拒绝写入并返回 `SCHEMA_MISMATCH`。遇到此提示，请核对客户端版本并重启对应的 MemHub MCP 进程。
 
 ### 平台接入
 

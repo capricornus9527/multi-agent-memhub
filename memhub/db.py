@@ -1,5 +1,5 @@
 """WAL 写者的整个连接生命周期必须位于同一互斥区内。"""
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 import logging
 import msvcrt
@@ -244,13 +244,23 @@ class Database:
             except FileNotFoundError:
                 return False
 
-        before = self.path.stat()
         if has_frames():
-            if not self.path.with_name(self.path.name + "-shm").exists():
-                raise HubError("DB_BUSY", "WAL 尚未就绪，请稍后重试")
-            with self.read() as conn:
-                yield conn
-            return
+            # Windows 上用只读句柄固定两个边车，直到 SQLite 首次读页并取得读快照。
+            with ExitStack() as pins:
+                try:
+                    pins.enter_context(wal.open("rb"))
+                    pins.enter_context(self.path.with_name(self.path.name + "-shm").open("rb"))
+                except FileNotFoundError:
+                    if has_frames():
+                        raise HubError("DB_BUSY", "WAL 尚未就绪，请稍后重试") from None
+                    # 最后一个连接刚完成回写并清理了边车，重新取得主文件基线。
+                else:
+                    with self.read() as conn:
+                        conn.execute("PRAGMA schema_version").fetchone()
+                        pins.close()
+                        yield conn
+                    return
+        before = self.path.stat()
         uri = self.path.as_uri() + "?mode=ro"
         with _busy_errors(), closing(sqlite3.connect(uri, uri=True, autocommit=True,
                                                     factory=_immutable_connection)) as conn:

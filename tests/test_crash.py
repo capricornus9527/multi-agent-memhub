@@ -19,7 +19,6 @@ POINTS = ("inserted", "indexed", "committed", "temp_written", "replaced", "race"
 
 def _victim(root, mid, point):
     hub = Service(root)
-    path = next((root / "views").glob("*/*/*.md"))
     operation, _, point = point.rpartition(":")
 
     def on_fault(stage):
@@ -31,13 +30,17 @@ def _victim(root, mid, point):
                 print("missed", os.getpid())
             return
         if point == "race" and stage == "before_replace":
+            path = next((root / "views").glob("*/*/*.md"))
             path.write_bytes(path.read_bytes().replace(b"initial", "人工抢存".encode()))
         if stage == point or (point == "race" and stage == "replaced"):
             print(stage, os.getpid())
             input()
 
     models.fault_hook = on_fault
-    if operation == "recover":
+    if point == "pull_db":
+        from memhub.cloud import Cloud
+        Cloud(hub).pull(mid)
+    elif operation == "recover":
         hub.sync()
     elif operation.startswith("resolve-"):
         hub.resolve(hub.conflicts()["items"][0]["id"], operation.removeprefix("resolve-"))

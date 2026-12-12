@@ -15,6 +15,7 @@ from memhub.models import HubError, compact, now
 from memhub.service import Service
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 from tests.test_cloud import view
+from tests.test_crash import kill_at
 
 
 class RecoveryTests(HubCase):
@@ -63,6 +64,73 @@ class RecoveryTests(HubCase):
         self.assertTrue(fresh.pull(resolved["snapshot_id"])["has_open_conflicts"])
         updated, = fresh.conflicts()["items"]
         self.assertNotEqual(updated["fingerprint"], conflict["fingerprint"])
+
+    def test_included_ancestors_preserve_pending_merge_and_unsaved_file(self):
+        item = self.hub.record("项目", "fact", "标题", "初稿")
+        base = self.a.push()["snapshot_id"]
+        self.b.pull(base)
+        self.b.hub.supersede(item["mid"], item["vid"], body="本机")
+        self.hub.supersede(item["mid"], item["vid"], body="远端")
+        remote = self.a.push()["snapshot_id"]
+        self.b.pull(remote)
+        conflict, = self.b.conflicts()["items"]
+        self.b.resolve(conflict["id"], "merged", body="已裁决")
+        pending = self.b.status()
+        for sid in (remote, base, pending["base_snapshot_id"]):
+            result = self.b.pull(sid)
+            self.assertTrue(result.get("already_included"))
+            self.assertFalse(result["merged"])
+            self.assertEqual(self.b.status(), pending)
+        self.b.push()
+        self.b.hub.record("项目", "fact", "后续", "尚未备份", sync=False)
+        path = view(self.b.hub, item["mid"])
+        path.write_bytes(path.read_bytes().replace("已裁决".encode(), b"manual"))
+        before = self.b.status()
+        self.assertTrue(self.b.pull(remote)["already_included"])
+        self.assertEqual(self.b.status(), before)
+        self.assertIn(b"manual", path.read_bytes())
+
+    def test_reverse_pull_replays_winning_forks_without_losing_governance(self):
+        items = {name: self.hub.record("工程", "fact", name, "起点")
+                 for name in ("keep_remote", "keep_local", "merged", "archive_both")}
+        self.a.push()
+        self.b.pull()
+        for item in items.values():
+            self.hub.supersede(item["mid"], item["vid"], body="远端")
+            self.b.hub.supersede(item["mid"], item["vid"], body="本地")
+        old = self.b.push()
+        self.a.push()
+        self.b.pull()
+        for row in self.b.conflicts()["items"]:
+            name = row["current"]["title"]
+            self.b.resolve(row["id"], name, body="已合并" if name == "merged" else None)
+        mid = items["merged"]["mid"]
+        tip = self.b.hub.timeline(mid=mid)["items"][0]
+        self.b.hub.supersede(mid, tip["vid"], body="胜方续写")
+        self.b.hub.set_visibility(mid, "private")
+        self.b.push()
+        stale = Cloud(Service(self.root / "旧分支"))
+        stale.config(self.directory)
+        stale.pull(old["snapshot_id"])
+        stale.hub.set_pinned(mid, True)
+        stale.hub.record("独有", "fact", "独有", "保留")
+        retry = stale.push()
+
+        def history():
+            return {name: [(r["vuid"], r["body"], r["visibility"], r["pinned"], r["archived_at"])
+                           for r in self.b.hub.timeline(mid=item["mid"])["items"]]
+                    for name, item in items.items()}
+
+        expected = history()
+        result = self.b.pull(retry["snapshot_id"])
+        self.assertTrue(result["merged"])
+        self.assertFalse(result["has_open_conflicts"])
+        self.assertEqual(history(), expected)
+        self.assertEqual(self.b.hub.recall("工程", "胜方续写")["items"][0]["mid"], mid)
+        self.assertEqual(self.b.hub.recall("独有")["items"][0]["body"], "保留")
+        self.assertTrue(self.b.hub.verify()["ok"])
+        with self.b.db.write() as conn, self.assertRaisesRegex(sqlite3.IntegrityError, "immutable"):
+            conn.execute("DELETE FROM version WHERE mid=?", (mid,))
 
     def test_merged_aliases_normalize_chain(self):
         self.a.push()
@@ -186,6 +254,37 @@ class RecoveryTests(HubCase):
                 self.assertFalse(restored.status()["dirty"])
                 self.assertIn(action, platforms._read(restored.hub.root))
                 self.assertEqual(restored.hub.verify()["change_seq"], snap["change_seq"])
+
+    def test_killed_pull_preserves_new_registry_on_replace_and_delete(self):
+        self.hub.record("项目", "fact", "标题", "远端")
+        for incoming in (None, dict(id="upstream", name="云端配置")):
+            with self.subTest(incoming=incoming):
+                peer = Cloud(Service(self.root / ("replace" if incoming else "delete")))
+                peer.config(self.directory)
+                if incoming:
+                    platforms.save_platform(dict(id="mine", name="原配置"), root=self.root)
+                    peer.pull(self.a.push()["snapshot_id"])
+                    platforms.save_platform(incoming, root=self.root)
+                snap = self.a.push()
+                kill_at(peer.hub.root, peer.hub, snap["snapshot_id"], "pull_db")
+                platforms.save_platform(dict(id="mine", name="崩溃后编辑"), root=peer.hub.root)
+                path = peer.hub.root / "integrations/platforms.json"
+                mine = path.read_bytes()
+                restored = Cloud(Service(peer.hub.root))
+                self.assertTrue(restored.status()["pending_pull"])
+                restored.auto_push(idle_seconds=0)
+                self.assertEqual(path.read_bytes(), mine)
+                state = restored.status()
+                self.assertFalse(state["pending_pull"])
+                self.assertTrue(state["dirty"])
+                self.assertEqual(state["base_snapshot_id"], snap["snapshot_id"])
+                copies = list(restored.backups.glob("platforms.recovery.*.json"))
+                if incoming:
+                    copy, = copies
+                    self.assertEqual(copy.read_bytes(), (self.root / "integrations/platforms.json").read_bytes())
+                else:
+                    self.assertFalse(copies)
+                self.assertEqual(restored.push()["platforms_sha256"], sha256(mine).hexdigest())
 
     def test_pull_state_write_failure_survives_concurrent_change(self):
         self.hub.record("项目", "fact", "新库", "远端")

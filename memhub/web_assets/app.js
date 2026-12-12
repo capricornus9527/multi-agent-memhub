@@ -454,7 +454,7 @@ async function read(item, jump = false) {
   try {
     const {items} = await api('/api/memories/' + selected + '/timeline');
     if (id !== readerId) return;
-    if (items[0].vid !== item.vid) {
+    if (items[0].vid !== item.vid || items[0].vuid !== item.vuid) {
       history.append(el('p', 'warning', '这条记忆已更新，刷新后可查看最新内容。'));
     }
     for (const [index, version] of items.entries()) {
