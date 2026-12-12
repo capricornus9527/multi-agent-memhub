@@ -1,13 +1,47 @@
-"""仅本机使用的设备身份与同步水位。持有状态锁期间不访问数据库或视图。"""
+"""仅本机使用的设备身份、同步水位和资料来源。持有状态锁期间不访问数据库或视图。"""
 import json
 import os
 from pathlib import Path
+import re
+from urllib.parse import parse_qsl, urlsplit
 import uuid
 
 from .config import project_path
 from .db import file_lock
 from .models import HubError, compact, invalid, is_uuid4, line
 from .scope import find_memhub_config, is_reserved_scope, normalize_workspace_path
+
+SOURCE_TYPES = ("jupyter", "zotero", "project_docs", "office_folder")
+
+
+def valid_zotero_url(url):
+    # 不接受隐式端口、用户信息、片段、反斜杠或会被 URL 解析器忽略的控制字符。
+    match = isinstance(url, str) and re.fullmatch(
+        r"http://(?:127\.0\.0\.1|localhost):([0-9]{1,5})/[^\\#\s\x00-\x1f\x7f]*", url)
+    if not match or not 0 < int(match[1]) <= 65535:
+        return False
+    private = {"key", "apikey", "zoteroapikey", "token", "accesstoken", "authorization", "password"}
+    return not any(re.sub(r"[-_]", "", k.casefold()) in private
+                   for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+
+def _valid_sources(sources):
+    if not isinstance(sources, list):
+        return False
+    ids = set()
+    for item in sources:
+        if (not isinstance(item, dict) or not is_uuid4(item.get("id")) or item["id"] in ids
+                or item.get("source_type") not in SOURCE_TYPES or not isinstance(item.get("label"), str)):
+            return False
+        ids.add(item["id"])
+        path, url = item.get("path"), item.get("api_url")
+        if url is not None:
+            if path is not None or item["source_type"] != "zotero" or not valid_zotero_url(url):
+                return False
+        elif (not isinstance(path, str) or "\0" in path or not Path(path).is_absolute()
+              or Path(path).name.casefold() == "zotero.sqlite"):
+            return False
+    return True
 
 
 def _defaults():
@@ -41,7 +75,7 @@ class LocalState:
                 or not isinstance(hints, dict)
                 or not all(isinstance(s, str) and isinstance(paths, list)
                            and all(isinstance(p, str) for p in paths) for s, paths in hints.items())
-                or not isinstance(saved.get("catalog_sources", []), list)):
+                or not _valid_sources(saved.get("catalog_sources", []))):
             raise HubError("INVALID_STATE", "本机映射或目录来源格式无效，已保留原文件")
         return saved
 
@@ -97,7 +131,10 @@ class LocalState:
             invalid("未知的本机状态字段或试图修改设备标识")
         return self._update(changes)
 
-    def _update(self, changes, edit=None):
+    def edit_catalog_sources(self, edit):
+        return self._update({}, edit_sources=edit)["catalog_sources"]
+
+    def _update(self, changes, edit=None, *, edit_sources=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock):
             saved = self._load()
@@ -109,6 +146,10 @@ class LocalState:
                 state["dir_hints"] = {s: list(paths) for s, paths in state["dir_hints"].items()}
                 if edit(state["path_to_scope"], state["dir_hints"]) is False:
                     return state
+            if edit_sources:
+                state["catalog_sources"] = edit_sources(list(state["catalog_sources"]))
+            if not _valid_sources(state["catalog_sources"]):
+                invalid("目录来源格式无效")
             if state != saved:
                 temp = self.path.with_name(f".local_state.{uuid.uuid4().hex}.tmp")
                 try:

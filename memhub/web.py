@@ -16,8 +16,10 @@ from time import monotonic
 from urllib.parse import parse_qsl
 
 from . import launcher, platforms
+from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors
 from .db import SCHEMA_VERSION
+from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .markdown import relative_path
 from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
 from .sync import parse_conflict_snapshot
@@ -46,6 +48,12 @@ _READ_PARAMS = {
     "user_card": set(),
     "portfolio": {"scope"},
     "distill": {"scope", "limit"},
+}
+_LOCAL_PARAMS = {
+    "catalog_sources": set(),
+    "catalog_search": {"q", "source_type", "source_id", "limit"},
+    "inbox_scan": set(),
+    "inbox_history": {"limit"},
 }
 
 
@@ -136,6 +144,27 @@ def _read_pack(hub, route, args):
     if "playbook" in args:
         args["playbooks"] = args.pop("playbook")
     return hub.context_pack(**args)
+
+
+def _read_local(server, route, args):
+    if args.keys() - _LOCAL_PARAMS[route]:
+        invalid("未知的查询参数")
+    if "limit" in args:
+        if not re.fullmatch("[0-9]{1,3}", args["limit"]):
+            invalid("limit 必须是 1..500 的整数")
+        args["limit"] = int(args["limit"])
+    root = server.hub.root
+    if route == "catalog_sources":
+        return Catalog(root).list_sources()
+    if route == "catalog_search":
+        return Catalog(root).search(args.pop("q", ""), **args)
+    if route == "inbox_history":
+        return inbox_history(root, **args)
+    data = scan_desktop_inbox(root, desktop_dir=server.desktop_dir)
+    # 保留原始整数给 API 客户端。浏览器用十进制文本回传，避免纳秒值经 Number 舍入。
+    for item in data["items"]:
+        item["mtime_ns_text"] = str(item["mtime_ns"])
+    return data
 
 
 def _timeline(hub, mid):
@@ -304,6 +333,37 @@ def _markdown_path(hub, mid):
 
 def _write(server, route, key, body):
     hub = server.hub
+    if route == "catalog_sources":
+        if body.keys() - {"path", "api_url", "label"} != {"source_type"}:
+            invalid("须指定来源类型、路径或本机 API 地址，可选 label")
+        return Catalog(hub.root).add_source(**body)
+    if route in ("catalog_remove", "catalog_scan"):
+        catalog = Catalog(hub.root, http_opener=server.catalog_http_opener)
+        if route == "catalog_remove":
+            if body or not is_uuid4(key):
+                invalid("须指定有效的来源 ID，不接受额外参数")
+            return catalog.remove_source(key)
+        if body.keys() - {"source_id", "rebuild"}:
+            invalid("扫描仅接受 source_id 与 rebuild")
+        return catalog.scan(**body)
+    if route == "inbox_apply":
+        if set(body) != {"moves"} or not isinstance(body["moves"], list):
+            invalid("须提供 moves 移动确认列表")
+        moves = body["moves"]
+        for move in moves:
+            if not isinstance(move, dict) or "desktop_dir" in move:
+                invalid("移动条目须为对象，不能指定 desktop_dir")
+            if move.get("confirmed") is True:
+                confirmed_digest(move, required=True)
+            stamp = move.get("expected_mtime_ns")
+            if isinstance(stamp, str) and re.fullmatch("-?[0-9]{1,20}", stamp):
+                move["expected_mtime_ns"] = int(stamp)
+        return apply_inbox_moves(hub.root, moves, desktop_dir=server.desktop_dir)
+    if route == "inbox_undo":
+        if body.keys() - {"on_conflict"} != {"batch_id"}:
+            invalid("须指定 batch_id，可选 on_conflict")
+        return undo_inbox_batch(hub.root, body["batch_id"], desktop_dir=server.desktop_dir,
+                                on_conflict=body.get("on_conflict", "error"))
     if route == "import_apply":
         return hub.apply_import(body)
     if route == "promote":
@@ -373,9 +433,12 @@ def _write(server, route, key, body):
 
 
 class _Server(ThreadingHTTPServer):
-    def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None):
+    def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None,
+                 desktop_dir=None, catalog_http_opener=None):
         super().__init__(("127.0.0.1", port), _Handler)
         self.hub = hub
+        self.desktop_dir = desktop_dir
+        self.catalog_http_opener = catalog_http_opener
         self.md_opener = md_opener if md_opener is not None else lambda path: os.startfile(str(path))
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.token = self.launch_token = secrets.token_urlsafe(32)
@@ -455,6 +518,13 @@ _ROUTES = {
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
     "/api/memories": ("memories", "GET"),
+    "/api/catalog/sources": ("catalog_sources", "GET, POST"),
+    "/api/catalog/search": ("catalog_search", "GET"),
+    "/api/catalog/scan": ("catalog_scan", "POST"),
+    "/api/inbox/scan": ("inbox_scan", "GET"),
+    "/api/inbox/history": ("inbox_history", "GET"),
+    "/api/inbox/apply": ("inbox_apply", "POST"),
+    "/api/inbox/undo": ("inbox_undo", "POST"),
     "/api/wakeup": ("wakeup", "GET"),
     "/api/context-pack": ("context_pack", "GET"),
     "/api/user-card": ("user_card", "GET"),
@@ -475,6 +545,7 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/catalog/sources/([^/]+)", "catalog_remove", "DELETE"),
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
     (r"/api/memories/([^/]+)/promote", "promote", "POST"),
@@ -578,11 +649,11 @@ class _Handler(BaseHTTPRequestHandler):
         types = self.headers.get_all("Content-Type", [])
         if len(types) > 1:
             invalid("Content-Type 不能重复")
-        if not size and not types and route == "open-md":
+        if not size and not types and route in ("open-md", "catalog_remove"):
             return {}
         if not types or self.headers.get_content_type() != "application/json":
             raise HubError("UNSUPPORTED_MEDIA_TYPE", "仅接受 application/json")
-        if not size and route in ("reset", "delete", "export", "open-md"):
+        if not size and route in ("reset", "delete", "export", "open-md", "catalog_remove"):
             return {}
         raw = self.rfile.read(size)
         if len(raw) != size:
@@ -637,6 +708,8 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _overview(server)
             elif route == "memories":
                 data = _memories(hub, args)
+            elif route in _LOCAL_PARAMS:
+                data = _read_local(server, route, args)
             elif route in _READ_PARAMS:
                 data = _read_pack(hub, route, args)
             elif route == "timeline":
@@ -684,7 +757,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, (_ASSETS / key).read_bytes(), _TYPES[key])
             return
         self._authorize(writing)
-        if args and route != "memories" and route not in _READ_PARAMS:
+        if args and (writing or route != "memories" and route not in _READ_PARAMS and route not in _LOCAL_PARAMS):
             invalid("不支持额外查询参数")
         if route == "import_preview":
             body = self._body(route)
@@ -736,7 +809,8 @@ class _Handler(BaseHTTPRequestHandler):
             super().send_error(code, message, explain)
 
 
-def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None):
+def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None,
+                desktop_dir=None, catalog_http_opener=None):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
@@ -747,7 +821,8 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
             raise HubError("NOT_FOUND", "请先执行 init 初始化或升级数据库")
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
-    return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener)
+    return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
+                   desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener)
 
 
 def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,

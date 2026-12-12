@@ -97,6 +97,73 @@ Context Pack、个人说明书、履历素材包、待提纯包和空投简报�
 
 本机 HTTP 接口的 `POST /api/import/preview` 可接收 `{"text":"网页回复"}`，`POST /api/import/apply` 提交勾选的 `{"items":[...]}`。两者均校验同源、会话和 CSRF，请求体上限为 256 KiB，其余写接口保持 64 KiB。逐项入库有失败时 HTTP 状态和 `error` 对应首个失败项，`data.results` 仍列出每项结果，`data.applied` 给出已成功条数。
 
+## 本地资料总目录与桌面收件口
+
+Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，切到「本地资料目录」后可独立查资料。核心库 `data/hub.sqlite3` 与本机目录库 `data/catalog.sqlite3` 物理分开。白名单仅保存在 `data/local_state.json` 的 `catalog_sources` 中。索引、来源配置和桌面移动日志均不进入云盘快照，换机需重新授权来源并扫描。`memory_recall` 不返回目录条目或相关提示，MCP 仍为 7 个工具。
+
+### 管理白名单与检索
+
+1. 点「管理来源」，选择类型，填写已有目录或快照文件的绝对路径，也可填写本机 Zotero API URL。标签可选。只添加希望被检索的来源，扫描会跳过链接与重解析点。
+2. 点「增量扫描」。本地文件按修改时间和大小判断是否变化，未变的跳过，已删除文件的索引会清理。本机 API 每次重新请求。展开扫描提示可查看读取失败的路径和原因。
+3. 按标题、摘录或路径搜索，配合来源类型缩小范围。左侧最多显示 100 条，右侧可复制完整路径并查看摘录、修改时间、文件大小与扩展元数据。API 条目显示接口地址，没有本地文件大小或修改时间。
+4. 「重建目录」先清空对应索引再扫描，离线来源可能暂时没有结果。删除来源会移除白名单项和对应索引，保留原文件。**重建请用扫描命令或管理台按钮，直接删除目录库会丢失撤销日志。**
+
+| 来源类型 | 指定位置与读取范围 |
+| --- | --- |
+| Jupyter · `jupyter` | 笔记本目录。提取 `.ipynb` 的 Markdown 标题、摘要以及函数和类名，跳过输出、附件、内联 Base64 和 `.ipynb_checkpoints`。 |
+| Zotero · `zotero` | 本机只读 HTTP API、导出的 JSON / CSL-JSON 快照、已有 `zotero.sqlite.bak`，也可指定包含快照的目录。仅索引文献元数据和摘要。 |
+| 项目文档 · `project_docs` | 选择项目根目录。读取根下的 `README*` 及 `docs/` 下的 `.md`、`.txt`、`.rst`，提取标题和有长度限制的摘录。 |
+| 办公资料 · `office_folder` | 授权的办公资料夹。索引 PDF、Word、Excel、PPT、CSV、TXT 和 Markdown 等文件的路径和属性。对 DOCX、XLSX、PPTX 额外读取受限的 `docProps/core.xml` 元信息，不做正文全文检索。 |
+
+**Zotero 安全边界**　API 地址限 `http://127.0.0.1:端口/…` 或 `http://localhost:端口/…`，请填写不含凭证的文献列表接口。扫描只读取该 URL 返回的内容。无法使用 API 时可单独添加 JSON 快照或现有备份库。备份库以 `mode=ro&immutable=1` 打开。禁止指定活跃 `zotero.sqlite`，目录扫描也会跳过它，不打开、不复制。
+
+命令行用 `hub.py catalog`。下例路径和端口请按实际来源替换，`--path` 与 `--api-url` 二选一。
+
+```powershell
+& $py -B -u -X utf8 hub.py catalog add-source jupyter --path 'D:\资料\笔记' --label '课程笔记'
+& $py -B -u -X utf8 hub.py catalog add-source zotero --api-url 'http://127.0.0.1:23119/api/users/0/items'
+& $py -B -u -X utf8 hub.py catalog add-source project_docs --path 'D:\项目\示例'
+& $py -B -u -X utf8 hub.py catalog add-source office_folder --path 'D:\资料\办公'
+& $py -B -u -X utf8 hub.py catalog sources --json
+& $py -B -u -X utf8 hub.py catalog scan
+& $py -B -u -X utf8 hub.py catalog search '训练' --type jupyter --limit 20
+```
+
+从 `sources` 返回的 `id` 选择来源。`catalog scan --source-id <id> --rebuild` 只重建这一项，省略 `--source-id` 时扫描所有来源。`catalog search` 支持 `--source-id <id>`，省略关键词可直接浏览，`--limit` 默认 50。`catalog remove-source <id>` 移除指定来源。
+
+### 桌面收件口整理助手
+
+1. 在目录页点「桌面收件口整理」，核对锁定的 Windows 桌面路径。打开时和点击「扫描建议」时都只读扫描，所有文件默认未勾选。扫描只看桌面顶层的普通文件，跳过快捷方式、子目录、链接、隐藏和系统文件、`desktop.ini`、`~$` 临时文件与活跃 `zotero.sqlite`。
+2. 核对分类、占用提示和目标目录。默认建议第一个办公资料夹，未配置时建议桌面下的分类目录。**请填写已有的本机目录**，助手不会创建目录。目标不能是原桌面、G 盘、Git 内部目录，或与本项目 `data/`、`views/`、`.git/` 及配置的云盘目录重叠。占用文件请关闭相关程序后重新扫描。
+3. 逐项勾选，重名时可选「重命名保留」或「跳过」。点击「仅移动勾选文件」后再次核对源路径、大小、修改时间和 SHA256。重名不会覆盖原文件，跨盘复制校验通过才会删除源文件。逐项查看成功、跳过或失败的结果，单次请求超过 64 KiB 时请分批勾选。
+4. 在「最近移动记录 & 一键撤销」展开批次查看文件明细。点击「一键撤销」按逆序恢复仍处于已移动状态的文件。若文件内容已变或原位置被占用，会保留文件并报告失败。原位重名时可勾选「原位重名时改名恢复」再撤销。操作日志保存在 `data/catalog.sqlite3` 的 `inbox_move_log` 表中。
+
+命令行 `hub.py inbox` 提供只读扫描、历史查询和撤销。`history` 默认取最近 20 个批次，按文件列出 `batch_id`、源路径、目标路径和状态。历史批次数与目录检索的 `--limit` 均为 1～500。确认移动请使用管理台。撤销前将示例批次号替换为日志中的 `batch_id`，默认原位重名报错，需要改名恢复时追加 `--on-conflict rename`。
+
+```powershell
+& $py -B -u -X utf8 hub.py inbox scan --json
+& $py -B -u -X utf8 hub.py inbox history --limit 5 --json
+& $py -B -u -X utf8 hub.py inbox undo '<batch_id>'
+```
+
+### 本机 HTTP 接口
+
+四个只读接口在目录库尚未建立时不会创建数据库、锁或本机状态文件，也不打开核心库。写入沿用管理台的 Host、Origin、会话 Cookie 和 `X-MemHub-CSRF` 校验。请求体为 JSON，最多 64 KiB。
+
+| 请求 | 参数和结果 |
+| --- | --- |
+| `GET /api/catalog/sources` | `sources` 为本机来源白名单。 |
+| `POST /api/catalog/sources` | 提交 `source_type` 和 `path` 或 `api_url`，可选 `label`。返回新来源及其 `id`。 |
+| `DELETE /api/catalog/sources/<id>` | 删除来源和对应索引，正文可传 `{}`。 |
+| `POST /api/catalog/scan` | `{}` 增量扫描全部来源，可选 `source_id` 和布尔值 `rebuild`。返回 `indexed`、`skipped`、`removed` 和 `warnings`。 |
+| `GET /api/catalog/search` | 可选 `q`、`source_type`、`source_id` 和 `limit`，返回 `items`。 |
+| `GET /api/inbox/scan` | 返回锁定的 `desktop_dir` 和建议 `items`。浏览器应保留 `mtime_ns_text` 的十进制原文，避免纳秒时间损失精度。 |
+| `POST /api/inbox/apply` | `moves` 数组仅执行 `confirmed: true` 的项。每项提交 `src_path`、`dst_dir`、`expected_size`、`expected_mtime_ns`、`expected_sha256` 和 `on_conflict`（`rename` 或 `skip`）。时间可原样回传 `mtime_ns_text`。 |
+| `GET /api/inbox/history` | 可选 `limit`，返回逐文件日志 `items`，按 `batch_id` 分组查看。 |
+| `POST /api/inbox/undo` | 提交 `batch_id`，可选 `on_conflict`（默认 `error`，可选 `rename`）。 |
+
+移动和撤销始终使用服务端锁定的桌面。批次请求成功时仍需检查 `data.failed` 与 `data.items` 中每一项的 `status` 和 `error`。已成功的文件不会因后续项目失败而回滚。
+
 ## MCP 7 个工具
 
 每次调用都返回一个 `TextContent`，其 `text` 可直接解析为 JSON。参数错误、未知工具及业务失败统一标记 `is_error=true`，例如 `{"error":{"code":"VERSION_CONFLICT","message":"当前 vid 为 2，请先重读"}}`。连接使用官方 SDK 的 stdio 协商。启动时限量处理 16 条待同步记忆，后续写入自动同步对应记忆。人工编辑完成后显式调用同步。

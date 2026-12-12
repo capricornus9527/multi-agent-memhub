@@ -16,6 +16,22 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 在普通浏览器中使用 `web --open`，或用 `web` 打印启动地址，这两种模式按 Ctrl+C 停止。详细操作见[使用手册](docs/USAGE.md)。[设计说明](docs/DESIGN.md)记录版本链、检索计分、同步恢复、测试方法和实测数据。
 
+## Wave 4 本地资料总目录与桌面收件口
+
+在「记忆浏览」顶栏从「核心记忆」切到「本地资料目录」。先点「管理来源」添加白名单，再点「增量扫描」。可以按标题、摘录、路径和来源类型查找资料，选中条目查看完整路径与元信息。
+
+- **双层隔离**。核心记忆在 `data/hub.sqlite3`，本机索引和移动日志在 `data/catalog.sqlite3`。目录条目不进入核心记忆或云盘快照，`memory_recall` 不返回目录条目或提示，MCP 保持 7 个工具。
+- **四类来源**。支持 Jupyter 笔记本、Zotero、项目 README 与 docs、授权办公资料夹。Zotero 仅读本机 API、JSON 快照或 `zotero.sqlite.bak`，不打开或复制活跃的 `zotero.sqlite`。
+- **桌面收件口整理助手**。打开「桌面收件口整理」只生成建议。核对目标目录和重名策略后，点击「仅移动勾选文件」。可按批次查看逐项结果并一键撤销。重建目录保留移动日志。
+
+`hub.py catalog` 用于管理来源、扫描与检索。`hub.py inbox` 可扫描、查历史和按批次撤销，确认移动在管理台完成。详见[本地资料总目录与桌面收件口](docs/USAGE.md#本地资料总目录与桌面收件口)。
+
+```powershell
+& $py -B -u -X utf8 hub.py catalog sources
+& $py -B -u -X utf8 hub.py catalog search '数据来源' --type jupyter
+& $py -B -u -X utf8 hub.py inbox history --limit 5
+```
+
 ## Wave 3 项目唤醒与 5 秒接力
 
 在「记忆浏览」顶部点击「手头在忙什么」里的交接条目，或选择作用域后展开「30 秒项目唤醒卡」。先看置顶硬红线，再看交接、近期决策、避坑和成果摘要。
@@ -59,7 +75,8 @@ MCP 共 7 个工具。先用 `memory_meta` 和 `memory_recall` 查上下文，�
 | `hub.py`、`memhub/` | CLI、领域服务、数据库与同步、检索、Web、MCP |
 | `integrations/` | Antigravity、Codex、预留或自定义平台的接入片段及可选的 `platforms.json` |
 | `data/hub.sqlite3` | 本机权威数据，含不可变历史、幂等结果、同步状态与冲突 |
-| `data/local_state.json` | 本机设备标识、云盘目录与同步水位，换机时不要复制 |
+| `data/catalog.sqlite3` | 本机资料索引与桌面移动日志，索引可重建，删除库会丢失撤销记录 |
+| `data/local_state.json` | 本机设备标识、云盘目录、同步水位与来源白名单，换机时不要复制 |
 | `views/` | 可编辑记忆与自动生成的只读 `INDEX.md` |
 | `tests/` | 标注语料、自动化测试、独立重压脚本 |
 

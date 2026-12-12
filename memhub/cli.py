@@ -9,6 +9,7 @@ import sys
 
 from .config import ROOT, generate, project_path
 from .context_pack import PRESETS
+from .local_state import SOURCE_TYPES
 from .models import HubError, KINDS, compact
 from .service import Service
 
@@ -136,29 +137,56 @@ def parser(json_errors=False):
     p.add_argument("action", choices=["list", "resolve"])
     p.add_argument("id", type=int, nargs="?")
     p.add_argument("--use", choices=["db", "file"])
-    cloud = command("cloud", "云盘快照与双机同步").add_subparsers(dest="operation", required=True)
 
-    def cloud_command(parent, name):
-        sub = parent.add_parser(name)
+    def subcommand(parent, name, **options):
+        sub = parent.add_parser(name, **options)
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return sub
 
+    catalog = command("catalog", "本机资料目录").add_subparsers(dest="operation", required=True)
+    subcommand(catalog, "sources", help="查看来源白名单")
+    p = subcommand(catalog, "add-source", help="添加本机资料来源")
+    p.add_argument("source_type", choices=SOURCE_TYPES)
+    location = p.add_mutually_exclusive_group(required=True)
+    location.add_argument("--path")
+    location.add_argument("--api-url")
+    p.add_argument("--label")
+    subcommand(catalog, "remove-source", help="移除来源并清除对应索引").add_argument("source_id")
+    p = subcommand(catalog, "scan", help="增量扫描或重建索引")
+    p.add_argument("--source-id")
+    p.add_argument("--rebuild", action="store_true")
+    p = subcommand(catalog, "search", help="按关键词或来源检索")
+    p.add_argument("query", nargs="?", default="")
+    p.add_argument("--type", "--source-type", dest="source_type", choices=SOURCE_TYPES)
+    p.add_argument("--source-id")
+    p.add_argument("--limit", type=int, default=50)
+
+    inbox = command("inbox", "桌面收件口").add_subparsers(dest="operation", required=True)
+    subcommand(inbox, "history", help="查看最近移动批次").add_argument("--limit", type=int, default=20)
+    scan = subcommand(inbox, "scan", help="只读生成归位建议")
+    undo = subcommand(inbox, "undo", help="按批次撤销移动")
+    undo.add_argument("batch_id")
+    undo.add_argument("--on-conflict", choices=("error", "rename"), default="error")
+    for p in (scan, undo):
+        p.add_argument("--desktop-dir", type=Path, help="仅用于 .test-* 隔离根内的模拟桌面")
+
+    cloud = command("cloud", "云盘快照与双机同步").add_subparsers(dest="operation", required=True)
     for name in ("config", "reconfig"):
-        paths = cloud_command(cloud, name).add_mutually_exclusive_group(required=True)
+        paths = subcommand(cloud, name).add_mutually_exclusive_group(required=True)
         paths.add_argument("cloud_dir", nargs="?", default=argparse.SUPPRESS)
         paths.add_argument("--cloud-dir", dest="cloud_dir", default=argparse.SUPPRESS)
-    cloud_command(cloud, "status")
-    cloud_command(cloud, "push")
-    cloud_command(cloud, "auto-push")
-    ids = cloud_command(cloud, "pull").add_mutually_exclusive_group()
+    subcommand(cloud, "status")
+    subcommand(cloud, "push")
+    subcommand(cloud, "auto-push")
+    ids = subcommand(cloud, "pull").add_mutually_exclusive_group()
     ids.add_argument("snapshot_id", nargs="?", default=argparse.SUPPRESS)
     ids.add_argument("--snapshot-id", default=argparse.SUPPRESS)
-    p = cloud_command(cloud, "schedule")
+    p = subcommand(cloud, "schedule")
     p.add_argument("action", choices=("install", "remove"), nargs="?", default="install")
     p.add_argument("--dry-run", action="store_true")
-    sub = cloud_command(cloud, "conflicts").add_subparsers(dest="action", required=True)
-    cloud_command(sub, "list")
-    p = cloud_command(sub, "resolve")
+    sub = subcommand(cloud, "conflicts").add_subparsers(dest="action", required=True)
+    subcommand(sub, "list")
+    p = subcommand(sub, "resolve")
     p.add_argument("conflict_id", type=int)
     p.add_argument("--expected-vuid", help="已复核的主链当前版本标识")
     p.add_argument("--resolution", "--use", required=True,
@@ -202,12 +230,28 @@ def dispatch(command, root, **params):
     if command == "launcher":
         from .launcher import create_shortcut
         return create_shortcut(root, **params)
-    readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search")
+    # 目录与收件口即使写入也只打开独立目录库。
+    readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox")
                 or command == "conflicts" and params["action"] == "list"
                 or command == "sync" and params["check"]
                 or command == "web" and not params.get("app")
                 or command == "merge_scope" and params["dry_run"])
     hub = Service(root, initialize=not readonly)
+    if command == "catalog":
+        from .catalog import Catalog
+        operation = params.pop("operation").replace("-", "_")
+        return getattr(Catalog(root), "list_sources" if operation == "sources" else operation)(**params)
+    if command == "inbox":
+        from .inbox import inbox_history, scan_desktop_inbox, undo_inbox_batch
+        operation = params.pop("operation")
+        desktop = params.get("desktop_dir")
+        parts = root.relative_to(ROOT).parts
+        isolated = parts and parts[0].startswith(".test-")
+        if operation != "history" and (isolated or desktop is not None):
+            if not isolated or desktop is None or not desktop.is_relative_to(root) or ".." in desktop.parts:
+                raise HubError("INVALID_ARGUMENT", "测试须显式指定隔离根内模拟桌面，日常使用锁定系统桌面")
+        return {"scan": scan_desktop_inbox, "history": inbox_history, "undo": undo_inbox_batch}[operation](
+            root, **params)
     if command == "note":
         if params["scope"] is None and params["workspace_path"] is None:
             params["scope"] = "global"

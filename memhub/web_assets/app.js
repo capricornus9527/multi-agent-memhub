@@ -117,6 +117,35 @@ $('modal').addEventListener('cancel', event => {
   if ($('cancel').disabled) event.preventDefault();
 });
 
+let catalogMode = false, catalogId = 0, scanId = 0, catalogTimer;
+
+function updateBrowseMode() {
+  const browsing = page === 'browse';
+  $('browseMode').hidden = !browsing;
+  $('showCore').setAttribute('aria-pressed', !catalogMode);
+  $('showCatalog').setAttribute('aria-pressed', catalogMode);
+  $('browse').hidden = !browsing || catalogMode;
+  $('catalog').hidden = !browsing || !catalogMode;
+  clearTimeout(timer);
+  clearTimeout(catalogTimer);
+  ++searchId;
+  ++readerId;
+  ++wakeId;
+  ++catalogId;
+  ++scanId;
+  $('scanReport').replaceChildren();
+}
+
+function switchBrowseMode(catalog) {
+  if (catalogMode === catalog) return;
+  catalogMode = catalog;
+  updateBrowseMode();
+  refresh();
+}
+
+$('showCore').onclick = () => switchBrowseMode(false);
+$('showCatalog').onclick = () => switchBrowseMode(true);
+
 function navigate(next) {
   page = next;
   $('heading').textContent = pages[next];
@@ -128,6 +157,7 @@ function navigate(next) {
     else link.removeAttribute('aria-current');
     $(link.dataset.page).hidden = !active;
   }
+  updateBrowseMode();
   window.scrollTo(0, 0);
   refresh();
 }
@@ -141,9 +171,11 @@ async function refresh() {
   const id = ++refreshId;
   $('refresh').disabled = true;
   try {
+    if (page === 'browse' && catalogMode) return await searchCatalog();
     const state = await api('/api/overview');
     if (id !== refreshId) return;
     overview = state;
+    $('showCatalog').disabled = false;
     $('stats').textContent = state.memories + ' 条记忆 · ' + state.versions + ' 个版本';
     $('online').classList.add('connected');
     const conflicts = state.conflicts + state.open_sync_conflicts;
@@ -623,6 +655,8 @@ function toolRequest(dialogId, channel = dialogId) {
 function invalidateTool(id) {
   toolRequests.delete(id);
   if (id === 'packDialog') toolRequests.delete('card');
+  if (id === 'sourcesDialog') toolRequests.delete('sourceList');
+  if (id === 'inboxDialog') toolRequests.delete('inboxHistory');
   if (id === 'feedbackDialog') {
     ++importId;
     $('distill').disabled = false;
@@ -633,7 +667,8 @@ function openTool(id) {
   // close 事件可能在快速重开后才送达。
   invalidateTool(id);
   const dialog = $(id);
-  dialog.querySelector('.tool-scope').textContent = $('scope').value ||
+  const scope = dialog.querySelector('.tool-scope');
+  if (scope) scope.textContent = $('scope').value ||
     (id === 'packDialog' ? '全部项目 · global 和工作流单独选择' : '全部作用域');
   dialog.showModal();
   dialog.scrollTop = 0;
@@ -922,6 +957,317 @@ async function applySelection(selected) {
     $('previewImport').disabled = $('importText').disabled = close.disabled = false;
   }
 }
+
+const sourceTypes = new Map();
+for (const entry of $('catalogType').options) {
+  if (entry.value) {
+    sourceTypes.set(entry.value, entry.textContent);
+    $('sourceType').add(entry.cloneNode(true));
+  }
+}
+
+function previewCatalog(item, tile, jump = false) {
+  for (const node of $('catalogList').children) node.setAttribute('aria-pressed', node === tile);
+  const panel = $('catalogPreview'), header = el('div', 'row wrap');
+  header.append(el('span', 'pill decision', sourceTypes.get(item.source_type)),
+    button('复制路径', () => copyText(item.path), 'plain push', 'copy'));
+  const fields = el('dl', 'catalog-fields');
+  const remote = item.source_type === 'zotero' && item.path.startsWith('http://');
+  const details = [
+    ['完整路径', item.path],
+    ['修改时间', remote ? '本机 API 未提供' : date(item.mtime_ns / 1e6, true)],
+    ['文件大小', remote ? '不适用' : item.file_size.toLocaleString('zh-CN') + ' 字节'],
+    ...Object.entries(item.metadata)
+  ];
+  for (const [name, value] of details) fields.append(el('dt', '', name), el('dd', '', value));
+  panel.replaceChildren(header, el('h2', '', item.title), fields, el('h3', 'drop', '摘录'),
+    el('p', 'body', item.summary || '暂无摘录'));
+  panel.scrollTop = 0;
+  if (jump && matchMedia('(max-width: 760px)').matches) panel.scrollIntoView();
+}
+
+async function searchCatalog() {
+  clearTimeout(catalogTimer);
+  if ($('catalog').hidden) return;
+  const id = ++catalogId, list = $('catalogList');
+  const params = new URLSearchParams({q: $('catalogQuery').value, limit: 100});
+  if ($('catalogType').value) params.set('source_type', $('catalogType').value);
+  $('catalogCount').textContent = '正在查询…';
+  try {
+    const {items} = await api('/api/catalog/search?' + params);
+    if (id !== catalogId) return;
+    $('catalogCount').textContent = '显示 ' + items.length + ' 条' + (items.length === 100 ? '（最多 100 条）' : '');
+    $('catalogEmpty').hidden = !!items.length;
+    $('catalogResults').hidden = !items.length;
+    $('catalogPreview').replaceChildren();
+    list.replaceChildren(...items.map(item => {
+      const tile = button('', () => previewCatalog(item, tile, true), 'tile');
+      tile.append(el('span', 'pill decision', sourceTypes.get(item.source_type)),
+        el('strong', 'ellipsis', item.title), el('span', 'excerpt', item.summary || item.path));
+      return tile;
+    }));
+    list.scrollTop = 0;
+    if (items.length) previewCatalog(items[0], list.firstElementChild);
+    return true;
+  } catch (error) {
+    if (id !== catalogId) return;
+    $('catalogResults').hidden = $('catalogEmpty').hidden = true;
+    $('catalogCount').textContent = '查询失败';
+    failure(error);
+  }
+}
+
+$('catalogQuery').oninput = () => {
+  ++catalogId;
+  clearTimeout(catalogTimer);
+  catalogTimer = setTimeout(searchCatalog, 250);
+};
+$('catalogType').onchange = searchCatalog;
+
+async function scanCatalog(rebuild) {
+  const id = ++scanId, status = $('scanReport');
+  $('scanCatalog').disabled = $('rebuildCatalog').disabled = $('manageSources').disabled = true;
+  report(status, rebuild ? '正在重建目录…' : '正在增量扫描…');
+  try {
+    const data = await api('/api/catalog/scan', {rebuild});
+    if (id !== scanId) return;
+    report(status, '已索引 ' + data.indexed + ' 条 · 跳过 ' + data.skipped + ' 个文件 · 清理 ' + data.removed + ' 个路径');
+    if (data.warnings.length) {
+      const warnings = el('details', 'warning');
+      warnings.append(el('summary', '', data.warnings.length + ' 条扫描提示'));
+      for (const text of data.warnings) warnings.append(el('p', '', text));
+      status.append(warnings);
+    }
+    searchCatalog();
+  } catch (error) {
+    if (id === scanId) report(status, error.message, true);
+  } finally {
+    $('scanCatalog').disabled = $('rebuildCatalog').disabled = $('manageSources').disabled = false;
+  }
+}
+
+$('scanCatalog').onclick = () => scanCatalog(false);
+$('rebuildCatalog').onclick = () => showDialog(
+  '重建本地资料目录',
+  '将清空并重新扫描白名单资料。离线来源的旧索引也会清除，移动日志会保留。继续重建？',
+  '确认重建',
+  () => scanCatalog(true)
+);
+
+function setToolBusy(dialog, controls, busy) {
+  $(controls).disabled = $(dialog).querySelector('[data-close]').disabled = busy;
+}
+
+async function loadSources(message = '') {
+  const current = toolRequest('sourcesDialog', 'sourceList'), list = $('sourceList');
+  report($('sourceStatus'), message);
+  list.replaceChildren(el('small', '', '正在读取白名单…'));
+  try {
+    const {sources} = await api('/api/catalog/sources');
+    if (!current()) return;
+    list.replaceChildren(...sources.map(source => {
+      const row = el('div', 'row'), info = el('div');
+      info.append(el('strong', '', source.label), el('span', 'tag', sourceTypes.get(source.source_type)),
+        el('p', 'hint', source.path || source.api_url));
+      row.append(info, button('删除', () => showDialog(
+        '删除目录来源',
+        '移除「' + source.label + '」及其目录条目？原始文件会保留。',
+        '确认删除',
+        () => saveSource({}, source.id)
+      ), 'danger push'));
+      return row;
+    }));
+    if (!sources.length) list.append(el('small', '', '还没有白名单来源。'));
+  } catch (error) {
+    if (current()) list.replaceChildren(el('p', 'error', error.message));
+  }
+}
+
+async function saveSource(body, id) {
+  const current = toolRequest('sourcesDialog');
+  setToolBusy('sourcesDialog', 'sourceControls', true);
+  try {
+    if (id) await api('/api/catalog/sources/' + encodeURIComponent(id), {}, 'DELETE');
+    else await api('/api/catalog/sources', body);
+  } catch (error) {
+    if (current()) report($('sourceStatus'), error.message, true);
+    return;
+  } finally {
+    if (current()) setToolBusy('sourcesDialog', 'sourceControls', false);
+  }
+  if (!current()) return;
+  if (!id) $('sourceForm').reset();
+  $('scanReport').replaceChildren();
+  searchCatalog();
+  loadSources(id ? '已移除来源和对应索引。' : '已添加。关闭弹窗后点「增量扫描」收录资料。');
+}
+
+$('manageSources').onclick = () => {
+  setToolBusy('sourcesDialog', 'sourceControls', false);
+  $('sourceForm').reset();
+  openTool('sourcesDialog');
+  loadSources();
+};
+$('sourceForm').onsubmit = event => {
+  event.preventDefault();
+  const location = $('sourceLocation').value.trim(), label = $('sourceLabel').value.trim();
+  const body = {source_type: $('sourceType').value};
+  if (/^https?:\/\//i.test(location)) body.api_url = location;
+  else body.path = location;
+  if (label) body.label = label;
+  saveSource(body);
+};
+
+function suggestion(item) {
+  const file = item.src_path.split(/[\\/]/).pop();
+  const row = el('div', 'inbox-row'), label = el('label', 'row');
+  const check = el('input'), destination = el('input'), policy = el('select');
+  check.type = 'checkbox';
+  check.disabled = !!(item.occupied || item.error || !item.sha256);
+  label.append(check, el('strong', '', file), el('span', 'tag', item.category));
+  row.append(label);
+  const hints = [item.occupied && '文件被占用', item.error, item.conflict && '建议目录内已重名', item.target_warning];
+  if (hints.some(Boolean)) row.append(el('small', 'danger', hints.filter(Boolean).join(' · ')));
+  destination.value = item.suggested_dst_dir;
+  destination.setAttribute('aria-label', file + ' 的目标目录');
+  destination.spellcheck = false;
+  policy.setAttribute('aria-label', file + ' 的重名策略');
+  policy.append(option('重命名保留', 'rename'), option('跳过', 'skip'));
+  const fields = el('div', 'row wrap');
+  fields.append(destination, policy);
+  row.append(fields);
+  return {
+    row, check, destination,
+    move: () => ({
+      confirmed: true, src_path: item.src_path, dst_dir: destination.value.trim(),
+      expected_size: item.file_size, expected_mtime_ns: item.mtime_ns_text,
+      expected_sha256: item.sha256, on_conflict: policy.value
+    })
+  };
+}
+
+function renderSuggestions(items) {
+  const rows = items.map(suggestion), apply = $('applyInbox');
+  $('inboxRows').replaceChildren(...rows.map(entry => entry.row));
+  if (!rows.length) $('inboxRows').append(el('small', '', '桌面没有待整理的文件。'));
+  const selected = () => rows.filter(entry => entry.check.checked && !entry.check.disabled);
+  function update() {
+    const checked = selected();
+    const missing = checked.some(entry => !entry.destination.value.trim());
+    apply.disabled = !checked.length || missing;
+    report($('inboxStatus'), missing ? '请补全目标目录。' : '已勾选 ' + checked.length + ' / ' + rows.length + ' 项', missing);
+  }
+  $('inboxRows').oninput = update;
+  update();
+  apply.onclick = () => {
+    const moves = selected().map(entry => entry.move());
+    if (moves.length && !apply.disabled) writeInbox('/api/inbox/apply', {moves});
+  };
+}
+
+function moveDetail(item) {
+  const status = {pending: '移动待核对', moved: '已移动', skipped: '已跳过', failed: '移动失败',
+    undoing: '撤销待核对', undone: '已撤销'};
+  const line = el('div', 'move-detail');
+  const path = item.status === 'undone' || (item.status === 'undoing' && item.restored_path)
+    ? item.dst_path + ' → ' + item.restored_path : item.src_path + ' → ' + item.dst_path;
+  line.append(el('span', 'tag', item.status === 'moved' && item.error ? '撤销失败' : status[item.status]), path);
+  if (item.error) line.append(el('p', 'danger', item.error));
+  return line;
+}
+
+function renderBatch(batchId, items) {
+  const batch = el('div', 'move-batch'), details = el('details');
+  const moved = items.filter(item => item.status === 'moved').length;
+  const undone = items.filter(item => item.status === 'undone').length;
+  const summary = date(items[0].created_at, true) + ' · ' + items.length + ' 项 · 已移动 ' + moved + ' · 已撤销 ' + undone;
+  details.append(el('summary', '', summary), el('small', '', '批次 ' + batchId), ...items.map(moveDetail));
+  batch.append(details);
+  if (moved || items.some(item => item.status === 'pending' || item.status === 'undoing')) {
+    const actions = el('div', 'row wrap end'), label = el('label'), rename = el('input');
+    rename.type = 'checkbox';
+    label.append(rename, ' 原位重名时改名恢复');
+    actions.append(label, button('一键撤销', () => writeInbox('/api/inbox/undo', {
+      batch_id: batchId, on_conflict: rename.checked ? 'rename' : 'error'
+    }), '', 'history'));
+    batch.append(actions);
+  }
+  return batch;
+}
+
+async function loadInboxHistory() {
+  const current = toolRequest('inboxDialog', 'inboxHistory'), history = $('inboxHistory');
+  history.replaceChildren(el('small', '', '正在读取移动记录…'));
+  try {
+    const {items} = await api('/api/inbox/history?limit=20');
+    if (!current()) return;
+    const batches = new Map();
+    for (const item of items) {
+      if (!batches.has(item.batch_id)) batches.set(item.batch_id, []);
+      batches.get(item.batch_id).push(item);
+    }
+    history.replaceChildren(...Array.from(batches, ([id, rows]) => renderBatch(id, rows)));
+    if (!items.length) history.append(el('small', '', '暂无移动记录。'));
+  } catch (error) {
+    if (current()) history.replaceChildren(el('p', 'error', error.message));
+  }
+}
+
+async function refreshInbox() {
+  const current = toolRequest('inboxDialog');
+  $('applyInbox').disabled = true;
+  $('applyInbox').onclick = $('inboxRows').oninput = null;
+  $('inboxRows').replaceChildren();
+  $('desktopPath').textContent = '正在读取…';
+  report($('inboxStatus'), '正在检查桌面文件…');
+  loadInboxHistory();
+  try {
+    const data = await api('/api/inbox/scan');
+    if (!current()) return;
+    $('desktopPath').textContent = data.desktop_dir;
+    renderSuggestions(data.items);
+  } catch (error) {
+    if (!current()) return;
+    $('desktopPath').textContent = '读取失败';
+    report($('inboxStatus'), error.message, true);
+  }
+}
+
+async function writeInbox(path, body) {
+  const current = toolRequest('inboxDialog'), results = $('moveResults');
+  toolRequests.delete('inboxHistory');
+  setToolBusy('inboxDialog', 'inboxControls', true);
+  results.replaceChildren(el('small', '', body.moves ? '正在移动…' : '正在撤销…'));
+  try {
+    const data = await api(path, body);
+    if (!current()) return;
+    const message = body.moves ? '已移动 ' + data.moved + ' · 已跳过 ' + data.skipped : '已撤销 ' + data.undone;
+    results.replaceChildren(el('strong', data.failed ? 'danger' : '', message + ' · 失败 ' + data.failed),
+      ...data.items.map(moveDetail));
+  } catch (error) {
+    if (!current()) return;
+    const hint = error.status === 413 ? '请减少单次勾选数量。' : '请重新扫描并核对移动记录。';
+    results.replaceChildren(el('p', 'error', error.message + '。' + hint));
+    if (error.status === 413) {
+      loadInboxHistory();
+      return;
+    }
+  } finally {
+    if (current()) setToolBusy('inboxDialog', 'inboxControls', false);
+  }
+  if (current()) refreshInbox();
+}
+
+$('openInbox').onclick = () => {
+  setToolBusy('inboxDialog', 'inboxControls', false);
+  $('moveResults').replaceChildren();
+  openTool('inboxDialog');
+  refreshInbox();
+};
+$('scanInbox').onclick = () => {
+  $('moveResults').replaceChildren();
+  refreshInbox();
+};
 
 let cloudState, cloudBusy = false;
 

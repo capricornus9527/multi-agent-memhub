@@ -39,6 +39,10 @@
   <main>
     <header class="row">
       <h1 id="heading">记忆浏览</h1>
+      <div id="browseMode" class="row tabs" role="group" aria-label="切换浏览内容">
+        <button id="showCore" aria-controls="browse" aria-pressed="true">核心记忆</button>
+        <button id="showCatalog" aria-controls="catalog" aria-pressed="false" disabled>本地资料目录</button>
+      </div>
       <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg><span id="refreshText">刷新</span></button>
     </header>
     <section id="browse">
@@ -91,6 +95,44 @@
         <h2 id="emptyTitle"></h2><p id="emptyHint"></p><button id="emptyAction"></button>
       </div>
     </section>
+    <section id="catalog" class="stack" aria-label="本地资料目录" hidden>
+      <div class="row catalog-note">
+        <svg><use href="#db"/></svg>
+        独立本机目录库（data/catalog.sqlite3）· 不进入核心记忆与云盘快照 · 不混入 AI 召回
+      </div>
+      <div class="row wrap catalog-tools">
+        <div class="search row">
+          <svg><use href="#search"/></svg>
+          <input id="catalogQuery" type="search" maxlength="512" aria-label="搜索本地资料" placeholder="搜索标题、摘录或路径…">
+        </div>
+        <select id="catalogType" aria-label="按来源类型筛选">
+          <option value="">全部</option>
+          <option value="jupyter">Jupyter</option>
+          <option value="zotero">Zotero</option>
+          <option value="project_docs">项目文档</option>
+          <option value="office_folder">办公资料</option>
+        </select>
+        <div class="row wrap">
+          <button id="scanCatalog" class="primary"><svg><use href="#sync-icon"/></svg>增量扫描</button>
+          <button id="rebuildCatalog">重建目录</button>
+          <button id="manageSources">管理来源</button>
+          <button id="openInbox"><svg><use href="#folder"/></svg>桌面收件口整理</button>
+        </div>
+      </div>
+      <div class="row wrap catalog-status">
+        <div id="scanReport" role="status"></div>
+        <small class="push" id="catalogCount" role="status"></small>
+      </div>
+      <div class="split" id="catalogResults" hidden>
+        <div id="catalogList" class="stack" aria-label="本地资料列表"></div>
+        <article id="catalogPreview" aria-label="资料详情" class="card stack"></article>
+      </div>
+      <div class="card empty" id="catalogEmpty" hidden>
+        <svg><use href="#folder"/></svg>
+        <h2>暂无匹配资料</h2>
+        <p>首次使用请在「管理来源」中添加白名单，再点「增量扫描」。已有索引时，可更换关键词或来源类型。</p>
+      </div>
+    </section>
     <section id="sync" class="stack" hidden>
       <article class="card" id="cloudCard" aria-labelledby="cloudTitle">
         <div class="row wrap">
@@ -137,6 +179,56 @@
       </div>
     </section>
   </main>
+  <dialog id="sourcesDialog" class="tool" aria-labelledby="sourcesTitle">
+    <div class="row tool-heading">
+      <h2 id="sourcesTitle">管理白名单来源</h2>
+      <button class="plain push" data-close>关闭</button>
+    </div>
+    <fieldset id="sourceControls">
+      <form id="sourceForm">
+        <div class="fields">
+          <label>来源类型<select id="sourceType" required></select></label>
+          <label>自定义标签<input id="sourceLabel" maxlength="256" placeholder="可选，默认取路径名"></label>
+          <label>本地目录、快照文件路径或本机 Zotero API URL
+            <input id="sourceLocation" required autocomplete="off" spellcheck="false" placeholder="请输入已有目录的绝对路径">
+          </label>
+        </div>
+        <div class="row wrap">
+          <p class="hint">Zotero 仅支持本机只读 API、JSON 快照或 zotero.sqlite.bak。绝不读取或复制活跃 zotero.sqlite。</p>
+          <button class="primary push"><svg><use href="#plus"/></svg>添加来源</button>
+        </div>
+      </form>
+      <p id="sourceStatus" role="status"></p>
+      <div id="sourceList" class="stack"></div>
+    </fieldset>
+  </dialog>
+  <dialog id="inboxDialog" class="tool" aria-labelledby="inboxTitle">
+    <div class="row tool-heading">
+      <h2 id="inboxTitle">桌面收件口整理助手</h2>
+      <button class="plain push" data-close>关闭</button>
+    </div>
+    <fieldset id="inboxControls" class="stack">
+      <div class="row wrap">
+        <div>
+          <strong>仅生成归位建议，绝不未经确认自动移动</strong>
+          <p class="hint">锁定桌面 · <span id="desktopPath"></span></p>
+        </div>
+        <button id="scanInbox" class="push"><svg><use href="#sync-icon"/></svg>扫描建议</button>
+      </div>
+      <div>
+        <h3>归位建议清单</h3>
+        <p class="hint">请核对并填写已有的本机目标目录。重名提示以扫描时的建议目录为准。</p>
+      </div>
+      <div id="inboxRows" class="stack"></div>
+      <div class="row wrap">
+        <span id="inboxStatus" role="status"></span>
+        <button id="applyInbox" class="primary push" disabled>仅移动勾选文件</button>
+      </div>
+      <div id="moveResults" role="status"></div>
+      <h3 class="row drop"><svg><use href="#history"/></svg>最近移动记录 &amp; 一键撤销</h3>
+      <div id="inboxHistory" class="stack"></div>
+    </fieldset>
+  </dialog>
   <dialog id="packDialog" class="tool" aria-labelledby="packTitle">
     <div class="row tool-heading">
       <h2 id="packTitle">Context Pack / 5 秒接力</h2>
