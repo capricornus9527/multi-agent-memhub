@@ -10,13 +10,19 @@ import sqlite3
 import uuid
 
 from ..config import WAL_LIMIT, project_path
-from ..db import _setup, file_lock
+from ..db import Database, _setup, file_lock
 from ..models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, flag, invalid,
                       is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
 from ..service import Service
 from .protocol import build_turn_prompt, parse_reply, reject_prompt, resolve_web_attribution
 
-ROUNDTABLE_SCHEMA_VERSION = 2
+ROUNDTABLE_SCHEMA_VERSION = 3
+
+_AVATARS = json.loads((Path(__file__).parents[1] / "web_assets/rt_avatars.json").read_text("utf-8"))
+_DEFAULT_NAMES = {s["seat_id"]: s["default_name"] for s in _AVATARS["seats"]}
+_STYLES = tuple(s["id"] for s in _AVATARS["styles"])
+_HOST_AVATARS = tuple(a["id"] for a in _AVATARS["host"]["avatars"])
+_SKINS = {s["seat_id"]: tuple(k["id"] for k in s["skins"]) for s in _AVATARS["seats"] if s["skins"]}
 
 _SCHEMA = """
 CREATE TABLE rt_meeting(
@@ -206,6 +212,49 @@ def _participants(m):
     return {s["seat_id"]: s for s in json.loads(m["participants_snapshot_json"])}
 
 
+def _nickname(value):
+    if not isinstance(value, str) or value.splitlines() != [value]:
+        invalid("昵称只能写一行")
+    return line(value.strip(), "昵称", 24)
+
+
+def _appearance(values):
+    if not isinstance(values, dict) or values.keys() - {
+            "avatar_style", "host_name", "host_avatar", "seat_names", "seat_skins"}:
+        invalid("外观设置包含未知选项")
+    host = _AVATARS["host"]
+    style = values.get("avatar_style", "storybook")
+    avatar = values.get("host_avatar", host["default_avatar"])
+    if style not in _STYLES or avatar not in _HOST_AVATARS:
+        invalid("请选择已有的画风和群主形象")
+    names = values.get("seat_names", {})
+    skins = values.get("seat_skins", {})
+    if not isinstance(names, dict) or names.keys() - _DEFAULT_NAMES.keys():
+        invalid("昵称中含有未知席位")
+    if not isinstance(skins, dict) or any(v not in _SKINS.get(k, ()) for k, v in skins.items()):
+        invalid("请选择该席位已有的皮肤")
+    return dict(avatar_style=style, host_name=_nickname(values.get("host_name", host["default_name"])),
+                host_avatar=avatar, seat_skins={k: skins.get(k, options[0]) for k, options in _SKINS.items()},
+                seat_names=_DEFAULT_NAMES | {k: _nickname(v) for k, v in names.items()})
+
+
+def _read_appearance(db):
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version in (1, 2):
+        return _appearance({})
+    if version != ROUNDTABLE_SCHEMA_VERSION:
+        raise HubError("SCHEMA_MISMATCH", "圆桌数据库未就绪")
+    row = db.execute("SELECT value_json FROM rt_prefs WHERE key='appearance'").fetchone()
+    return _appearance(json.loads(row[0]) if row else {})
+
+
+def _speaker(db, participants, sid):
+    if sid in participants:
+        return participants[sid]
+    # 独立冷审可以邀请未参会的 Claude，不把它加入参会快照。
+    return dict(db.execute("SELECT seat_id,display_name FROM rt_seat WHERE seat_id=?", (sid,)).fetchone())
+
+
 def _save(db, m):
     # 一个对外可见的原子迁移（含屏障新建的整批任务）只发布一个新版本。
     m["updated_at"] = now()
@@ -237,12 +286,15 @@ def _check_review(db, m):
 
 
 def _turn_prompt(db, m, t):
-    rows = db.execute("""SELECT round_no,seat_id,summary,full_text,msg_type FROM rt_message
+    rows = db.execute("""SELECT round_no,seat_id,sender_name,summary,full_text,msg_type FROM rt_message
         WHERE meeting_id=? AND msg_type IN ('speech','host_interject') ORDER BY msg_id""", (m["meeting_id"],))
     history, notes = [], []
     for row in rows:
         (notes if row["msg_type"] == "host_interject" else history).append(dict(row))
-    return build_turn_prompt(meeting=m, task=t, seat={"seat_id": t["seat_id"]},
+    participants = _participants(m)
+    return build_turn_prompt(meeting=m, task=t, seat=_speaker(db, participants, t["seat_id"]),
+                             participants={sid: s["display_name"] for sid, s in participants.items()},
+                             host_name=_read_appearance(db)["host_name"],
                              prior_messages=history, host_notes=notes)
 
 
@@ -323,7 +375,6 @@ class RoundtableStore:
                     db.executescript(_SCHEMA)
                     db.executemany("INSERT INTO rt_seat VALUES(?,?,?,?,?,1,?,'{}',?,?)",
                                    [(*seat, i, now()) for i, seat in enumerate(_SEATS)])
-                    db.execute(f"PRAGMA user_version={ROUNDTABLE_SCHEMA_VERSION}")
                 elif version == 1:
                     db.execute("ALTER TABLE rt_task ADD COLUMN prompt_rev INTEGER NOT NULL DEFAULT 1")
                     # 旧包只有裸任务号，升级后须重新复制。同步重建首轮冷审包。
@@ -338,9 +389,12 @@ class RoundtableStore:
                     for m in meetings.values():
                         _save(db, m)
                     db.execute("UPDATE rt_task SET stale=1 WHERE kind='web_relay' AND status='waiting_external'")
-                    db.execute(f"PRAGMA user_version={ROUNDTABLE_SCHEMA_VERSION}")
-                elif version != ROUNDTABLE_SCHEMA_VERSION:
+                elif version not in (2, ROUNDTABLE_SCHEMA_VERSION):
                     raise HubError("SCHEMA_MISMATCH", "不支持的圆桌数据库版本")
+                if version < 3:
+                    db.execute("""CREATE TABLE IF NOT EXISTS rt_prefs(
+                        key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL) STRICT""")
+                    db.execute(f"PRAGMA user_version={ROUNDTABLE_SCHEMA_VERSION}")
                 yield db
                 db.execute("COMMIT")
             except BaseException:
@@ -363,9 +417,33 @@ class RoundtableStore:
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, autocommit=True)) as db:
             _setup(db, readonly=True)
             db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] not in (1, ROUNDTABLE_SCHEMA_VERSION):
+            if db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, ROUNDTABLE_SCHEMA_VERSION):
                 raise HubError("SCHEMA_MISMATCH", "圆桌数据库未就绪")
             yield db
+
+    def get_appearance(self):
+        if not self.path.exists():
+            return _appearance({})
+        # 复用严格读的空闲库与活跃 WAL 两条路径。只用本实例的 path 和 read，避免 GET 新建边车。
+        with Database.read_strict(self) as db:
+            return _read_appearance(db)
+
+    def save_appearance(self, values):
+        appearance = _appearance(values)
+        with self._write() as db:
+            stamp = now()
+            db.execute("""INSERT INTO rt_prefs VALUES('appearance',?,?) ON CONFLICT(key) DO UPDATE SET
+                          value_json=excluded.value_json, updated_at=excluded.updated_at""",
+                       (compact(appearance), stamp))
+            for sid, *_ in _SEATS:
+                db.execute("""UPDATE rt_seat SET display_name=?, avatar_key=coalesce(?,avatar_key), updated_at=?
+                              WHERE seat_id=?""",
+                           (appearance["seat_names"][sid], appearance["seat_skins"].get(sid), stamp, sid))
+            return dict(appearance=appearance, seats=self._seats(db))
+
+    @staticmethod
+    def _seats(db):
+        return [dict(r) for r in db.execute("SELECT * FROM rt_seat ORDER BY sort_order,seat_id")]
 
     def list_seats(self):
         if not self.path.exists():
@@ -374,7 +452,7 @@ class RoundtableStore:
                          sort_order=i, updated_at=None)
                     for i, (sid, adapter, name, avatar, color, selected) in enumerate(_SEATS)]
         with self.read() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM rt_seat ORDER BY sort_order,seat_id")]
+            return self._seats(db)
 
     def upsert_seat(self, seat):
         sid = line(seat.get("seat_id"), "seat_id", 64)
@@ -573,7 +651,7 @@ class RoundtableStore:
         msg_id = None
         if reply is not None:
             review = t["kind"] == "claude_review"
-            name = "Claude" if review else _participants(m)[t["seat_id"]]["display_name"]
+            name = _speaker(db, _participants(m), t["seat_id"])["display_name"]
             msg_id = db.execute("""INSERT INTO rt_message(meeting_id,task_id,round_no,seat_id,sender_name,
                 target_seat_id,target_label,summary,full_text,consensus,dissent_note,msg_type,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -705,8 +783,8 @@ class RoundtableStore:
         reject_prompt(text)
         key = (meeting_id, m["current_round"])
         m["last_interject_msg_id"] = db.execute("""INSERT INTO rt_message(meeting_id,round_no,seat_id,
-            sender_name,summary,full_text,msg_type,created_at) VALUES(?,?,'host','群主',?,?,'host_interject',?)""",
-            (*key, text[:60], text, now())).lastrowid
+            sender_name,summary,full_text,msg_type,created_at) VALUES(?,?,'host',?,?,?,'host_interject',?)""",
+            (*key, _read_appearance(db)["host_name"], text[:60], text, now())).lastrowid
         db.execute("""UPDATE rt_task SET stale=1,prompt_rev=prompt_rev+1,updated_at=? WHERE meeting_id=? AND round_no=?
             AND kind='web_relay' AND status NOT IN ('completed','skipped')""", (now(), *key))
         for t in db.execute("""SELECT * FROM rt_task WHERE meeting_id=? AND round_no=?

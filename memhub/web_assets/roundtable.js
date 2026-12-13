@@ -9,7 +9,7 @@
   const drafts = new Map();
   const pendingWrites = new Map();
   const versionedActions = new Set(['cancel', 'skip', 'retry', 'ready_finalize', 'add_rounds']);
-  let avatars, seats, room, observer, controller, timer;
+  let avatars, appearance, seats, room, observer, controller, timer;
   let meetings = [];
   let active = false, archived = false, writing = false, listDue = 0;
 
@@ -34,29 +34,56 @@
   }
 
   function seat(id) {
+    if (id === 'host') return null;
     const byId = s => s.seat_id === id;
-    return (room && room.guests.find(byId)) || seats.find(byId) || (avatars[id] && {avatar_key: id});
+    return (room && room.guests.find(byId)) || seats.find(byId) || {seat_id: id};
   }
 
-  function identity(person) {
-    if (!person) return avatars.host;
-    if (Object.prototype.hasOwnProperty.call(avatars, person.avatar_key)) return avatars[person.avatar_key];
-    return Object.assign({}, avatars.antigravity, {name: person.display_name});
+  function identity(person, prefs = appearance) {
+    if (!person) return {name: prefs.host_name, color: 'host', key: prefs.host_avatar,
+      minimal: avatars.host.minimal_file};
+    const id = person.seat_id;
+    const info = avatars.seats.find(s => s.seat_id === id);
+    if (!info) return {name: person.display_name || id, color: 'other'};
+    return {name: person.display_name || prefs.seat_names[id] || info.default_name,
+      color: info.color, key: prefs.seat_skins[id] || info.avatar_key, minimal: info.minimal_file,
+      badge: info.default_name};
   }
 
   function name(id) {
     return identity(seat(id)).name;
   }
 
-  function avatar(person, status, hint) {
-    const info = identity(person);
-    const face = el('span', 'rt-avatar');
+  function paint(face, person, prefs, hint) {
+    const info = identity(person, prefs);
+    const theme = prefs.avatar_style;
+    let file = '';
+    if (theme === 'minimal' || info.key === 'host_minimal') {
+      if (/^rt_avatar_[a-z]+\.svg$/.test(info.minimal)) file = info.minimal;
+    } else if (['storybook', 'sticker'].includes(theme) && info.key && /^[a-z0-9_]+$/.test(info.key)) {
+      file = 'rt_avatars/' + theme + '_' + info.key + '.webp';
+    }
     face.dataset.seat = info.color;
+    face.dataset.avatarId = person ? person.seat_id : 'host';
     face.title = info.name + (hint ? ' · ' + hint : '');
-    const img = el('img');
-    img.alt = face.title;
-    img.src = '/assets/' + info.file;
-    face.append(img);
+    if (file) {
+      if (face.dataset.file === file) {
+        face.children[0].alt = face.title;
+        return;
+      }
+      const img = el('img');
+      img.alt = face.title;
+      img.src = '/assets/' + file;
+      face.replaceChildren(img);
+    } else {
+      face.replaceChildren(el('span', 'rt-monogram', Array.from(info.badge || info.name)[0]));
+    }
+    face.dataset.file = file;
+  }
+
+  function avatar(person, status, hint) {
+    const face = el('span', 'rt-avatar');
+    paint(face, person, appearance, hint);
     if (status) {
       face.dataset.state = status;
       face.append(el('span', 'rt-indicator', status === 'agreed' ? '✓' : ''));
@@ -107,6 +134,14 @@
     return result.data;
   }
 
+  function postJson(path, body) {
+    return request(base + path, {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json', 'X-MemHub-CSRF': bridge.getCsrf()},
+      body: JSON.stringify(body)
+    });
+  }
+
   // 后端重放会核对全部参数。断线后即使轮询已推进，也要用首次提交时的版本重发。
   async function write(path, body, done, feedback, revision) {
     if (writing) return;
@@ -122,11 +157,7 @@
     writing = true;
     root.setAttribute('aria-busy', 'true');
     try {
-      const data = await request(base + path, {
-        method: 'POST', credentials: 'same-origin',
-        headers: {'Content-Type': 'application/json', 'X-MemHub-CSRF': bridge.getCsrf()},
-        body: JSON.stringify(submission)
-      });
+      const data = await postJson(path, submission);
       if (data.status !== 'needs_attribution') pendingWrites.delete(key);
       if (done) await done(data);
     } catch (err) {
@@ -143,6 +174,8 @@
 
   function mount() {
     ui.create = button('＋ 发起新圆桌', newMeeting, 'btn primary');
+    ui.appearance = button('🎨 外观与昵称', editAppearance, 'btn sm rt-appearance-entry');
+    ui.appearance.setAttribute('aria-haspopup', 'dialog');
     ui.create.disabled = true;
     ui.recent = button('活跃', () => filter(false), 'rt-filter');
     ui.past = button('归档', () => filter(true), 'rt-filter');
@@ -195,7 +228,7 @@
     ui.input.value = room && drafts.get(room.id) || '';
     inputChanged();
     if (!room && seats) {
-      ui.empty.replaceChildren(roster(seats), el('h2', '', archived ? '还没有归档的圆桌' : '想和大家聊点什么？'),
+      ui.empty.replaceChildren(ui.appearance, roster(seats), el('h2', '', archived ? '还没有归档的圆桌' : '想和大家聊点什么？'),
         el('p', '', archived ? '会议定案后，就可以把讨论记录收在这里。' : '选几位嘉宾，听听不同的想法，再一起敲定结论。'),
         archived ? button('查看活跃圆桌', () => filter(false)) : button('＋ 发起新圆桌', newMeeting, 'btn primary'));
     }
@@ -267,14 +300,11 @@
     try {
       if (!seats) {
         const results = await Promise.all([fetch('/assets/rt_avatars.json', {signal}).then(r => r.json()),
-          request(base + '/seats', {signal})]);
+          request(base + '/seats', {signal}), request(base + '/appearance', {signal})]);
         if (signal.aborted) return;
-        const manifest = results[0];
-        Object.keys(manifest).forEach(key => {
-          if (!/^(antigravity|codex|claude|chatgpt|gemini|host)$/.test(key) ||
-              manifest[key].file !== 'rt_avatar_' + key + '.svg') throw new Error();
-        });
-        avatars = manifest;
+        avatars = results[0];
+        appearance = results[2];
+        ui.interject.textContent = appearance.host_name + '插话';
         seats = results[1].items.filter(s => s.enabled);
         ui.create.disabled = false;
       }
@@ -444,7 +474,7 @@
       if (archive.disabled) archive.title = '定案后就能归档';
       controls.append(archive);
     }
-    ui.header.replaceChildren(group('rt-line', title, light),
+    ui.header.replaceChildren(group('rt-line', title, group('rt-meta rt-toolbar', light, ui.appearance)),
       group('rt-line', group('rt-meta', project, el('strong', 'rt-progress', roundLabel(m)), guests), controls));
   }
 
@@ -461,15 +491,17 @@
     const host = msg.seat_id === 'host';
     const person = seat(msg.seat_id);
     const clock = new Date(msg.created_at).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false});
-    const sender = host || person ? identity(person).name : msg.sender_name;
-    const meta = group('rt-by', el('strong', '', sender), el('time', '', clock));
+    const sender = el('strong', '', msg.sender_name || identity(person).name);
+    if (host && !msg.msg_type) ui.topicOwner = sender;
+    const meta = group('rt-by', sender, el('time', '', clock));
     if (msg.msg_type === 'review') meta.append(el('span', 'rt-label', '独立冷审'));
     if (msg.consensus) meta.append(el('span', 'rt-yes', '✓ 已一致'));
     const body = group('rt-bubble');
     if (!host) {
-      const target = msg.target_seat_id || (['host', '群主'].includes(msg.target_label) ? 'host' : null);
-      const label = target ? name(target) : msg.target_label || '所有人';
-      const mention = el('span', 'rt-mention', '@' + label);
+      const saved = (msg.target_label || '').replace(/^@+/, '');
+      const target = msg.target_seat_id || (['host', '群主', appearance.host_name].includes(saved) ? 'host' : null);
+      const label = target ? name(target) : saved || '全员';
+      const mention = el('span', 'rt-mention', '@' + label.replace(/^@+/, ''));
       if (target) mention.dataset.seat = identity(seat(target)).color;
       body.append(mention);
     }
@@ -547,14 +579,17 @@
       const person = seat(task.seat_id);
       const who = name(task.seat_id);
       const skip = button('跳过', () => taskAction(task, 'skip'), 'btn xs link');
-      if (['failed', 'cancelled', 'interrupted'].includes(task.status) && task.kind !== 'finalize') {
+      if (task.status === 'running' && room.online) {
+        cards.push(group('rt-task rt-thinking', avatar(person, 'thinking', '正在思考'),
+          el('strong', '', who + ' 正在思考…')));
+      } else if (['failed', 'cancelled', 'interrupted'].includes(task.status) && task.kind !== 'finalize') {
         const reason = {failed: '发言失败', cancelled: '已取消发言', interrupted: '发言中断'}[task.status];
         cards.push(group('rt-notice rt-error', el('span', '', who + ' ' + reason),
           button('重试', () => taskAction(task, 'retry'), 'btn xs'), skip));
       } else if (task.status === 'waiting_external' && task.kind !== 'finalize') {
         const card = group('rt-task', avatar(person));
         if (task.kind === 'web_relay') {
-          const label = task.stale === 1 ? '群主已插话，点此复制最新版' : '📋 一键复制转发给 ' + who;
+          const label = task.stale === 1 ? appearance.host_name + '已插话，点此复制最新版' : '📋 一键复制转发给 ' + who;
           if (task.stale === 1) {
             card.classList.add('rt-stale');
             card.append(el('strong', '', who));
@@ -696,6 +731,174 @@
     return item;
   }
 
+  function applyAppearance(data) {
+    appearance = data.appearance;
+    seats = data.seats.filter(s => s.enabled);
+    ui.interject.textContent = appearance.host_name + '插话';
+    if (!room) return selectRoom();
+    renderHistory();
+    if (!room.m) return;
+    // 只更新头像，保留已展开的正文、滚动位置、待归属的回复和草稿。
+    [ui.messages, ui.pick].forEach(box => {
+      box.querySelectorAll('[data-avatar-id]').forEach(face => {
+        paint(face, seat(face.dataset.avatarId), appearance);
+      });
+    });
+    if (ui.topicOwner) ui.topicOwner.textContent = appearance.host_name;
+    renderHeader();
+    renderTasks();
+    renderFinish();
+  }
+
+  function editAppearance() {
+    const draft = Object.assign({}, appearance, {
+      seat_names: Object.assign({}, appearance.seat_names),
+      seat_skins: Object.assign({}, appearance.seat_skins)
+    });
+    const dialog = el('dialog', 'modal wide rt-dialog rt-appearance');
+    dialog.setAttribute('aria-label', '外观与昵称');
+    const form = el('form', 'rt-prefs-form');
+    const content = group('rt-prefs-body');
+    const error = el('small', 'rt-error');
+    error.setAttribute('role', 'alert');
+    const previews = [];
+    const editors = [];
+    const activeSeats = avatars.seats.filter(s => s.stage === 1);
+    const reserve = el('details', 'rt-reserve');
+
+    function refresh() {
+      previews.forEach(update => update());
+    }
+
+    function preview(info, overrides) {
+      const face = el('span', 'rt-avatar');
+      previews.push(() => paint(face, info, Object.assign({}, draft, overrides)));
+      return face;
+    }
+
+    function choice(label, cls, selected, select) {
+      const node = button(label, () => {
+        select();
+        refresh();
+      }, cls);
+      previews.push(() => node.setAttribute('aria-pressed', String(selected())));
+      return node;
+    }
+
+    const themes = group('rt-themes');
+    avatars.styles.forEach(theme => {
+      const card = choice('', 'rt-theme', () => draft.avatar_style === theme.id,
+        () => { draft.avatar_style = theme.id; });
+      card.setAttribute('aria-label', theme.title);
+      const faces = el('span', 'rt-samples');
+      activeSeats.slice(0, 3).forEach(s => faces.append(preview(s, {avatar_style: theme.id})));
+      card.append(faces, el('strong', '', theme.title), el('small', '', theme.description));
+      themes.append(card);
+    });
+    content.append(group('rt-section', el('h3', '', '头像画风'), themes));
+
+    function editor(info) {
+      const id = info.seat_id;
+      const title = id ? info.default_name : '群主称呼';
+      const face = preview(id ? info : null);
+      const input = el('input', 'input');
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.placeholder = '输入昵称，最多 24 个字';
+      input.setAttribute('aria-label', id ? title + ' 的昵称' : title);
+      const chips = group('rt-chips');
+      const aliases = info.alias_presets.map(alias => button(alias, () => fill(alias), 'rt-chip'));
+      chips.append(...aliases);
+      function fill(value) {
+        if (input.value !== value) input.value = value;
+        const nick = value.trim();
+        if (id) draft.seat_names[id] = nick;
+        else draft.host_name = nick;
+        if (face.children.length) paint(face, id ? info : null, draft);
+        aliases.forEach(b => b.setAttribute('aria-pressed', String(b.textContent === nick)));
+        error.textContent = '';
+      }
+      fill(id ? draft.seat_names[id] : draft.host_name);
+      input.oninput = () => fill(input.value);
+      editors.push({info, input, title, fill});
+      const head = group('rt-nick-head', el('strong', '', title), input);
+      if (info.skins && info.skins.length) {
+        const skins = group('rt-skins');
+        skins.setAttribute('aria-label', '选择皮肤');
+        info.skins.forEach(k => skins.append(choice(k.label, 'rt-chip',
+          () => draft.seat_skins[id] === k.id, () => { draft.seat_skins[id] = k.id; })));
+        head.append(skins);
+      }
+      return group('rt-nick', face, group('rt-nick-body', head, chips));
+    }
+
+    const hosts = group('rt-hosts');
+    avatars.host.avatars.forEach(item => {
+      const card = choice('', 'rt-host', () => draft.host_avatar === item.id,
+        () => { draft.host_avatar = item.id; });
+      card.setAttribute('aria-label', item.label);
+      card.append(preview(null, {host_avatar: item.id}), el('span', '', item.label));
+      hosts.append(card);
+    });
+    const vectorTip = el('small', '', '极简画风统一使用矢量头像，换回 Q 版就能看到选中的形象和皮肤。');
+    previews.push(() => { vectorTip.hidden = draft.avatar_style !== 'minimal'; });
+    content.append(group('rt-section', el('h3', '', '群主形象与称呼'), hosts, vectorTip, editor(avatars.host)));
+
+    function fillActive(key) {
+      editors.filter(e => e.info.stage === 1).forEach(e => e.fill(e.info[key]));
+    }
+    const shortcuts = group('rt-controls',
+      button('一键填入社区热梗名', () => fillActive('fun_name'), 'btn sm rt-fun'),
+      button('恢复默认名', () => fillActive('default_name')));
+    content.append(group('rt-section', group('rt-line', el('h3', '', '当前参会 AI 昵称（5 席）'), shortcuts),
+      el('small', '', '这里改的是新会议的昵称。已开场的会议保留原来的参会名单。'),
+      group('rt-editors', ...activeSeats.map(editor))));
+    const upcoming = avatars.seats.filter(s => s.stage === 2);
+    reserve.append(el('summary', '', '预备模型昵称（10 位）'),
+      el('small', '', '可以先给它们取名，暂时不能邀请它们参会。'),
+      group('rt-editors', ...upcoming.map(editor)));
+    content.append(reserve);
+    refresh();
+
+    const save = el('button', 'btn primary', '保存外观与昵称');
+    save.type = 'submit';
+    const cancel = button('取消', () => dialog.close(), 'btn ghost');
+    const close = button('×', () => dialog.close(), 'icon-btn');
+    close.setAttribute('aria-label', '关闭外观与昵称');
+    form.append(group('rt-line rt-prefs-title', el('h2', '', '🎨 外观与昵称'), close), content,
+      group('rt-line rt-prefs-footer', error, group('rt-controls', cancel, save)));
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (save.disabled) return;
+      for (const e of editors) {
+        const size = Array.from(e.input.value.trim()).length;
+        if (size < 1 || size > 24) {
+          if (e.info.stage === 2) reserve.open = true;
+          error.textContent = '请为「' + e.title + '」填写 1 到 24 个字。';
+          e.input.focus();
+          return;
+        }
+      }
+      save.disabled = cancel.disabled = close.disabled = content.inert = true;
+      error.textContent = '';
+      try {
+        const data = await postJson('/appearance', draft);
+        applyAppearance(data);
+        dialog.close();
+        bridge.showToast('外观与昵称已保存');
+      } catch (err) {
+        error.textContent = /[\u4e00-\u9fff]/.test(err.message) ? err.message : '保存失败，请稍后重试。';
+      } finally {
+        save.disabled = cancel.disabled = close.disabled = content.inert = false;
+      }
+    };
+    dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
+    dialog.onclose = () => dialog.remove();
+    dialog.append(form);
+    root.append(dialog);
+    dialog.showModal();
+  }
+
   function newMeeting() {
     const dialog = el('dialog', 'modal rt-dialog');
     dialog.setAttribute('aria-label', '发起新圆桌');
@@ -723,8 +926,8 @@
         el('small', '', channels[person.adapter_type] || '⚡ 自动'));
       choices.append(choice);
     });
-    people.append(choices, el('small', '', name('claude') + ' 按需勾选省每周额度。网页嘉宾需要你转发问题、贴回回复。'),
-      el('small', 'rt-confidential', '勾选 Codex 讨论时，涉高度机密议题建议不要同时混入外部网页文本。'));
+    people.append(choices, el('small', '', appearance.seat_names.claude + ' 按需勾选省每周额度。网页嘉宾需要你转发问题、贴回回复。'),
+      el('small', 'rt-confidential', '勾选 ' + appearance.seat_names.codex + ' 讨论高度机密议题时，建议不要混入外部网页文本。'));
     const levels = el('fieldset', 'rt-field');
     const efforts = group('rt-levels');
     levels.append(el('legend', '', '思考力度'), efforts);

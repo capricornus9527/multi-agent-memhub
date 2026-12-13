@@ -1,11 +1,13 @@
 """真实回环 HTTP 和逐帧 stdio 共用同一隔离根。"""
 import json
+from pathlib import Path
 import re
 import threading
 from unittest.mock import patch
 from xml.etree import ElementTree
 
 from memhub.models import compact
+from memhub.roundtable import web_api
 from memhub.roundtable.adapters import AdapterResult
 from memhub.roundtable.store import RoundtableStore
 from tests.test_interfaces import request
@@ -15,6 +17,7 @@ from tests.test_web_and_platforms import WebCase
 
 BASE = "/api/roundtable"
 MEETINGS = BASE + "/meetings"
+APPEARANCE = BASE + "/appearance"
 ACT = "roundtable_act"
 READ = "roundtable_read"
 
@@ -23,6 +26,49 @@ class RoundtableHttpTests(WebCase):
     def setUp(self):
         super().setUp()
         self.start()
+
+    def test_appearance_cold_get_validation_and_persistence(self):
+        folder = self.root / "data"
+        before = set(folder.iterdir())
+        defaults = self.api(APPEARANCE)
+        self.assertEqual(set(folder.iterdir()), before)
+        self.assertEqual((defaults["avatar_style"], defaults["host_avatar"], defaults["host_name"]),
+                         ("storybook", "host_raiden", "群主"))
+        self.assertEqual(defaults["seat_skins"], {"claude": "claude"})
+        self.assertEqual(len(defaults["seat_names"]), 15)
+        self.assertEqual(defaults["seat_names"]["web_gemini"], "Gemini")
+        self.assertEqual(request(self.server.url, target=APPEARANCE, headers={})[0], 403)
+        self.assertEqual(request(self.server.url, target=APPEARANCE, method="POST", body=b"{}",
+                                 headers=dict(self.write_headers, **{"X-MemHub-CSRF": "bad"}))[0], 403)
+        self.api(APPEARANCE + "?x=1", status=400)
+        bad = [dict(unknown=True), dict(avatar_style="other"), dict(avatar_style=[]),
+               dict(host_avatar="../codex"), dict(host_avatar=None), dict(seat_skins=[]),
+               dict(seat_skins={"codex": "claude"}), dict(seat_skins={"claude": "other"}),
+               dict(seat_names=[]), dict(seat_names={"other": "新席位"})]
+        for v in (" ", "字" * 25, "换\n行", "末尾\r", "空\0格", "换\u2028行", 2, None):
+            bad.extend([dict(host_name=v), dict(seat_names={"codex": v})])
+        for item in bad:
+            with self.subTest(item=item):
+                self.api(APPEARANCE, dict(defaults, **item), status=400)
+        store = RoundtableStore(self.root)
+        self.assertFalse(store.path.exists())
+        saved = self.api(APPEARANCE, dict(avatar_style="sticker", host_avatar="host_cyrene", host_name=" 饲养员 ",
+                          seat_names={"codex": " 防御龙 ", "kimi": "月" * 24}, seat_skins={"claude": "claude_saint"}))
+        prefs = saved["appearance"]
+        self.assertEqual(self.api(APPEARANCE), prefs)
+        self.assertEqual(RoundtableStore(self.root).get_appearance(), prefs)
+        self.assertEqual(saved["seats"], self.api(BASE + "/seats")["items"])
+        self.assertEqual([s["display_name"] for s in saved["seats"]],
+                         ["Antigravity", "防御龙", "Claude", "ChatGPT", "Gemini"])
+        self.assertEqual(prefs["seat_names"]["kimi"], "月" * 24)
+        self.assertEqual((prefs["host_name"], prefs["host_avatar"], prefs["avatar_style"]),
+                         ("饲养员", "host_cyrene", "sticker"))
+        self.api(APPEARANCE, dict(prefs, host_name=""), status=400)
+        self.server.shutdown()
+        self.server.server_close()
+        self.start()
+        self.assertEqual(self.api(APPEARANCE), prefs)
+        self.assertEqual(self.api(BASE + "/seats")["items"], saved["seats"])
 
     def test_session_and_request_size(self):
         for key in ("Host", "Origin", "Cookie", "X-MemHub-CSRF"):
@@ -131,8 +177,12 @@ class RoundtableAssetTests(WebCase):
         self.assertIn("window.MemHubBridge", app)
         self.assertNotIn("/api/roundtable", app)
         self.assertNotRegex(html + script + css, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|document\.write|\sstyle\s*=")
-        self.assertNotRegex(script, r"""\.style\b|setAttribute\(\s*['"]style|https?://""")
-        self.assertNotRegex(css, r"(?i)@import|https?://")
+        self.assertNotRegex(script + css, r"""(?i)\.style\b|setAttribute\(\s*['"]style|\beval\s*\(|new\s+Function\b""")
+        self.assertNotRegex(script + css, r"""(?i)@import|https?://|(?:url\(\s*|['"])//""")
+        for marker in ("🎨 外观与昵称", "头像画风", "群主形象与称呼", "一键填入社区热梗名",
+                       "恢复默认名", "预备模型昵称", "保存外观与昵称", "seat_skins", "/appearance"):
+            self.assertIn(marker, script)
+        self.assertRegex(css, r"object-fit:\s*cover")
         for marker in ("textContent", "/api/roundtable", "X-MemHub-CSRF", "request_id", "visibilitychange",
                        "after_id", "state_version", "needs_attribution", "forced_seat_id", "ready_finalize"):
             self.assertIn(marker, script)
@@ -140,37 +190,73 @@ class RoundtableAssetTests(WebCase):
 
     def test_local_avatar_manifest_and_images(self):
         avatars = json.loads(self.asset("rt_avatars.json", "application/json"))
-        keys = {seat["avatar_key"] for seat in self.api(BASE + "/seats")["items"]} | {"host"}
-        self.assertEqual(set(avatars), keys)
-        for key, entry in avatars.items():
-            with self.subTest(key=key):
-                self.assertTrue(entry["name"])
-                self.assertTrue(entry["color"])
-                self.assertEqual(entry["file"], "rt_avatar_" + key + ".svg")
-                svg = self.asset(entry["file"], "image/svg+xml")
+        self.assertEqual([s["id"] for s in avatars["styles"]], ["storybook", "sticker", "minimal"])
+        host, seats = avatars["host"], avatars["seats"]
+        live = self.api(BASE + "/seats")["items"]
+        self.assertEqual([s["seat_id"] for s in seats if s["stage"] == 1], [s["seat_id"] for s in live])
+        self.assertEqual(sum(s["stage"] == 2 for s in seats), 10)
+        self.assertEqual({s["seat_id"]: s["default_name"] for s in seats}, self.api(APPEARANCE)["seat_names"])
+        keys = {a["id"] for a in host["avatars"] if a["id"] != "host_minimal"}
+        self.assertEqual(len(keys), 4)
+        vectors = {host["minimal_file"]} | {a["minimal_file"] for a in host["avatars"] if "minimal_file" in a}
+        for s in seats:
+            self.assertTrue(s["color"] and s["default_name"])
+            self.assertIn(s["fun_name"], s["alias_presets"])
+            self.assertIn(s["default_name"], s["alias_presets"])
+            if s["minimal_file"]:
+                vectors.add(s["minimal_file"])
+            if s["avatar_key"]:
+                keys.add(s["avatar_key"])
+            keys.update(skin["id"] for skin in s["skins"])
+        self.assertEqual(vectors, {"rt_avatar_" + key + ".svg" for key in
+                                   ("antigravity", "codex", "claude", "chatgpt", "gemini", "host")})
+        for filename in vectors:
+            with self.subTest(filename=filename):
+                svg = self.asset(filename, "image/svg+xml")
                 self.assertNotRegex(svg, r"(?i)<(?:script|foreignObject|style)|\bon\w+\s*=|href\s*=|@import|<!DOCTYPE")
                 root = ElementTree.fromstring(svg)
                 self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
                 self.assertIn("viewBox", root.attrib)
-        self.assertEqual(request(self.server.url, target="/assets/rt_avatar_unknown.svg", headers=self.auth)[0], 404)
+        images = {f"rt_avatars/{theme}_{key}.webp" for theme in ("storybook", "sticker") for key in keys}
+        self.assertEqual(len(images), 34)
+        self.assertEqual(set(web_api.STATIC_TYPES),
+                         vectors | images | {"rt_avatars.json", "roundtable.js", "roundtable.css"})
+        assets = Path(web_api.__file__).parents[1] / "web_assets"
+        for filename in images:
+            with self.subTest(filename=filename):
+                self.assertEqual(web_api.STATIC_TYPES[filename], "image/webp")
+                status, headers, body = request(self.server.url, target="/assets/" + filename, headers=self.auth)
+                self.assertEqual((status, headers.get_content_type()), (200, "image/webp"))
+                self.assertEqual(body, (assets / filename).read_bytes())
+                self.assertEqual(body[:4] + body[8:12], b"RIFFWEBP")
+        for path in ("rt_avatar_unknown.svg", "rt_avatars/CREDITS.md", "rt_avatars/storybook_foo.webp",
+                     "rt_avatars/../app.js", "rt_avatars/%2e%2e/app.js", "../web.py", "rt_avatars/..\\app.css"):
+            self.assertEqual(request(self.server.url, target="/assets/" + path, headers=self.auth)[0], 404, path)
         self.assertFalse((self.root / "data/roundtable.sqlite3").exists())
 
     def run_roundtable(self, mid, polls, scenario, **fixtures):
         script = self.asset("roundtable.js", "text/javascript")
         replies = {"/assets/rt_avatars.json": json.loads(self.asset("rt_avatars.json", "application/json")),
+                   APPEARANCE: self.api(APPEARANCE),
                    BASE + "/seats": self.api(BASE + "/seats"), MEETINGS: self.api(MEETINGS),
                    BASE + "/detail": self.api(BASE + "/detail?meeting_id=" + mid)}
-        for key, nickname in fixtures.pop("nicknames", {}).items():
-            replies["/assets/rt_avatars.json"][key]["name"] = nickname
         # 用隔离服务的真实返回值驱动整个脚本，只模拟浏览器节点、网络和时钟。
-        result = run_dialog_script("const replies = " + json.dumps(replies) + ", polls = " + json.dumps(polls) +
-                                   ", fixture = " + json.dumps(fixtures) + r""";
+        result = run_dialog_script("const replies = " + compact(replies) + ", polls = " + compact(polls) +
+                                   ", fixture = " + compact(fixtures) + r""";
             const result = {reads: [], writes: [], copies: [], notices: [], delays: []};
             function node(tag) {
               return {tag, children: [], dataset: {}, scrollHeight: 900, clientHeight: 250,
-                classList: {add() {}, toggle() {}}, setAttribute() {}, removeAttribute() {}, focus() {},
+                classList: {add() {}, toggle() {}}, attrs: {}, setAttribute(k,v) { this.attrs[k] = v; },
+                getAttribute(k) { return this.attrs[k]; }, removeAttribute(k) { delete this.attrs[k]; }, focus() {},
                 elements: {effort: {value: 'balanced'}}, showModal() {}, close() { this.hidden = true; },
-                querySelectorAll() { return this.children.map(c => c.children[0]).filter(c => c.checked); },
+                querySelectorAll(selector) {
+                  if (selector === '[data-avatar-id]') {
+                    const faces = [];
+                    find(this, n => { if (n.dataset.avatarId) faces.push(n); });
+                    return faces;
+                  }
+                  return this.children.map(c => c.children[0]).filter(c => c.checked);
+                },
                 append(...items) { this.children.push(...items); },
                 prepend(...items) { this.children.unshift(...items); },
                 replaceChildren(...items) { this.children = items; }};
@@ -230,6 +316,83 @@ class RoundtableAssetTests(WebCase):
         self.assertNotIn("error", result)
         self.assertTrue(result.get("stopped"), result)
         return result
+
+    def test_preview_skin_presets_and_save_without_losing_draft(self):
+        mid, _, unchanged = self.start_discussion(["web_gemini"])
+        self.api(MEETINGS + "/" + mid + "/ingest", dict(raw_text="TARGET: 全员\nSUMMARY: 你好", request_id="hi"))
+        initial = self.api(BASE + "/poll?meeting_id=" + mid)
+        result = self.run_roundtable(mid, [initial], """
+            const composer = find(root, n => n.tag === 'textarea');
+            composer.value = '保留我的草稿';
+            composer.oninput();
+            const log = find(root, n => n.className === 'rt-messages');
+            const image = (box, ending) => !!find(box, n => n.src && n.src.endsWith(ending));
+            result.initial = image(log, 'storybook_host_raiden.webp') && image(log, 'storybook_web_gemini.webp');
+            result.mention = !!label('@全员') && !label('@@全员');
+            label('🎨 外观与昵称').onclick();
+            const form = find(root, n => n.tag === 'form');
+            const details = find(form, n => n.tag === 'details');
+            const choose = text => find(form, n => n.onclick && n.children.some(c => c.textContent === text)).onclick();
+            const nick = who => find(form, n => n.attrs['aria-label'] === who + ' 的昵称');
+            const submit = () => form.onsubmit({preventDefault() {}});
+            choose('极简矢量');
+            result.minimal = image(form, 'rt_avatar_host.svg') && !image(details, 'storybook_kimi.webp');
+            choose('趴桌萌贴 Q 版');
+            choose('三月七');
+            label('饲养员').onclick();
+            label('圣女').onclick();
+            result.preview = image(details, 'sticker_kimi.webp') && image(form, 'sticker_claude_saint.webp')
+              && !!find(details, n => n.className === 'rt-monogram' && n.textContent === '混')
+              && !image(log, 'sticker_web_gemini.webp');
+            label('一键填入社区热梗名').onclick();
+            result.fun = [nick('Codex').value, nick('Gemini').value, nick('Claude').value];
+            label('恢复默认名').onclick();
+            result.reset = nick('Codex').value;
+            label('防御龙').onclick();
+            result.pressed = label('防御龙').attrs['aria-pressed'];
+            const kimi = nick('Kimi');
+            kimi.value = ' ';
+            kimi.oninput();
+            await submit();
+            result.invalid = details.open && !result.writes.length;
+            kimi.value = ' 小月亮 ';
+            kimi.oninput();
+            post = body => ({appearance: body, seats: replies['/api/roundtable/seats'].items.map(
+              s => Object.assign({}, s, {display_name: body.seat_names[s.seat_id]}))});
+            await submit();
+            result.saved = image(log, 'sticker_host_march7th.webp') && image(log, 'sticker_web_gemini.webp')
+              && !!label('饲养员插话') && !!result.notices.length;
+            result.draft = composer.value;
+            label('＋ 发起新圆桌').onclick();
+            const choices = find(root, n => n.className === 'rt-choices');
+            result.newRoom = image(choices, 'sticker_claude_saint.webp') && !!find(choices, n => n.textContent === '防御龙');
+        """, unchanged=unchanged)
+        for key in ("initial", "mention", "minimal", "preview", "invalid", "saved", "newRoom"):
+            self.assertTrue(result[key], key)
+        self.assertEqual(result["fun"], ["防御龙", "哈基咪", "克劳德大小姐"])
+        self.assertEqual((result["reset"], result["pressed"], result["draft"]), ("Codex", "true", "保留我的草稿"))
+        body, = result["writes"]
+        self.assertEqual(body["seat_names"]["kimi"], "小月亮")
+        self.assertEqual(body["seat_skins"], {"claude": "claude_saint"})
+        self.assertEqual(self.api(APPEARANCE, body)["appearance"], body)
+
+    def test_cancel_preview_keeps_live_avatars_and_names(self):
+        mid, initial, _ = self.start_discussion(["claude"])
+        initial["leader_online"] = True
+        initial["running_seat_ids"] = ["claude"]
+        initial["active_tasks"][0]["status"] = "running"
+        result = self.run_roundtable(mid, [initial], """
+            label('🎨 外观与昵称').onclick();
+            label('圣女').onclick();
+            label('一键填入社区热梗名').onclick();
+            label('取消').onclick();
+            const thinking = find(root, n => n.className === 'rt-task rt-thinking');
+            result.kept = !!find(thinking, n => n.src && n.src.endsWith('storybook_claude.webp'))
+              && !!find(thinking, n => n.dataset.state === 'thinking')
+              && !!find(thinking, n => n.textContent === 'Claude 正在思考…');
+        """)
+        self.assertTrue(result["kept"])
+        self.assertFalse(result["writes"])
 
     def test_incremental_poll_respects_visibility_and_scroll_position(self):
         meeting = self.api(MEETINGS, dict(title="聊聊阅读", topic="怎么安排", seat_ids=["web_gemini"], request_id="a"))
@@ -325,6 +488,7 @@ class RoundtableAssetTests(WebCase):
         self.assertEqual(len({w["request_id"] for w in writes}), 5)
 
     def test_attribution_preserves_task_and_guest_alias_on_retry(self):
+        self.api(APPEARANCE, dict(seat_names={"web_gemini": "小星"}))
         mid, initial, unchanged = self.start_discussion(["web_chatgpt", "web_gemini"])
         pick = self.api(MEETINGS + "/" + mid + "/ingest", dict(raw_text="观点", request_id="pick"))
         candidate = next(t for t in pick["candidates"] if t["seat_id"] == "web_gemini")
@@ -340,7 +504,7 @@ class RoundtableAssetTests(WebCase):
             post = () => { throw new Error('offline'); };
             await afterSync(choice.onclick);
             await afterSync(choice.onclick);
-        """, pick=pick, unchanged=unchanged, nicknames={"gemini": "小星"})
+        """, pick=pick, unchanged=unchanged)
         _, first, retry = result["writes"]
         self.assertEqual(first["forced_seat_id"], candidate["seat_id"])
         self.assertEqual(first.get("forced_task_id"), candidate["task_id"])
@@ -348,6 +512,7 @@ class RoundtableAssetTests(WebCase):
         self.assertEqual(result["alias"], "小星")
 
     def test_wake_commands_are_bound_to_each_task_and_outgoing_prompt_is_blocked(self):
+        self.api(APPEARANCE, dict(seat_names={"claude": "小橙"}))
         mid, initial, _ = self.start_discussion(["antigravity"])
         review = self.api(MEETINGS + "/" + mid + "/action", dict(action="claude_review", request_id="review"))
         snapshot = self.api(BASE + "/poll?meeting_id=" + mid)
@@ -361,7 +526,7 @@ class RoundtableAssetTests(WebCase):
             find(reviewCard, n => n.textContent === '🔗 复制唤醒口令').onclick();
             label('＋ 发起新圆桌').onclick();
             result.warning = !!find(root, n => (n.textContent || '').includes('高度机密'));
-        """, nicknames={"claude": "小橙"})
+        """)
         self.assertFalse(result["writes"])
         self.assertIn("提交网页回复", result["notices"][0])
         self.assertTrue(result["warning"])
@@ -405,6 +570,45 @@ class RoundtableAssetTests(WebCase):
 
 
 class RoundtableStdioTests(WebCase):
+    def test_saved_names_in_codex_and_stdio_post(self):
+        entered, release = threading.Event(), threading.Event()
+        prompts = []
+
+        class LocalSeat:
+            def run_turn(self, **kwargs):
+                prompts.append(kwargs["prompt"])
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError("本地席位未放行")
+                return AdapterResult("TARGET: @克劳德大小姐\nSUMMARY: 先看预算")
+
+        self.enterContext(patch("memhub.roundtable.engine.get_adapter", return_value=LocalSeat()))
+        self.start()
+        self.addCleanup(release.set)
+        self.api(APPEARANCE, dict(seat_names={"codex": "防御龙", "claude": "克劳德大小姐"}, host_name="饲养员"))
+        peer = self.peer("claude")
+        mid = peer.call(3, ACT, action="create", title="讨论", topic="行程", request_id="m",
+                        seat_ids=["codex", "claude"])["meeting_id"]
+        self.assertTrue(entered.wait(5))
+        self.assertIn("防御龙（席位 ID: codex）", prompts[0])
+        self.assertIn('"host_name":"饲养员"', prompts[0])
+        self.api(MEETINGS + "/" + mid + "/interject", dict(text="补充", request_id="host"))
+        detail = dict(action="detail", meeting_id=mid)
+        state = peer.call(4, READ, **detail)
+        task = next(t for t in state["active_tasks"] if t["seat_id"] == "claude")
+        tid = task["task_id"]
+        prompt = peer.call(5, READ, **detail, for_task_id=tid)["turn_prompt"]
+        self.assertIn("克劳德大小姐（席位 ID: claude）", prompt)
+        self.assertIn('"sender_name":"饲养员"', prompt)
+        posted = peer.call(6, ACT, action="post", task_id=tid, generation_epoch=0, request_id="reply",
+                           raw_text="TARGET: @防御龙\nSUMMARY: 同意")
+        self.api(MEETINGS + "/" + mid + "/action", dict(action="pause", request_id="pause"))
+        release.set()
+        data = peer.call(7, READ, **detail, wait_s=5, after_state_version=posted["state_version"] + 1)
+        self.assertEqual([(m["sender_name"], m["target_seat_id"], m["target_label"]) for m in data["messages"]],
+                         [("饲养员", None, None), ("克劳德大小姐", "codex", "@防御龙"),
+                          ("防御龙", "claude", "@克劳德大小姐")])
+
     def peer(self, name):
         peer = PipePeer(self, name, agent=name)
         peer.send(frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},

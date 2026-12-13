@@ -5,6 +5,19 @@ from ..models import HubError, invalid, line
 from .engine import RoundtableEngine
 from .store import RoundtableStore
 
+_WEBP_KEYS = ("antigravity", "web_gemini", "codex", "web_chatgpt", "claude", "claude_saint",
+              "deepseek", "qwen", "kimi", "grok", "glm", "doubao", "minimax",
+              "host_raiden", "host_cyrene", "host_stelle", "host_march7th")
+STATIC_TYPES = {
+    "roundtable.css": "text/css; charset=utf-8",
+    "roundtable.js": "text/javascript; charset=utf-8",
+    "rt_avatars.json": "application/json; charset=utf-8",
+    **{f"rt_avatar_{key}.svg": "image/svg+xml"
+       for key in ("antigravity", "codex", "claude", "chatgpt", "gemini", "host")},
+    **{f"rt_avatars/{style}_{key}.webp": "image/webp"
+       for style in ("storybook", "sticker") for key in _WEBP_KEYS},
+}
+
 _CREATE = ("title", "topic", "seat_ids")
 _OPTIONS = ("scope", "effort", "max_rounds")
 _PAGE = ("after_msg_id", "limit", "include_full", "max_chars")
@@ -44,6 +57,8 @@ def _query(args):
 def get(server, route, args):
     engine = server.roundtable
     store = engine.store
+    if route == "rt_appearance":
+        return store.get_appearance()
     if route == "rt_seats":
         return {"items": store.list_seats()}
     if route == "rt_meetings":
@@ -61,6 +76,8 @@ def get(server, route, args):
 
 def write(server, route, key, body):
     engine = server.roundtable
+    if route == "rt_appearance":
+        return engine.store.save_appearance(body)
     if route == "rt_create":
         return engine.create_meeting(**_fields(body, ("request_id", *_CREATE), _OPTIONS))
     if route == "rt_ingest":

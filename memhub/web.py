@@ -29,12 +29,7 @@ from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
 _TYPES = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
-          "roundtable.css": "text/css; charset=utf-8", "roundtable.js": "text/javascript; charset=utf-8",
-          "rt_avatars.json": "application/json; charset=utf-8",
-          "rt_avatar_antigravity.svg": "image/svg+xml", "rt_avatar_codex.svg": "image/svg+xml",
-          "rt_avatar_claude.svg": "image/svg+xml", "rt_avatar_chatgpt.svg": "image/svg+xml",
-          "rt_avatar_gemini.svg": "image/svg+xml", "rt_avatar_host.svg": "image/svg+xml",
-          "icon.ico": "image/x-icon"}
+          "icon.ico": "image/x-icon", **rt_api.STATIC_TYPES}
 _CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
         "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 _STATUS = {
@@ -621,6 +616,7 @@ class _Server(ThreadingHTTPServer):
 
 
 _ROUTES = {
+    "/api/roundtable/appearance": ("rt_appearance", "GET, POST"),
     "/api/roundtable/seats": ("rt_seats", "GET"),
     "/api/roundtable/meetings": ("rt_meetings", "GET, POST"),
     "/api/roundtable/poll": ("rt_poll", "GET"),

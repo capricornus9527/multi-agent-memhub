@@ -29,14 +29,17 @@ class StorageTests(unittest.TestCase):
     def test_isolated_schema_seats_and_snapshot(self):
         self.assertFalse((self.root / "data/hub.sqlite3").exists())
         with self.rt.read() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
             self.assertEqual(db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 0)
             tables = [r for r in db.execute("PRAGMA table_list") if r["name"].startswith("rt_")]
-            self.assertEqual(len(tables), 5)
+            self.assertCountEqual([t["name"] for t in tables],
+                                  ["rt_seat", "rt_task", "rt_meeting", "rt_message", "rt_idempotency", "rt_prefs"])
             self.assertTrue(all(t["strict"] for t in tables))
         self.assertCountEqual([s["seat_id"] for s in self.rt.list_seats()],
                               ["codex", "antigravity", "claude", "web_chatgpt", "web_gemini"])
+        self.assertEqual([s["display_name"] for s in self.rt.list_seats()],
+                         ["Antigravity", "Codex", "Claude", "ChatGPT", "Gemini"])
         self.rt.upsert_seat(dict(seat_id="workbuddy", display_name="搭档", adapter_type="mcp_agent"))
         self.rt.ensure_ready()
         self.assertEqual(len(self.rt.list_seats()), 6)
@@ -49,6 +52,63 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(e.exception.code, "IDEMPOTENCY_CONFLICT")
         self.assertEqual(len(self.rt.list_meetings()), 1)
         self.assertFalse((self.root / "data/hub.sqlite3").exists())
+
+    def test_v2_appearance_read_is_cold_and_migration_preserves_history(self):
+        mid = self.rt.create_meeting(**self.args)["meeting_id"]
+        self.rt.append_host_interject(mid, text="旧库记录", request_id="host")
+        before = self.rt.read_detail(mid)
+        with self.rt._write() as db:
+            db.execute("DROP TABLE rt_prefs")
+            db.execute("PRAGMA user_version=2")
+        other = RoundtableStore(self.root)
+
+        def files():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in other.directory.iterdir()}
+
+        cold = files()
+        self.assertEqual(other.get_appearance()["host_name"], "群主")
+        self.assertEqual(files(), cold)
+        self.assertEqual(other.read_detail(mid), before)
+        other.ensure_ready()
+        with other.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(db.execute("SELECT count(*) FROM rt_prefs").fetchone()[0], 0)
+        self.assertEqual(other.read_detail(mid), before)
+        self.assertEqual(other.create_meeting(**self.args)["meeting_id"], mid)
+
+    def test_prefs_and_seats_commit_together_and_wal_is_visible(self):
+        defaults = self.rt.get_appearance()
+        with self.rt.read() as reader:
+            saved = self.rt.save_appearance(dict(seat_names={"codex": "防御龙"}, host_name="饲养员",
+                                                 seat_skins={"claude": "claude_saint"}))
+            self.assertEqual(reader.execute("SELECT count(*) FROM rt_prefs").fetchone()[0], 0)
+            self.assertEqual(RoundtableStore(self.root).get_appearance(), saved["appearance"])
+        self.assertEqual(saved["seats"], self.rt.list_seats())
+        self.assertEqual(saved["seats"][2]["avatar_key"], "claude_saint")
+        with self.rt._write() as db:
+            db.execute("""CREATE TRIGGER reject_change BEFORE UPDATE ON rt_seat WHEN NEW.seat_id='claude'
+                          BEGIN SELECT RAISE(ABORT,'rollback'); END""")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.rt.save_appearance(defaults)
+        self.assertEqual(self.rt.get_appearance(), saved["appearance"])
+        self.assertEqual(self.rt.list_seats(), saved["seats"])
+
+    def test_appearance_snapshot_host_prompt_and_web_target(self):
+        self.rt.save_appearance(dict(host_name=" 饲养员 ", seat_names={"codex": "防御龙", "web_gemini": "哈基咪"}))
+        mid = self.rt.create_meeting(**self.args)["meeting_id"]
+        guests = json.loads(self.rt.get_meeting(mid)["participants_snapshot_json"])
+        self.assertEqual([s["display_name"] for s in guests], ["防御龙", "哈基咪"])
+        self.rt.append_host_interject(mid, text="先看成本", request_id="host")
+        web = next(t for t in self.rt.poll_meeting(mid)["active_tasks"] if t["kind"] == "web_relay")
+        prompt = self.rt.mark_copied(web["task_id"], request_id="copy")["prompt_text"]
+        self.assertIn("哈基咪（席位 ID: web_gemini）", prompt)
+        self.assertIn('"host_name":"饲养员"', prompt)
+        self.assertIn('"codex":"防御龙"', prompt)
+        self.rt.save_appearance(dict(seat_names={"codex": "小龙"}))
+        self.rt.ingest_web_reply(mid, raw_text="TARGET: @防御龙\nSUMMARY: 赞同", request_id="web")
+        host, reply = self.rt.read_detail(mid)["messages"]
+        self.assertEqual((host["sender_name"], reply["sender_name"]), ("饲养员", "哈基咪"))
+        self.assertEqual((reply["target_seat_id"], reply["target_label"]), ("codex", "@防御龙"))
 
     def test_cloud_whitelist(self):
         hub = Service(self.root)
@@ -148,6 +208,7 @@ class StorageTests(unittest.TestCase):
     def test_v1_waiting_web_prompt_migrates_once(self):
         mid = self.rt.create_meeting(**dict(self.args, seat_ids=["web_gemini"]))["meeting_id"]
         with self.rt._write() as db:
+            db.execute("DROP TABLE rt_prefs")
             db.execute("ALTER TABLE rt_task DROP COLUMN prompt_rev")
             db.execute("UPDATE rt_task SET prompt_text='TASK: '||task_id")
             db.execute("PRAGMA user_version=1")
@@ -158,6 +219,7 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
         other.ensure_ready()
         state = other.poll_meeting(mid)
+        self.assertEqual(other.get_appearance()["avatar_style"], "storybook")
         task, = state["active_tasks"]
         self.assertEqual((task["stale"], task["prompt_rev"]), (1, 1))
         self.assertIn("TASK: " + task["task_id"] + "#0.1.1", task["prompt_text"])
