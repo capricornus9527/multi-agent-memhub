@@ -47,17 +47,29 @@ def _valid_sources(sources):
 def _defaults():
     return dict(cloud_dir=None, base_snapshot_id=None, synced_change_seq=None,
                 synced_platforms_hash=None, path_to_scope={}, dir_hints={}, last_push=None,
-                last_auto_push_at=None, last_auto_skip_reason=None, catalog_sources=[])
+                last_auto_push_at=None, last_auto_skip_reason=None, catalog_sources=[],
+                host_roots={}, host_only_overrides=[])
 
 
 class LocalState:
-    def __init__(self, root):
+    def __init__(self, root, *, layouts=None):
+        self.layouts = layouts
         directory = project_path(Path(root) / "data")
         self.path = project_path(directory / "local_state.json")
         self.lock = project_path(directory / "local_state.lock")
 
     def read(self):
         return self.update()
+
+    def _validate_prompts(self, state):
+        # 只校验形状。目录可能暂时离线，不能让只读查询依赖它。
+        from .prompts import HOST_LAYOUTS, validate_host_roots_shape, validate_overrides_shape
+
+        layouts = HOST_LAYOUTS if self.layouts is None else self.layouts
+        if "host_roots" in state:
+            state["host_roots"] = validate_host_roots_shape(state["host_roots"], layouts=layouts)
+        if "host_only_overrides" in state:
+            state["host_only_overrides"] = validate_overrides_shape(state["host_only_overrides"])
 
     def _load(self):
         try:
@@ -77,6 +89,10 @@ class LocalState:
                            and all(isinstance(p, str) for p in paths) for s, paths in hints.items())
                 or not _valid_sources(saved.get("catalog_sources", []))):
             raise HubError("INVALID_STATE", "本机映射或目录来源格式无效，已保留原文件")
+        try:
+            self._validate_prompts(saved)
+        except HubError as exc:
+            raise HubError("INVALID_STATE", "本机宿主配置无效，已保留原文件") from exc
         return saved
 
     def read_readonly(self):
@@ -132,9 +148,15 @@ class LocalState:
         return self._update(changes)
 
     def edit_catalog_sources(self, edit):
-        return self._update({}, edit_sources=edit)["catalog_sources"]
+        return self._update({}, field="catalog_sources", transform=edit)["catalog_sources"]
 
-    def _update(self, changes, edit=None, *, edit_sources=None):
+    def edit_host_roots(self, edit):
+        return self._update({}, field="host_roots", transform=edit)["host_roots"]
+
+    def edit_host_only_overrides(self, edit):
+        return self._update({}, field="host_only_overrides", transform=edit)["host_only_overrides"]
+
+    def _update(self, changes, edit=None, *, field=None, transform=None):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock):
             saved = self._load()
@@ -146,8 +168,9 @@ class LocalState:
                 state["dir_hints"] = {s: list(paths) for s, paths in state["dir_hints"].items()}
                 if edit(state["path_to_scope"], state["dir_hints"]) is False:
                     return state
-            if edit_sources:
-                state["catalog_sources"] = edit_sources(list(state["catalog_sources"]))
+            if transform is not None:
+                state[field] = transform(state[field].copy())
+            self._validate_prompts(state)
             if not _valid_sources(state["catalog_sources"]):
                 invalid("目录来源格式无效")
             if state != saved:

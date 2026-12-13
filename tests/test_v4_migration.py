@@ -284,7 +284,8 @@ class ServiceTests(HubCase):
         saved = state.update(path_to_scope={"D:/x": "甲"}, last_push={"time": now()})
         self.assertEqual(set(saved), {"device_id", "cloud_dir", "base_snapshot_id", "synced_change_seq",
                                       "synced_platforms_hash", "path_to_scope", "dir_hints", "last_push",
-                                      "last_auto_push_at", "last_auto_skip_reason", "catalog_sources"})
+                                      "last_auto_push_at", "last_auto_skip_reason", "catalog_sources",
+                                      "host_roots", "host_only_overrides"})
         with patch("memhub.local_state.os.replace", side_effect=OSError), self.assertRaises(OSError):
             state.update(cloud_dir="other")
         self.assertEqual(LocalState(root).read(), saved)

@@ -241,6 +241,33 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 遇到中断先跑 `sync --apply` 恢复发布意图，再用 `verify` 检查完整性、外键、版本链和两路索引。`index_differences` 记录行号差异，`index_content_differences` 记录全量重算后内容不匹配的行数。仅当索引不一致时，执行 `hub.py rebuild-index` 后复查。重建索引不修改历史记录。
 
+## 全局规则与 Skill 治理（Wave 5 阶段 1）
+
+入口为 `hub.py [--root ROOT] prompts <子命令> [--json]`。整组命令不打开 `hub.sqlite3`，也不写宿主目录。未配置宿主时功能关闭。只配置一个宿主时可清点、检查篇幅和冷备，至少两个宿主才比较共享内容。将下列示例替换为**实际全局配置目录**，不要选择项目仓库。
+
+```powershell
+& $py -B -u -X utf8 hub.py prompts set-root --host antigravity --path 'D:\AI\Antigravity配置'
+& $py -B -u -X utf8 hub.py prompts set-root --host codex --path 'D:\AI\Codex配置'
+& $py -B -u -X utf8 hub.py prompts roots --json
+& $py -B -u -X utf8 hub.py prompts check --readonly
+& $py -B -u -X utf8 hub.py prompts brief --asset global_rules --format markdown
+```
+
+- `check --readonly`、`roots`、`brief` 均只读。普通 `check` 会推进全员一致资产的本机基线、清理过期提醒，配置云盘后还会按需冷备。用 `check --no-export` 仅关闭本次冷备。新增共享规则须插在 `## 宿主专属` 之上。
+- `override --add skills/demo` 将同名资产设为专属，`override --remove skills/demo` 取消例外。可用 `unshare --asset skills/demo --add-override` 移除基线并设为专属。省略 `--add-override` 时，多端同名资产仍可能再次进入共享。用 `remove-root --host codex` 取消本机授权。
+
+源机和新机分别配置同一私有云盘（见下节）并授权各自的宿主根目录。新机先列包核对来源，再生成装配工单。
+
+```powershell
+& $py -B -u -X utf8 hub.py prompts export --dry-run --json
+& $py -B -u -X utf8 hub.py prompts export
+& $py -B -u -X utf8 hub.py prompts restore-brief --list --json
+& $py -B -u -X utf8 hub.py prompts restore-brief --bundle '<bundle_id>' --format markdown
+```
+
+- `export --dry-run` 只预览。正式导出将原始文件写入独立的 `portable/`，同设备内容未变时跳过，`--force` 可强制另发一包。命中密钥或私钥的文件单独跳过，**本机路径、邮箱、手机号可能原样保留**。冷备不随记忆快照或自动推送发布。单文件上限 1 MiB，每包最多 4096 个文件，解压总量上限 64 MiB。
+- `restore-brief --list` 只读。省略 `--bundle` 默认选最新有效清单。校验后仅解包到 `data/staging/restore_<bundle_id>/`，不会覆盖已改动的隔离文件。先审核原样清单、路径替换表和同名冲突，逐项授权后再由宿主执行。两类工单均支持 `--format json|markdown`，默认 Markdown，`--json` 优先。
+
 ## 云盘快照与双机同步
 
 将项目和活跃 SQLite 留在本地磁盘，两台设备各自配置指向同一私有云盘文件夹的路径。**不要把项目、`data/` 或 `views/` 放进 Google Drive 流式盘，也不要复制另一台设备的 `local_state.json`。** 先应用 Markdown 手改，再从管理台「同步与备份」操作，或使用下面的命令。
@@ -261,7 +288,7 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 - `reconfig` 保留本机独立设备标识，在项目内重新生成接入片段并列出可拉取快照。若拉取改变了平台设置，再执行 `config generate --all` 更新片段。全局客户端配置保持原样。
 - 推送只追加不可变快照。**已写入本地云盘目录，待 Google Drive 同步**。卡片上的天数按本机上次成功写入计算，无法证明云端已上传。`status` 仅读头指针和伴随清单等轻量信息，不下载 ZIP。中断后再次 `push` 可续完，期间的新改动仍待下一次推送。
-- `pull` 默认取另一台设备的最新头指针，可用 `cloud pull --snapshot-id <快照ID>` 指定快照。遇到 `CLOUD_SYNCING` 请等待云盘同步完成，发现 `* (1).*` 冲突副本时先核对处理。拉取前本机未备份改动会先生成检查点，原库热备保存在 `data/backups/hub.sqlite3.pre_pull.bak`。
+- `pull` 默认取另一台设备的最新头指针，可用 `cloud pull --snapshot-id <快照ID>` 指定快照。遇到 `CLOUD_SYNCING` 请等待云盘同步完成。云盘根目录直接子项、`snapshots/` 和 `heads/` 中的 `* (1).*` 冲突副本需先处理，`portable/` 不参与该检查。拉取前本机未备份改动会先生成检查点，原库热备保存在 `data/backups/hub.sqlite3.pre_pull.bak`。
 - 合并以远端为底，按 `vuid` 接入本地版本。可变元数据按更新时间和设备标识决胜，详见 `data/backups/merge_log.*.json`。同 ID 的平台配置冲突保留远端，两份内容另存于 `platforms.conflict.*.json`。拉取后重新读取本库的 `vid`，CLI 续写可再传 `--expected-vuid`。
 
 ### 裁决与自动备份

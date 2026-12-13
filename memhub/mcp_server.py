@@ -9,6 +9,7 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .models import HubError, KINDS, REQUIRED_SLOT, compact, invalid, line
+from .prompt_drift import PromptDriftWatcher
 
 
 def _result(payload, failed=False):
@@ -110,7 +111,7 @@ def _validate(key, value, spec):
             invalid(f"{key} 格式不合法")
 
 
-def _invoke(hub, tools, params):
+def _invoke(hub, tools, params, *, agent, watcher):
     failed = False
     try:
         tool = tools.get(params.name)
@@ -134,6 +135,10 @@ def _invoke(hub, tools, params):
             invalid("至少提供 expected_vid 或 expected_vuid")
         operation = hub.sync if op == "sync_md" else getattr(hub, op)
         result = operation(**args)
+        if op == "meta":
+            drift = watcher.check_for_meta(hub.root, agent=agent)
+            if drift is not None:
+                result["prompt_drift"] = drift
     except HubError as exc:
         result, failed = exc.as_dict(), True
     except (OSError, sqlite3.Error) as exc:
@@ -141,12 +146,12 @@ def _invoke(hub, tools, params):
     return _result(result, failed)
 
 
-async def _serve(hub, tools):
+async def _serve(hub, tools, agent, watcher):
     async def on_list_tools(ctx, params):
         return ListToolsResult(tools=list(tools.values()))
 
     async def on_call_tool(ctx, params):
-        return await asyncio.to_thread(_invoke, hub, tools, params)
+        return await asyncio.to_thread(_invoke, hub, tools, params, agent=agent, watcher=watcher)
 
     server = Server("memhub", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
     server.middleware.append(_check_envelope)
@@ -155,9 +160,10 @@ async def _serve(hub, tools):
 
 
 def run(hub, agent="user"):
-    tools = _tools(line(agent, "agent"))
+    agent = line(agent, "agent")
+    tools = _tools(agent)
     try:
         hub.sync(limit=16)
     except (HubError, OSError, sqlite3.Error) as exc:
         logging.warning("启动同步暂缓，待下次重试：%s", exc)
-    asyncio.run(_serve(hub, tools))
+    asyncio.run(_serve(hub, tools, agent.lower(), PromptDriftWatcher()))

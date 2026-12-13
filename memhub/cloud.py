@@ -196,7 +196,10 @@ def _valid(m, sid):
 def _catalog(directory):
     snapshots, heads, warnings = {}, {}, []
     if directory:
-        warnings.extend(str(p.relative_to(directory)) for p in directory.rglob("* (1).*"))
+        copies = set(directory.glob("* (1).*"))
+        for name in ("snapshots", "heads"):
+            copies.update((directory / name).rglob("* (1).*"))
+        warnings = sorted(str(p.relative_to(directory)) for p in copies)
         for path in (directory / "snapshots").glob("*.manifest.json"):
             sid = path.name.removesuffix(".manifest.json")
             if not is_uuid4(sid):

@@ -143,6 +143,33 @@ def parser(json_errors=False):
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return sub
 
+    prompts = command("prompts", "全局规则与 Skill 治理").add_subparsers(dest="operation", required=True)
+    subcommand(prompts, "roots", help="列出本机宿主及专属例外")
+    p = subcommand(prompts, "set-root", help="授权一个宿主根目录")
+    p.add_argument("--host", dest="host_id", required=True)
+    p.add_argument("--path", required=True)
+    subcommand(prompts, "remove-root", help="取消宿主授权").add_argument("--host", dest="host_id", required=True)
+    override = subcommand(prompts, "override", help="管理专属例外").add_mutually_exclusive_group(required=True)
+    override.add_argument("--add")
+    override.add_argument("--remove")
+    p = subcommand(prompts, "unshare", help="从本机共享基线移除资产")
+    p.add_argument("--asset", dest="asset_id", required=True)
+    p.add_argument("--add-override", action="store_true")
+    p = subcommand(prompts, "check", help="检查漂移，按需推进基线和冷备")
+    p.add_argument("--readonly", action="store_true")
+    p.add_argument("--no-export", dest="export", action="store_false")
+    p = subcommand(prompts, "export", help="发布独立冷备")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    align = subcommand(prompts, "brief", help="预览对齐工单")
+    align.add_argument("--asset", dest="asset_id")
+    restore = subcommand(prompts, "restore-brief", help="列出冷备或在隔离目录生成新机装配工单")
+    choice = restore.add_mutually_exclusive_group()
+    choice.add_argument("--list", dest="list_bundles", action="store_true")
+    choice.add_argument("--bundle", dest="bundle_id")
+    for p in (align, restore):
+        p.add_argument("--format", choices=("json", "markdown"))
+
     catalog = command("catalog", "本机资料目录").add_subparsers(dest="operation", required=True)
     subcommand(catalog, "sources", help="查看来源白名单")
     p = subcommand(catalog, "add-source", help="添加本机资料来源")
@@ -217,6 +244,23 @@ def doctor(hub):
 
 def dispatch(command, root, **params):
     root = project_path(root)
+    if command == "prompts":
+        from . import portable, prompts
+
+        operation = params.pop("operation")
+        params.pop("format", None)
+        if operation == "override":
+            action = "add" if params.get("add") is not None else "remove"
+            return prompts.update_host_only_override(root, params[action], action=action)
+        if operation == "restore-brief" and params.pop("list_bundles", False):
+            return portable.list_portable_bundles(root)
+        operations = {
+            "roots": prompts.get_prompt_roots, "set-root": prompts.set_host_root,
+            "remove-root": prompts.remove_host_root, "unshare": prompts.unshare_asset,
+            "check": prompts.check_prompts, "brief": prompts.build_alignment_brief,
+            "export": portable.export_portable, "restore-brief": portable.build_restore_brief,
+        }
+        return operations[operation](root, **params)
     if command == "cloud":
         from .cloud import Cloud
         operation = params.pop("operation").replace("-", "_")
@@ -305,6 +349,17 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     if result is not None:
+        if not as_json and args["command"] == "prompts" and sys.stdout is not None:
+            if args.get("format") == "markdown" and "bundles" in result:
+                print("# 冷备包列表\n")
+                for bundle in result["bundles"]:
+                    print(f"- {bundle['created_at']}  `{bundle['bundle_id']}`  {bundle['file_count']} 个文件")
+                if not result["bundles"]:
+                    print("暂无可用冷备包。")
+                return 0
+            if args.get("format") != "json" and "brief_markdown" in result:
+                print(result["brief_markdown"])
+                return 0
         if not as_json and args["command"] == "brief" and sys.stdout is not None:
             print(result.get("markdown") or result.get("path", ""))
             return 0

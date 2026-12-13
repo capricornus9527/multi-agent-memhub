@@ -1,0 +1,764 @@
+"""多宿主规则与 Skill 的只读清点、对齐判定及本机共同祖先。"""
+from contextlib import contextmanager, ExitStack, suppress
+from dataclasses import dataclass
+import difflib
+import hashlib
+from itertools import combinations
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from types import MappingProxyType
+import uuid
+import _winapi
+
+from .catalog import open_file, plain_directory, plain_file, verified_info
+from .config import project_path
+from .db import file_lock
+from .local_state import LocalState
+from .models import HubError, compact, invalid, line, now
+
+
+@dataclass(frozen=True)
+class HostLayout:
+    host_id: str
+    rules_file: str
+    extra_host_rules_glob: str | None
+    skills_dir: str
+
+
+HOST_LAYOUTS = MappingProxyType({
+    "antigravity": HostLayout("antigravity", "AGENTS.md", "rules/*.md", "skills"),
+    "codex": HostLayout("codex", "AGENTS.md", None, "skills"),
+})
+NORMALIZATION_VERSION = 1
+BASELINE_SCHEMA_VERSION = 1
+MAX_FILE_BYTES = 1_048_576
+GLOBAL_RULES_CHAR_WARN_THRESHOLD = 12_000
+SHARED_RULE_PLACEMENT_NOTE = "新增共享规则须插在 `## 宿主专属` 之上"
+
+
+def validate_host_id(host_id, *, layouts=HOST_LAYOUTS):
+    if (not isinstance(host_id, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", host_id)
+            or host_id not in layouts or layouts[host_id].host_id != host_id):
+        invalid("宿主标识未注册或格式错误")
+    return host_id
+
+
+def _single_line(value, name):
+    text = line(value, name, 32767)
+    if text != value or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", value):
+        invalid(f"{name} 不能含首尾空白、控制符或无效字符")
+    return text
+
+
+def normalize_override_asset_id(asset_id):
+    asset_id = _single_line(asset_id, "asset_id").casefold()
+    if asset_id == "global_rules":
+        return asset_id
+    prefix, _, name = asset_id.partition("/")
+    if (prefix != "skills" or not name or name != name.strip() or name.startswith(".")
+            or ".." in name or "/" in name or "\\" in name or ":" in name):
+        invalid("资产标识须为 global_rules 或 skills/<name>")
+    return asset_id
+
+
+def validate_host_roots_shape(value, *, layouts=HOST_LAYOUTS):
+    if not isinstance(value, dict):
+        invalid("host_roots 必须为对象")
+    return {validate_host_id(host, layouts=layouts): _single_line(path, "宿主目录")
+            for host, path in value.items()}
+
+
+def validate_overrides_shape(value):
+    if not isinstance(value, list):
+        invalid("host_only_overrides 必须为列表")
+    return list(dict.fromkeys(normalize_override_asset_id(item) for item in value))
+
+
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_HOST_SECTION = re.compile(r"##[ \t]+宿主专属[ \t]*")
+_HEADING = re.compile(r"#{1,2}(?:[ \t]+.*)?")
+
+
+def _frontmatter_length(lines):
+    if not lines or lines[0].rstrip() != "---":
+        return 0
+    offset = len(lines[0])
+    for index in range(1, len(lines)):
+        raw = lines[index]
+        body = raw.rstrip()
+        offset += len(raw)
+        if body in ("---", "..."):
+            return offset
+        if (_FENCE.match(body) or re.match(r"^[ \t]*#{2,}(?:[ \t]|$)", body)
+                or body and not re.match(r"^(?:[ \t#]|- |[\w.-]+:)", body)):
+            return 0
+    return 0
+
+
+def split_markdown_sections(text, *, allow_frontmatter=False):
+    text = text.removeprefix("\ufeff")
+    lines = text.splitlines(keepends=True)
+    prefix = _frontmatter_length(lines) if allow_frontmatter else 0
+    start = end = None
+    offset = 0
+    fence = None
+    hits = 0
+    for raw in lines:
+        if offset < prefix:
+            offset += len(raw)
+            continue
+        body = raw.rstrip("\r\n")
+        marker = _FENCE.fullmatch(body)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif _HOST_SECTION.fullmatch(body):
+            hits += 1
+            start = offset
+        elif start is not None and end is None and _HEADING.fullmatch(body):
+            end = offset
+        offset += len(raw)
+    if fence or hits > 1:
+        reason = "unclosed_code_fence" if fence else "duplicate_host_section"
+        return dict(status="unclassified", shared=None, host_only=None, warnings=[reason])
+    if start is None:
+        return dict(status="classified", shared=text, host_only="", warnings=["missing_host_section"])
+    return dict(status="classified", shared=text[:start] + (text[end:] if end is not None else ""),
+                host_only=text[start:end], warnings=["content_after_host_section"] if end is not None else [])
+
+
+def normalize_shared_text(text):
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    return "\n".join(row.rstrip() for row in text.split("\n")).strip("\n")
+
+
+def is_reparse_or_link(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return bool(stat.S_ISLNK(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or os.path.isjunction(path))
+
+
+def _overlap(a, b):
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def resolve_host_root_dir(raw_path, *, hub_root):
+    raw = str(raw_path) if isinstance(raw_path, Path) else raw_path
+    path = plain_directory(_single_line(raw, "宿主目录"))
+    root = project_path(hub_root)
+    for name in ("data", "views", "integrations"):
+        protected = root / name
+        if _overlap(path, protected) or _overlap(path, protected.resolve()):
+            invalid("宿主目录不能与项目数据、视图或接入目录重叠")
+    return path
+
+
+def _local_dir(root, *parts):
+    """逐级检查本机专用目录，不能先 resolve 跟随重解析点再校验。"""
+    path = project_path(root)
+    for name in ("data", *parts):
+        path /= name
+        if is_reparse_or_link(path):
+            invalid("治理目录不能经过链接或重解析点")
+        if path.exists():
+            plain_directory(path)
+    return path
+
+
+@contextmanager
+def _pinned_dir(root, *parts, create=True):
+    """写入前逐级固定目录，不共享删除权限，防止校验后被重命名换成 Junction。"""
+    path = project_path(root)
+    # 仅 FILE_READ_ATTRIBUTES 不会触发 Windows 共享检查。
+    list_directory, share_read_write = 1, 0x1 | 0x2
+    backup_semantics, open_reparse = 0x02000000, 0x00200000
+    with ExitStack() as pins:
+        for name in ("data", *parts):
+            path /= name
+            if create and not path.exists():
+                path.mkdir(exist_ok=True)
+            handle = _winapi.CreateFile(str(path), list_directory, share_read_write, 0, _winapi.OPEN_EXISTING,
+                                        backup_semantics | open_reparse, 0)
+            pins.callback(_winapi.CloseHandle, handle)
+            plain_directory(path)
+        yield path
+
+
+def _local_state(root, layouts):
+    data = _local_dir(root)
+    if data.exists():
+        for path in (data / "local_state.json", data / "local_state.lock"):
+            if path.exists() or is_reparse_or_link(path):
+                plain_file(path)
+    return LocalState(root, layouts=layouts)
+
+
+def get_prompt_roots(root, *, layouts=HOST_LAYOUTS):
+    state = _local_state(root, layouts).read_readonly()
+    return {key: state[key] for key in ("host_roots", "host_only_overrides")}
+
+
+def set_host_root(root, host_id, path, *, layouts=HOST_LAYOUTS):
+    host = validate_host_id(host_id, layouts=layouts)
+    path = resolve_host_root_dir(path, hub_root=root)
+    with _pinned_dir(root):
+        state = _local_state(root, layouts)
+        return dict(host_roots=state.edit_host_roots(lambda roots: roots | {host: str(path)}))
+
+
+def remove_host_root(root, host_id, *, layouts=HOST_LAYOUTS):
+    host = validate_host_id(host_id, layouts=layouts)
+    with _pinned_dir(root):
+        state = _local_state(root, layouts)
+        return dict(host_roots=state.edit_host_roots(
+            lambda roots: {h: path for h, path in roots.items() if h != host}))
+
+
+def update_host_only_override(root, asset_id, *, action):
+    asset_id = normalize_override_asset_id(asset_id)
+    if action not in ("add", "remove"):
+        invalid("action 必须为 add 或 remove")
+
+    def edit(ids):
+        return ids + [asset_id] if action == "add" else [key for key in ids if key != asset_id]
+
+    with _pinned_dir(root):
+        return dict(host_only_overrides=_local_state(root, HOST_LAYOUTS).edit_host_only_overrides(edit))
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_bytes(path, info, limit=None):
+    with open_file(path) as stream:
+        actual = verified_info(stream, info)
+        if limit is not None and actual.st_size > limit:
+            invalid("文件已超出体积限制")
+        return stream.read() if limit is None else stream.read(limit)
+
+
+def _aux_text(text):
+    rows = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return "\n".join(row.rstrip() for row in rows)
+
+
+def _parse_file(raw, markdown, *, allow_frontmatter=False):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if markdown:
+            return dict(status="unclassified", warnings=["invalid_utf8"], shared=None)
+        return dict(sha256=hashlib.sha256(raw).hexdigest())
+    if not markdown:
+        return dict(sha256=_sha(_aux_text(text)))
+    parsed = split_markdown_sections(text, allow_frontmatter=allow_frontmatter)
+    if parsed["status"] == "unclassified":
+        return dict(status="unclassified", warnings=parsed["warnings"], shared=None)
+    shared = normalize_shared_text(parsed["shared"])
+    return dict(status="present", shared=shared, chars=len(shared), sha256=_sha(shared),
+                warnings=parsed["warnings"])
+
+
+def _ignored(name):
+    name = name.casefold()
+    return name.startswith(".") or name == "__pycache__" or name.endswith((".key", ".pyc"))
+
+
+class _HostScan:
+    def __init__(self, directory, layout, excluded, cache):
+        self.base = directory
+        self.layout = layout
+        self.host = layout.host_id
+        self.excluded = excluded
+        self.cache = cache
+
+    def exclude(self, path, reason):
+        self.excluded.append(dict(host=self.host, path=path.relative_to(self.base).as_posix(), reason=reason))
+
+    def children(self, directory):
+        if is_reparse_or_link(directory):
+            self.exclude(directory, "reparse_point")
+            return
+        if not directory.exists():
+            return
+        for path in sorted(plain_directory(directory).iterdir(), key=lambda f: f.name.casefold()):
+            if _ignored(path.name):
+                self.exclude(path, "excluded_name")
+            else:
+                yield path
+
+    def file(self, path, *, markdown=False, allow_frontmatter=False):
+        if is_reparse_or_link(path):
+            self.exclude(path, "reparse_point")
+            return None
+        if not path.is_file():
+            return None
+        if path.lstat().st_nlink != 1:
+            self.exclude(path, "hardlink")
+            return None
+        info = plain_file(path)
+        if info.st_size > MAX_FILE_BYTES:
+            self.exclude(path, "too_large")
+            return None
+        # 仅在 MCP 进程中缓存；即使命中，也先核对本次目录、链接和文件类型。
+        key = self.host, str(path)
+        stamp = info.st_size, info.st_mtime_ns
+        cached = self.cache.get(key) if self.cache is not None else None
+        if cached and cached[:2] == stamp:
+            return cached[2]
+        parsed = _parse_file(_read_bytes(path, info, MAX_FILE_BYTES), markdown,
+                             allow_frontmatter=allow_frontmatter)
+        if self.cache is not None:
+            self.cache[key] = (*stamp, parsed)
+        return parsed
+
+    def skill(self, directory, asset_id, aux_paths):
+        main = None
+        main_excluded = False
+        hashes = {}
+        todo = [directory]
+        while todo:
+            for path in self.children(todo.pop()):
+                key = path.relative_to(directory).as_posix().casefold()
+                if is_reparse_or_link(path):
+                    self.exclude(path, "reparse_point")
+                    if key == "skill.md":
+                        main_excluded = True
+                    continue
+                if key == "skill.md":
+                    main = result = self.file(path, markdown=True, allow_frontmatter=True)
+                    main_excluded = result is None
+                elif path.is_dir():
+                    todo.append(path)
+                    continue
+                else:
+                    result = self.file(path)
+                if result is None:
+                    continue
+                if key in hashes:
+                    invalid("Skill 文件路径大小写折叠后重名")
+                if "sha256" in result:
+                    hashes[key] = result["sha256"]
+                    if aux_paths is not None and key != "skill.md":
+                        aux_paths[asset_id, self.host, key] = path
+        if main is None:
+            main = (dict(status="unclassified", warnings=["skill_md_excluded"]) if main_excluded
+                    else dict(status="missing", warnings=["missing_skill_md"]))
+        item = dict(main, file_hashes=hashes, has_main="skill.md" in hashes, main_excluded=main_excluded)
+        if item["has_main"]:
+            item["sha256"] = _sha(compact(sorted(hashes.items())))
+        return item
+
+    def scan(self, threshold, aux_paths):
+        assets = {}
+        rules = self.file(self.base / self.layout.rules_file, markdown=True)
+        if rules:
+            if rules.get("chars", 0) > threshold:
+                rules = dict(rules, warnings=rules["warnings"] + ["global_rules_char_limit_exceeded"])
+            assets["global_rules"] = rules
+        extra = self.layout.extra_host_rules_glob
+        if extra:
+            pattern = Path(extra)
+            for path in self.children(self.base / pattern.parent):
+                if path.match(pattern.name):
+                    result = self.file(path)
+                    if result:
+                        rel = path.relative_to(self.base).as_posix()
+                        assets[f"host_rules/{self.host}/{rel}"] = dict(result, status="present", warnings=[])
+        for path in self.children(self.base / self.layout.skills_dir):
+            try:
+                asset_id = normalize_override_asset_id(f"skills/{path.name}")
+            except HubError:
+                self.exclude(path, "invalid_asset_name")
+                continue
+            if asset_id in assets:
+                invalid("Skill 名称大小写折叠后重名")
+            if is_reparse_or_link(path):
+                if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
+                    assets[asset_id] = dict(status="linked", warnings=[])
+                else:
+                    self.exclude(path, "reparse_point")
+            elif path.is_dir():
+                assets[asset_id] = self.skill(path, asset_id, aux_paths)
+        return assets
+
+
+def _atomic_text(path, text):
+    temp = path.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("xb") as stream:
+            stream.write(text.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _ancestor_file(asset_id, digest):
+    # 新旧版本使用不同文件名，baseline.json 是唯一发布点。
+    return f"ancestors/asset-{_sha(asset_id)[:24]}-{digest}.txt"
+
+
+def _read_local(path):
+    return _read_bytes(path, plain_file(path)).decode("utf-8")
+
+
+class GovernanceBaseline:
+    def __init__(self, root, *, layouts=HOST_LAYOUTS):
+        self.root = project_path(root)
+        self.layouts = layouts
+        self.directory = self.root / "data/governance"
+        self.path = self.directory / "baseline.json"
+        self.lock = self.directory / "baseline.lock"
+
+    def read_readonly(self):
+        directory = _local_dir(self.root, "governance")
+        empty = dict(schema_version=BASELINE_SCHEMA_VERSION, normalization=NORMALIZATION_VERSION, assets={})
+        if not directory.exists():
+            return empty
+        try:
+            data = json.loads(_read_local(self.path))
+            if (not isinstance(data, dict) or data.get("schema_version") != BASELINE_SCHEMA_VERSION
+                    or data.get("normalization") != NORMALIZATION_VERSION
+                    or not isinstance(data.get("assets"), dict)):
+                raise ValueError
+            for key, item in data["assets"].items():
+                hosts = item["aligned_hosts"]
+                digest = item["aligned_sha256"]
+                if (not isinstance(hosts, list) or not hosts or not all(isinstance(h, str) for h in hosts)
+                        or not re.fullmatch("[0-9a-f]{64}", digest)
+                        or item["ancestor_file"] != _ancestor_file(key, digest)):
+                    raise ValueError
+            return data
+        except FileNotFoundError:
+            return empty
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise HubError("INVALID_STATE", "本机治理基线无效，已保留原文件") from exc
+
+    def read_ancestor(self, asset_id):
+        entry = self.read_readonly()["assets"].get(asset_id)
+        return self._ancestor(entry)
+
+    def _ancestor(self, entry):
+        if not entry:
+            return None
+        _local_dir(self.root, "governance", "ancestors")
+        try:
+            return _read_local(self.directory / entry["ancestor_file"])
+        except FileNotFoundError:
+            # 扫描后基线可能已换代，不能把新祖先混入旧判定。
+            return None
+
+    @contextmanager
+    def _write_lock(self):
+        with _pinned_dir(self.root, "governance", "ancestors"):
+            if self.lock.exists() or is_reparse_or_link(self.lock):
+                plain_file(self.lock)
+            with file_lock(self.lock):
+                yield
+
+    def advance(self, updates, *, expected_roots, expected_overrides):
+        """只接收已全员对齐的清点项。锁内复核配置和清点时所见的上次基线。"""
+        if not updates:
+            return []
+        with self._write_lock():
+            config = get_prompt_roots(self.root, layouts=self.layouts)
+            if (config["host_roots"] != expected_roots
+                    or config["host_only_overrides"] != expected_overrides):
+                return []
+            hosts = sorted(config["host_roots"])
+            data = self.read_readonly()
+            assets = data["assets"]
+            advanced, new_files, old_files = [], {}, []
+            for key, item in updates.items():
+                previous = assets.get(key)
+                if (len(hosts) < 2 or hosts != sorted(item["hosts"]) or item["status"] != "aligned"
+                        or item["scope"] != "shared" or key in config["host_only_overrides"]
+                        or previous != item["baseline"]):
+                    continue
+                first = item["hosts"][hosts[0]]
+                digest = first.get("sha256")
+                if (key.startswith("skills/") and any(not v.get("has_main") or v.get("main_excluded")
+                                                     for v in item["hosts"].values())):
+                    continue
+                if (not digest or not re.fullmatch("[0-9a-f]{64}", digest)
+                        or any(v["status"] != "present" or v.get("sha256") != digest
+                               for v in item["hosts"].values())):
+                    continue
+                if previous and previous["aligned_sha256"] == digest and previous["aligned_hosts"] == hosts:
+                    continue
+                ref = _ancestor_file(key, digest)
+                if previous is None or previous["ancestor_file"] != ref:
+                    new_files[self.directory / ref] = first["shared"]
+                    if previous:
+                        old_files.append(self.directory / previous["ancestor_file"])
+                assets[key] = dict(aligned_sha256=digest, aligned_hosts=hosts, aligned_at=now(),
+                                   ancestor_file=ref)
+                if "file_hashes" in first:
+                    assets[key]["file_hashes"] = first["file_hashes"]
+                advanced.append(key)
+            if advanced:
+                try:
+                    for path, text in new_files.items():
+                        _atomic_text(path, text)
+                    _atomic_text(self.path, compact(data))
+                except OSError:
+                    for path in new_files:
+                        path.unlink(missing_ok=True)
+                    raise
+                for path in old_files:
+                    # 元数据已提交，读者持有旧祖先时允许延后清理。
+                    with suppress(OSError):
+                        path.unlink()
+            return advanced
+
+    def remove_asset(self, asset_id):
+        if asset_id not in self.read_readonly()["assets"]:
+            return False
+        with self._write_lock():
+            data = self.read_readonly()
+            entry = data["assets"].pop(asset_id, None)
+            if not entry:
+                return False
+            _atomic_text(self.path, compact(data))
+            with suppress(OSError):
+                (self.directory / entry["ancestor_file"]).unlink()
+            return True
+
+
+def unshare_asset(root, asset_id, *, add_override=False):
+    asset_id = normalize_override_asset_id(asset_id)
+    if add_override:
+        update_host_only_override(root, asset_id, action="add")
+    removed = GovernanceBaseline(root).remove_asset(asset_id)
+    return dict(asset_id=asset_id, removed=removed, **get_prompt_roots(root))
+
+
+def _classify(entries, baseline, shared, store):
+    if any(v["status"] == "linked" for v in entries.values()):
+        return dict(status="linked")
+    if shared and len(entries) >= 2 and any(v["status"] == "host_unavailable" for v in entries.values()):
+        return dict(status="host_unavailable")
+    if any(v["status"] == "unclassified" for v in entries.values()):
+        return dict(status="unclassified")
+    if any(v.get("has_main") is False for v in entries.values()):
+        # 只有曾共享入口且仍有有效副本时，缺入口才是可询问的删除。
+        if (not baseline or not any(v.get("has_main") for v in entries.values())
+                or ("skill.md" not in baseline.get("file_hashes", {}) and not store._ancestor(baseline))):
+            return dict(status="unclassified")
+    if not shared or len(entries) < 2:
+        return dict(status="host_only" if not shared else "single_host")
+    hashes = {host: entry.get("sha256") for host, entry in entries.items()}
+    if None not in hashes.values() and len(set(hashes.values())) == 1:
+        return dict(status="aligned")
+    if not baseline:
+        return dict(status="conflict", reason="uninitialized_conflict")
+    base = baseline["aligned_sha256"]
+    old = baseline["aligned_hosts"]
+    changed = [host for host, digest in hashes.items() if digest != base]
+    if old and all(hashes.get(host) == base for host in old):
+        return dict(status="unilateral", reason="new_host_onboarding", source_host=old[0],
+                    target_hosts=changed)
+    if len(changed) == 1 and changed[0] in old:
+        host = changed[0]
+        if entries[host]["status"] == "missing" or not entries[host].get("shared"):
+            return dict(status="unilateral", reason="single_host_delete", missing_host=host)
+        return dict(status="unilateral", reason="single_host_edit", source_host=host,
+                    target_hosts=[h for h in entries if h != host])
+    return dict(status="conflict", reason="multi_host_conflict")
+
+
+def _affected(item):
+    return (item["scope"] == "shared"
+            and (item["status"] not in ("aligned", "linked") or bool(item["warnings"])))
+
+
+def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
+                     char_warn_threshold=GLOBAL_RULES_CHAR_WARN_THRESHOLD, _aux_paths=None):
+    config = get_prompt_roots(root, layouts=layouts)
+    roots = config["host_roots"]
+    hosts = sorted(roots)
+    assets, excluded, unavailable = {}, [], []
+    report = dict(**config, assets=assets, excluded=excluded, unavailable_hosts=unavailable, drift_fp=None)
+    if not hosts:
+        return report
+    store = GovernanceBaseline(root)
+    baseline = store.read_readonly()["assets"]
+    inventory = {}
+    for host in hosts:
+        try:
+            directory = resolve_host_root_dir(roots[host], hub_root=root)
+            scan = _HostScan(directory, layouts[host], excluded, cache)
+            inventory[host] = scan.scan(char_warn_threshold, _aux_paths)
+        except (OSError, HubError):
+            unavailable.append(host)
+            inventory[host] = {}
+
+    keys = set(baseline).union(*inventory.values())
+    fingerprint = []
+    for key in sorted(keys):
+        present = {h: items[key] for h, items in inventory.items() if key in items}
+        previous = baseline.get(key)
+        shared = (previous is not None or len(present) >= 2) and key not in config["host_only_overrides"]
+        entries = {h: present.get(h, dict(status="host_unavailable" if h in unavailable else "missing"))
+                   for h in hosts}
+        warnings = sorted({w for entry in present.values() for w in entry["warnings"]})
+        verdict = _classify(entries, previous, shared, store)
+        item = dict(asset_id=key, scope="shared" if shared else "host_only", hosts=entries,
+                    baseline=previous, warnings=warnings, **verdict)
+        assets[key] = item
+        if len(hosts) >= 2 and _affected(item):
+            fingerprint.append((key, item["status"], tuple(warnings)))
+    if fingerprint:
+        report["drift_fp"] = _sha(compact(fingerprint))[:16]
+    return report
+
+
+def check_prompts(root, *, readonly=False, export=True, layouts=HOST_LAYOUTS,
+                  char_warn_threshold=GLOBAL_RULES_CHAR_WARN_THRESHOLD):
+    from .prompt_drift import cleanup_stale_seen, snapshot_seen
+
+    seen = snapshot_seen(root, layouts=layouts) if not readonly else set()
+    report = evaluate_prompts(root, layouts=layouts, char_warn_threshold=char_warn_threshold)
+    report.update(advanced=[], cleaned_seen=0)
+    if readonly or not report["host_roots"]:
+        return report
+    updates = {key: item for key, item in report["assets"].items() if item["status"] == "aligned"}
+    report["advanced"] = GovernanceBaseline(root, layouts=layouts).advance(
+        updates, expected_roots=report["host_roots"], expected_overrides=report["host_only_overrides"])
+    report["cleaned_seen"] = cleanup_stale_seen(root, active_fp=report["drift_fp"], snapshot=seen, layouts=layouts)
+    if export:
+        from .portable import export_portable
+
+        try:
+            if _local_state(root, layouts).read_readonly().get("cloud_dir"):
+                report["export"] = export_portable(root, layouts=layouts)
+        except Exception as exc:
+            # 本机检查和基线提交已经完成，冷备失败不改变治理结论。
+            report["export"] = dict(exported=False, reason="error", error=str(exc))
+            report["warnings"] = [f"独立冷备导出失败，已保留本机检查结果。{exc}"]
+        if "export" in report:
+            # 联合报告只列资产元数据，不能从治理区旁路带回跳过文件的原文。
+            for item in report["assets"].values():
+                for entry in item["hosts"].values():
+                    entry.pop("shared", None)
+    return report
+
+
+def _advice(item):
+    reason = item.get("reason")
+    if reason == "new_host_onboarding":
+        targets = "、".join(item["target_hosts"])
+        return f"新宿主接入。建议从仍符合基线的 {item['source_host']} 同步到 {targets}，禁止反向覆盖老宿主。"
+    if reason == "single_host_edit":
+        return f"单边修改。建议以 {item['source_host']} 为参考源，同步到 {'、'.join(item['target_hosts'])}。"
+    if reason == "single_host_delete":
+        return f"{item['missing_host']} 缺少文件或共享区已清空。请确认恢复该端、同步删除或移出共享。"
+    if item["status"] == "conflict":
+        label = "未初始化分歧" if reason == "uninitialized_conflict" else "多端分歧"
+        return f"{label}。请对照各端原文并指定基准端。"
+    if item["status"] == "unclassified":
+        if {"missing_skill_md", "skill_md_excluded"} & set(item["warnings"]):
+            return "无法归类。请先核对缺失或被排除的 SKILL.md。"
+        return "无法归类。请先修复未闭合围栏、重复分区标题或文本编码，再检查。"
+    if item["status"] == "host_unavailable":
+        return "宿主不可用。请先核对根目录及读取权限。"
+    return "请核对结构和篇幅告警。"
+
+
+def _diff(old, new, source, target):
+    return "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(), source, target, lineterm=""))
+
+
+def _block(text, language=""):
+    fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def _aux_diffs(item, paths):
+    """无祖先时对照各端，不指定来源。只为不同的文件复读正文，复核后才展示。"""
+    files = {host: entry.get("file_hashes", {}) for host, entry in item["hosts"].items()}
+    result = {}
+    for name in sorted(set().union(*files.values()) - {"skill.md"}):
+        hashes = {host: entries.get(name) for host, entries in files.items()}
+        if len(set(hashes.values())) == 1:
+            continue
+        texts = {}
+        for host, digest in hashes.items():
+            if digest is None:
+                texts[host] = ""
+                continue
+            path = paths[item["asset_id"], host, name]
+            try:
+                text = _aux_text(_read_bytes(path, plain_file(path), MAX_FILE_BYTES).decode("utf-8"))
+            except (OSError, HubError, UnicodeDecodeError):
+                continue
+            if _sha(text) == digest:
+                texts[host] = text
+        diffs = [_diff(texts[a], texts[b], f"{a}/{name}", f"{b}/{name}")
+                 for a, b in combinations(texts, 2) if hashes[a] != hashes[b]]
+        result[name] = dict(hashes=hashes, diffs=diffs)
+    return result
+
+
+def build_alignment_brief(root, *, asset_id=None, layouts=HOST_LAYOUTS):
+    if asset_id is not None:
+        asset_id = normalize_override_asset_id(asset_id)
+    paths = {}
+    report = evaluate_prompts(root, layouts=layouts, _aux_paths=paths)
+    store = GovernanceBaseline(root)
+    lines = ["# 提示词与 Skill 对齐工单", SHARED_RULE_PLACEMENT_NOTE, "请用户确认后再修改宿主文件。"]
+    assets = {}
+    for key, item in report["assets"].items():
+        if (asset_id is not None and key != asset_id) or not _affected(item) or len(item["hosts"]) < 2:
+            continue
+        ancestor = store._ancestor(item["baseline"])
+        advice = _advice(item)
+        diffs = {}
+        assets[key] = dict(item, advice=advice, ancestor=ancestor, diffs=diffs)
+        lines.extend([f"## {key} · {item['status']}", advice])
+        if item["warnings"]:
+            lines.append("告警 " + "、".join(item["warnings"]))
+        lines.append("### 共同祖先")
+        if ancestor is not None:
+            lines.append(_block(ancestor))
+        else:
+            lines.append("共同祖先已不可用，请重新检查。" if item["baseline"] else "尚无对齐基线。")
+        old_files = (item["baseline"] or {}).get("file_hashes", {})
+        if ancestor is None and key.startswith("skills/"):
+            changes = _aux_diffs(item, paths)
+            assets[key]["file_diffs"] = changes
+            for entry in item["hosts"].values():
+                entry.pop("file_hashes", None)
+            for name, change in changes.items():
+                lines.append(f"### 目录文件差异 {name}")
+                lines.extend(f"- {host}  {digest or '缺失'}" for host, digest in change["hashes"].items())
+                lines.extend(_block(diff, "diff") for diff in change["diffs"] if diff)
+        for host, entry in item["hosts"].items():
+            lines.append(f"### {host} · {entry['status']}")
+            shared = entry.get("shared")
+            if shared is not None:
+                lines.append(_block(shared))
+            if entry["status"] not in ("present", "missing"):
+                continue
+            diff = _diff(ancestor or "", shared or "", "ancestor" if ancestor is not None else "/dev/null", host)
+            files = entry.get("file_hashes", {})
+            changed = sorted(f for f in old_files.keys() | files.keys()
+                             if f != "skill.md" and old_files.get(f) != files.get(f))
+            if ancestor is not None and changed:
+                lines.append("目录文件差异 " + "、".join(changed))
+            diffs[host] = diff
+            if diff:
+                lines.append(_block(diff, "diff"))
+    return dict(placement_note=SHARED_RULE_PLACEMENT_NOTE, assets=assets,
+                brief_markdown="\n\n".join(lines))
