@@ -6,7 +6,9 @@
   <title>MemHub · 个人 AI 记忆副驾</title>
   <link rel="icon" href="/assets/icon.ico">
   <link rel="stylesheet" href="/assets/app.css">
+  <link rel="stylesheet" href="/assets/roundtable.css">
   <script src="/assets/app.js" defer></script>
+  <script src="/assets/roundtable.js" defer></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true">
@@ -281,10 +283,10 @@
             <strong>🏆 成果证据账本</strong>
             <small>按项目整理有据可查的真实成果与履历素材</small>
           </button>
-          <div class="tool-tile placeholder-tile" aria-hidden="true">
-            <strong>➕ 预留扩展栏位</strong>
-            <small>后续有新顺手小功能，直接往这里加卡片</small>
-          </div>
+          <button data-tool="roundtable" class="tool-tile" aria-selected="false">
+            <strong>💬 多 AI 圆桌</strong>
+            <small>多模型微信式群聊协作，一键总结沉淀</small>
+          </button>
         </div>
 
         <!-- 工具 1：本机资料架 -->
@@ -373,6 +375,7 @@
           <small id="portfolioStats" class="hint" role="status"></small>
           <div id="portfolioLedger" class="stack-sm"></div>
         </article>
+        <article id="tool-roundtable" class="card rt-shell" hidden></article>
       </section>
 
       <!-- ================= 4. 设置与同步（低频维护全收在这里） ================= -->

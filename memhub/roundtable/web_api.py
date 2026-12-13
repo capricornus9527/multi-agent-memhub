@@ -18,6 +18,10 @@ def _fields(args, required=(), optional=()):
         invalid("缺少参数 " + ", ".join(sorted(missing)))
     if "request_id" in args:
         line(args["request_id"], "request_id")
+    if "expected_state_version" in args and type(args["expected_state_version"]) is not int:
+        invalid("expected_state_version 必须为整数")
+    if "forced_task_id" in args:
+        line(args["forced_task_id"], "forced_task_id")
     return args
 
 
@@ -60,7 +64,8 @@ def write(server, route, key, body):
     if route == "rt_create":
         return engine.create_meeting(**_fields(body, ("request_id", *_CREATE), _OPTIONS))
     if route == "rt_ingest":
-        return engine.ingest_web_reply(key, **_fields(body, ("request_id", "raw_text"), ("forced_seat_id",)))
+        return engine.ingest_web_reply(key, **_fields(body, ("request_id", "raw_text"),
+                                                      ("forced_seat_id", "forced_task_id")))
     if route == "rt_interject":
         return engine.host_interject(key, **_fields(body, ("request_id", "text")))
     action = line(body.get("action"), "action")
@@ -75,7 +80,10 @@ def write(server, route, key, body):
     if action not in actions:
         invalid("未知圆桌动作")
     params = {k: v for k, v in body.items() if k != "action"}
-    return actions[action](key, **_fields(params, ("request_id",), ("count",) if action == "add_rounds" else ()))
+    optional = {"count"} if action == "add_rounds" else set()
+    if action in ("cancel", "skip", "retry", "ready_finalize", "add_rounds"):
+        optional.add("expected_state_version")
+    return actions[action](key, **_fields(params, ("request_id",), optional))
 
 
 def invoke_mcp(hub, name, *, action, **args):
@@ -85,7 +93,7 @@ def invoke_mcp(hub, name, *, action, **args):
         if action == "list":
             _fields(args, optional=("limit",))
             return {"items": store.list_meetings(**args)}
-        _fields(args, ("meeting_id",), (*_PAGE, "wait_s", "after_state_version"))
+        _fields(args, ("meeting_id",), (*_PAGE, "wait_s", "after_state_version", "for_task_id"))
         if not store.path.exists():
             raise HubError("NOT_FOUND", "会议不存在")
         wait_s = args.pop("wait_s", 0)
@@ -100,6 +108,8 @@ def invoke_mcp(hub, name, *, action, **args):
         return engine.create_meeting(**_fields(args, ("request_id", *_CREATE), _OPTIONS))
     if action == "post":
         return engine.submit_mcp_reply(**_fields(args, ("request_id", "task_id", "generation_epoch", "raw_text")))
+    if action == "ready_finalize":
+        return engine.mark_ready_to_finalize(**_fields(args, ("request_id", "meeting_id"), ("expected_state_version",)))
     if action == "save_finalize_plan":
         return engine.save_finalize_plan(**_fields(args, ("request_id", "meeting_id", "finalize_plan_json")))
     if action == "finalize":

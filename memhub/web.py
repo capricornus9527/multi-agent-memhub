@@ -29,6 +29,11 @@ from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
 _TYPES = {"app.css": "text/css; charset=utf-8", "app.js": "text/javascript; charset=utf-8",
+          "roundtable.css": "text/css; charset=utf-8", "roundtable.js": "text/javascript; charset=utf-8",
+          "rt_avatars.json": "application/json; charset=utf-8",
+          "rt_avatar_antigravity.svg": "image/svg+xml", "rt_avatar_codex.svg": "image/svg+xml",
+          "rt_avatar_claude.svg": "image/svg+xml", "rt_avatar_chatgpt.svg": "image/svg+xml",
+          "rt_avatar_gemini.svg": "image/svg+xml", "rt_avatar_host.svg": "image/svg+xml",
           "icon.ico": "image/x-icon"}
 _CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
         "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -572,7 +577,7 @@ class _Server(ThreadingHTTPServer):
                     self.condition.wait(remaining)
                 else:
                     self.stopping = True
-                    self.stop_event.set()
+                    self.roundtable.request_stop()
                     break
             else:
                 return
@@ -606,7 +611,7 @@ class _Server(ThreadingHTTPServer):
     def server_close(self):
         with self.condition:
             self.stopping = True
-            self.stop_event.set()
+            self.roundtable.request_stop()
             self.condition.notify_all()
             self.condition.wait_for(lambda: not self.active_writes)
         try:

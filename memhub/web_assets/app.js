@@ -434,9 +434,17 @@ async function usePrompt(promptObj, options) {
 }
 
 /* ==================== 导航与路由 ==================== */
+window.MemHubBridge = {
+  getCsrf: () => state.overview.csrf_token,
+  getScopes: projectScopes,
+  copyText,
+  showToast
+};
+
 function navigate(page) {
   if (!PAGE_META[page]) page = 'command';
   state.page = page;
+  if (page !== 'tools' && window.MemHubRoundtable) window.MemHubRoundtable.setActive(false);
   $('pageTitle').textContent = PAGE_META[page].title;
   $('pageSub').textContent = PAGE_META[page].sub;
   document.querySelectorAll('.nav button[data-page]').forEach(function (b) {
@@ -459,14 +467,16 @@ function navigate(page) {
 }
 
 function switchTool(toolName) {
-  if (['catalog', 'inbox', 'portfolio'].indexOf(toolName) === -1) toolName = 'catalog';
+  const tools = ['catalog', 'inbox', 'portfolio', 'roundtable'];
+  if (tools.indexOf(toolName) === -1) toolName = 'catalog';
   state.tool = toolName;
   document.querySelectorAll('.tool-tile[data-tool]').forEach(function (b) {
     b.setAttribute('aria-selected', b.dataset.tool === toolName ? 'true' : 'false');
   });
-  ['catalog', 'inbox', 'portfolio'].forEach(function (t) {
+  tools.forEach(function (t) {
     $('tool-' + t).hidden = t !== toolName;
   });
+  if (window.MemHubRoundtable) window.MemHubRoundtable.setActive(state.page === 'tools' && toolName === 'roundtable');
   if (toolName === 'catalog') searchCatalog();
   if (toolName === 'inbox') refreshInbox();
   if (toolName === 'portfolio') loadPortfolio(false);

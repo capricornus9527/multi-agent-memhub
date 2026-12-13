@@ -1,0 +1,781 @@
+'use strict';
+
+(function () {
+  const bridge = window.MemHubBridge;
+  const base = '/api/roundtable';
+  const root = document.getElementById('tool-roundtable');
+  const ui = {};
+  const rosters = new Map();
+  const drafts = new Map();
+  const pendingWrites = new Map();
+  const versionedActions = new Set(['cancel', 'skip', 'retry', 'ready_finalize', 'add_rounds']);
+  let avatars, seats, room, observer, controller, timer;
+  let meetings = [];
+  let active = false, archived = false, writing = false, listDue = 0;
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+
+  function button(text, click, cls) {
+    const node = el('button', cls || 'btn sm', text);
+    node.type = 'button';
+    node.onclick = click;
+    return node;
+  }
+
+  function group(cls, ...children) {
+    const box = el('div', cls);
+    box.append(...children);
+    return box;
+  }
+
+  function seat(id) {
+    const byId = s => s.seat_id === id;
+    return (room && room.guests.find(byId)) || seats.find(byId) || (avatars[id] && {avatar_key: id});
+  }
+
+  function identity(person) {
+    if (!person) return avatars.host;
+    if (Object.prototype.hasOwnProperty.call(avatars, person.avatar_key)) return avatars[person.avatar_key];
+    return Object.assign({}, avatars.antigravity, {name: person.display_name});
+  }
+
+  function name(id) {
+    return identity(seat(id)).name;
+  }
+
+  function avatar(person, status, hint) {
+    const info = identity(person);
+    const face = el('span', 'rt-avatar');
+    face.dataset.seat = info.color;
+    face.title = info.name + (hint ? ' · ' + hint : '');
+    const img = el('img');
+    img.alt = face.title;
+    img.src = '/assets/' + info.file;
+    face.append(img);
+    if (status) {
+      face.dataset.state = status;
+      face.append(el('span', 'rt-indicator', status === 'agreed' ? '✓' : ''));
+    }
+    return face;
+  }
+
+  function roster(people) {
+    const row = group('rt-roster');
+    people.forEach(person => row.append(avatar(person)));
+    return row;
+  }
+
+  function phase(m) {
+    const pauses = {manual: '已暂停', consensus: '全员自报一致', max_rounds: '已达轮次上限',
+      ready_to_finalize: '等待收尾'};
+    return pauses[m.pause_reason] || {active: '讨论中', finalized: '已定案', archived: '已归档'}[m.status];
+  }
+
+  function roundLabel(m) {
+    return '第 ' + m.current_round + '/' + m.max_rounds + ' 轮';
+  }
+
+  function projectName(scope) {
+    const project = bridge.getScopes().find(s => s.scope === scope);
+    return (project && project.display_name) || scope || '未关联项目';
+  }
+
+  async function request(url, options) {
+    const response = await fetch(url, options);
+    const result = await response.json();
+    if (!response.ok || !result.ok) {
+      const error = result.error || {};
+      const messages = {
+        FORBIDDEN: '连接已过期，请重新打开管理台',
+        PAYLOAD_TOO_LARGE: '内容太长了，请缩短后再试',
+        INVALID_STATE: '圆桌状态已变化，请核对当前待办',
+        VERSION_CONFLICT: '会议有新变化，正在刷新，请核对后重试',
+        INVALID_ARGUMENT: '请检查填写的内容是否完整'
+      };
+      const message = messages[error.code] || '操作未完成，请稍后重试';
+      const failure = new Error(error.code !== 'VERSION_CONFLICT' && /^[\u4e00-\u9fff，。、“”]+$/.test(error.message)
+        ? error.message : message);
+      failure.rejected = !error.retryable && ['INVALID_ARGUMENT', 'INVALID_STATE', 'VERSION_CONFLICT',
+        'IDEMPOTENCY_CONFLICT', 'NOT_FOUND', 'PAYLOAD_TOO_LARGE'].includes(error.code);
+      throw failure;
+    }
+    return result.data;
+  }
+
+  // 后端重放会核对全部参数。断线后即使轮询已推进，也要用首次提交时的版本重发。
+  async function write(path, body, done, feedback, revision) {
+    if (writing) return;
+    const key = body.action ? path + '/' + body.action : path;
+    const previous = pendingWrites.get(key);
+    let submission = previous && previous.submission;
+    if (!submission || previous.revision !== revision ||
+        (body.forced_task_id && submission.forced_task_id !== body.forced_task_id)) {
+      submission = Object.assign({request_id: crypto.randomUUID()}, body);
+      if (versionedActions.has(body.action)) submission.expected_state_version = room.version;
+      pendingWrites.set(key, {submission, revision});
+    }
+    writing = true;
+    root.setAttribute('aria-busy', 'true');
+    try {
+      const data = await request(base + path, {
+        method: 'POST', credentials: 'same-origin',
+        headers: {'Content-Type': 'application/json', 'X-MemHub-CSRF': bridge.getCsrf()},
+        body: JSON.stringify(submission)
+      });
+      if (data.status !== 'needs_attribution') pendingWrites.delete(key);
+      if (done) await done(data);
+    } catch (err) {
+      if (err.rejected) pendingWrites.delete(key);
+      const message = /[\u4e00-\u9fff]/.test(err.message) ? err.message : '未能连接本机服务，请稍后重试';
+      if (feedback) feedback.textContent = message;
+      else bridge.showToast(message);
+    } finally {
+      writing = false;
+      root.removeAttribute('aria-busy');
+      restart();
+    }
+  }
+
+  function mount() {
+    ui.create = button('＋ 发起新圆桌', newMeeting, 'btn primary');
+    ui.create.disabled = true;
+    ui.recent = button('活跃', () => filter(false), 'rt-filter');
+    ui.past = button('归档', () => filter(true), 'rt-filter');
+    ui.list = group('rt-list');
+    ui.list.setAttribute('aria-label', '圆桌历史');
+    const side = group('rt-side', ui.create, group('seg-group', ui.recent, ui.past), ui.list);
+    ui.empty = group('rt-empty', el('small', '', '正在查看圆桌…'));
+    ui.header = group('rt-head');
+    ui.messages = group('rt-messages');
+    ui.messages.setAttribute('role', 'log');
+    ui.messages.setAttribute('aria-label', '圆桌发言');
+    ui.tasks = group('rt-tasks');
+    ui.flow = group('rt-flow', ui.messages, ui.tasks);
+    ui.flow.tabIndex = 0;
+    ui.more = button('↓ 有新消息', () => bottom(true), 'btn sm primary rt-more');
+    ui.more.hidden = true;
+    ui.flow.onscroll = trackPosition;
+    ui.finish = group('rt-finish');
+    ui.composer = composer();
+    ui.chat = group('rt-chat', ui.header, group('rt-canvas', ui.flow, ui.more), ui.finish, ui.composer);
+    ui.chat.hidden = true;
+    root.append(side, ui.empty, ui.chat);
+    observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) loadRoster(entry.target);
+      });
+    }, {root: ui.list});
+  }
+
+  function filter(past) {
+    if (past === archived) return;
+    archived = past;
+    selectRoom(filtered()[0]);
+    restart();
+  }
+
+  function filtered() {
+    return meetings.filter(m => (m.status === 'archived') === archived);
+  }
+
+  function selectRoom(item) {
+    room = item && {id: item.meeting_id, after: 0, version: -1, follow: true, tasks: [],
+      guests: [], votes: new Map(), messagesRound: 0};
+    ui.chat.hidden = !room;
+    ui.empty.hidden = !!room;
+    ui.messages.replaceChildren();
+    ui.tasks.replaceChildren();
+    ui.header.replaceChildren(el('small', '', '正在同步发言…'));
+    ui.more.hidden = ui.finish.hidden = ui.composer.hidden = true;
+    ui.input.value = room && drafts.get(room.id) || '';
+    inputChanged();
+    if (!room && seats) {
+      ui.empty.replaceChildren(roster(seats), el('h2', '', archived ? '还没有归档的圆桌' : '想和大家聊点什么？'),
+        el('p', '', archived ? '会议定案后，就可以把讨论记录收在这里。' : '选几位嘉宾，听听不同的想法，再一起敲定结论。'),
+        archived ? button('查看活跃圆桌', () => filter(false)) : button('＋ 发起新圆桌', newMeeting, 'btn primary'));
+    }
+    renderHistory();
+  }
+
+  function renderHistory() {
+    ui.recent.setAttribute('aria-pressed', String(!archived));
+    ui.past.setAttribute('aria-pressed', String(archived));
+    observer.disconnect();
+    const cards = filtered().map(m => {
+      const card = button('', () => {
+        if (room && m.meeting_id === room.id) return;
+        selectRoom(m);
+        restart();
+      }, 'rt-history');
+      card.setAttribute('aria-pressed', String(!!room && m.meeting_id === room.id));
+      const badge = el('span', 'rt-badge', phase(m));
+      badge.dataset.status = m.status;
+      const people = rosters.get(m.meeting_id);
+      const preview = people ? roster(people) : el('small', '', '查看嘉宾…');
+      card.title = m.title;
+      card.append(el('strong', '', m.title), group('rt-meta', badge, el('small', '', roundLabel(m))), preview);
+      if (!people && (!room || room.id !== m.meeting_id)) {
+        preview.dataset.meeting = m.meeting_id;
+        observer.observe(preview);
+      }
+      return card;
+    });
+    ui.list.replaceChildren(...cards);
+  }
+
+  // 列表没有嘉宾。仅为进入视野的卡片读名单，不保留其他会议的正文或项目背景。
+  async function detail(id, signal) {
+    const data = await request(base + '/detail?meeting_id=' + id + '&limit=1&max_chars=1', {signal});
+    const m = data.meeting;
+    rosters.set(id, JSON.parse(m.participants_snapshot_json));
+    return {title: m.title, topic: m.topic, scope: m.scope, created_at: m.created_at, final_summary: m.final_summary};
+  }
+
+  async function loadRoster(node) {
+    if (!visible() || !node.isConnected) return;
+    observer.unobserve(node);
+    const id = node.dataset.meeting;
+    try {
+      if (!rosters.has(id)) await detail(id, controller.signal);
+      node.replaceWith(roster(rosters.get(id)));
+    } catch (err) {
+      if (err.name !== 'AbortError') node.textContent = '打开查看嘉宾';
+    }
+  }
+
+  function visible() {
+    return active && document.visibilityState === 'visible';
+  }
+
+  function restart() {
+    clearTimeout(timer);
+    if (controller) controller.abort();
+    if (!visible()) return;
+    if (!ui.list) mount();
+    controller = new AbortController();
+    sync(controller.signal);
+  }
+
+  async function sync(signal) {
+    if (!visible() || signal.aborted) return;
+    let delay = 3000;
+    try {
+      if (!seats) {
+        const results = await Promise.all([fetch('/assets/rt_avatars.json', {signal}).then(r => r.json()),
+          request(base + '/seats', {signal})]);
+        if (signal.aborted) return;
+        const manifest = results[0];
+        Object.keys(manifest).forEach(key => {
+          if (!/^(antigravity|codex|claude|chatgpt|gemini|host)$/.test(key) ||
+              manifest[key].file !== 'rt_avatar_' + key + '.svg') throw new Error();
+        });
+        avatars = manifest;
+        seats = results[1].items.filter(s => s.enabled);
+        ui.create.disabled = false;
+      }
+      if (Date.now() >= listDue) {
+        const data = await request(base + '/meetings?limit=500', {signal});
+        if (signal.aborted) return;
+        meetings = data.items;
+        if (!room || !filtered().some(m => m.meeting_id === room.id)) selectRoom(filtered()[0]);
+        else renderHistory();
+        listDue = Date.now() + (room ? 15000 : 3000);
+      }
+      if (room) {
+        await poll(room, signal);
+        if (signal.aborted) return;
+        const busy = room.running.length || (room.m.status === 'active' && room.tasks.some(t => t.status === 'pending'));
+        if (room.more) delay = 0;
+        else if (room.online && busy) delay = 1200;
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      if (room && room.m) {
+        room.online = false;
+        renderHeader();
+      } else {
+        const retry = group('rt-meta', el('span', 'rt-sync rt-off', '本机服务断开'), button('重试', restart));
+        (room ? ui.header : ui.empty).replaceChildren(retry);
+      }
+    } finally {
+      if (visible() && !signal.aborted) timer = setTimeout(() => sync(signal), delay);
+    }
+  }
+
+  async function poll(current, signal) {
+    const id = current.id;
+    if (!current.info) {
+      const info = await detail(id, signal);
+      if (signal.aborted) return;
+      current.info = info;
+      current.guests = rosters.get(id);
+    }
+    const data = await request(base + '/poll?meeting_id=' + id + '&after_id=' + current.after +
+      '&state_version=' + current.version, {signal});
+    if (signal.aborted) return;
+    const changed = current.version !== data.state_version;
+    const first = current.version === -1;
+    const connectionChanged = data.leader_online !== current.online;
+    current.more = data.messages.length === 100;
+    if (!changed && !data.messages.length && !connectionChanged) return;
+    if (changed) {
+      if (['finalized', 'archived'].includes(data.status) && !current.info.final_summary) {
+        current.info = await detail(id, signal);
+        if (signal.aborted) return;
+      }
+      current.version = data.state_version;
+      current.tasks = data.active_tasks;
+      current.running = data.running_seat_ids;
+      current.m = Object.assign({}, current.info, data);
+      const card = meetings.find(m => m.meeting_id === id);
+      if (card) {
+        card.status = data.status;
+        card.pause_reason = data.pause_reason;
+        card.current_round = data.current_round;
+        card.max_rounds = data.max_rounds;
+      }
+      if (data.status === 'archived') archived = true;
+      renderHistory();
+    }
+    current.online = data.leader_online;
+    if (first) {
+      ui.messages.append(bubble({seat_id: 'host', full_text: current.info.topic, created_at: current.info.created_at},
+        false));
+    }
+    data.messages.forEach(msg => {
+      if (msg.round_no !== current.messagesRound) {
+        current.messagesRound = msg.round_no;
+        ui.messages.append(el('div', 'rt-round', '第 ' + msg.round_no + ' 轮'));
+      }
+      if (msg.msg_type === 'review') current.reviewRound = msg.round_no;
+      if (msg.msg_type === 'speech') current.votes.set(msg.seat_id, msg);
+      ui.messages.append(bubble(msg, !first));
+      current.after = msg.msg_id;
+    });
+    renderHeader();
+    renderTasks();
+    renderFinish();
+    if (current.follow) bottom(!first && data.messages.length > 0);
+    else if (data.messages.length) ui.more.hidden = false;
+  }
+
+  function trackPosition() {
+    if (!room || !ui.flow.clientHeight) return;
+    room.follow = ui.flow.scrollHeight - ui.flow.scrollTop - ui.flow.clientHeight < 36;
+    if (room.follow) ui.more.hidden = true;
+  }
+
+  function bottom(animate) {
+    room.follow = true;
+    ui.more.hidden = true;
+    if (animate && ui.flow.scrollTo && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      ui.flow.scrollTo({top: ui.flow.scrollHeight, behavior: 'smooth'});
+    } else ui.flow.scrollTop = ui.flow.scrollHeight;
+  }
+
+  function resume() {
+    listDue = 0;
+    restart();
+  }
+
+  document.addEventListener('visibilitychange', resume);
+  window.MemHubRoundtable = {
+    setActive(value) {
+      active = value;
+      resume();
+    }
+  };
+
+  function renderHeader() {
+    const m = room.m;
+    const paused = m.status === 'paused';
+    const editable = canDiscuss(m);
+    const syncLabel = !room.online ? '本机服务断开' : paused ? '已暂停' : '实时同步中';
+    const light = el('span', 'rt-sync' + (!room.online ? ' rt-off' : paused ? ' rt-paused' : ''), syncLabel);
+    light.setAttribute('role', 'status');
+    const title = el('h2', 'rt-title', m.title);
+    title.title = m.title;
+    const project = el('span', 'rt-project', projectName(m.scope));
+    project.title = project.textContent;
+    const guests = group('rt-guests');
+    room.guests.forEach(person => {
+      const id = person.seat_id;
+      const task = room.tasks.find(t => t.seat_id === id && t.kind !== 'finalize');
+      const vote = room.votes.get(id);
+      if (room.online && room.running.includes(id)) guests.append(avatar(person, 'thinking', '正在思考'));
+      else if (task && task.status === 'waiting_external') {
+        guests.append(avatar(person, 'waiting', task.kind === 'web_relay' ? '等你转发或贴回回复' : '等待窗口回复'));
+      } else if (vote && vote.consensus && vote.round_no === m.current_round && vote.msg_id > m.last_interject_msg_id) {
+        guests.append(avatar(person, 'agreed', '已表示一致'));
+      } else guests.append(avatar(person));
+    });
+    const controls = group('rt-controls');
+    if (editable) {
+      const toggle = button(paused ? '继续' : '暂停', () => action(paused ? 'resume' : 'pause'));
+      if (m.pause_reason === 'max_rounds' || (m.pause_reason === 'consensus' && m.current_round === m.max_rounds)) {
+        toggle.disabled = true;
+        toggle.title = '已到轮次上限';
+      }
+      const cancel = button('取消本轮', () => {
+        if (window.confirm('要停止本轮还没完成的发言吗？已收到的发言会保留。')) action('cancel');
+      });
+      const count = Math.min(2, 8 - m.max_rounds);
+      const add = button(count === 1 ? '加 1 轮' : '加 2 轮', () => action('add_rounds', {count}));
+      add.disabled = !count;
+      if (!count) add.title = '最多讨论 8 轮';
+      if (room.tasks.some(t => t.kind === 'claude_review' && t.status === 'waiting_external')) {
+        toggle.disabled = true;
+        toggle.title = '请先等 ' + name('claude') + ' 回复，或跳过这次冷审';
+        if (m.pause_reason !== 'manual') {
+          add.disabled = true;
+          add.title = toggle.title;
+        }
+      }
+      controls.append(toggle, cancel, add);
+    }
+    if (m.status !== 'archived') {
+      const archive = button('归档', () => action('archive'));
+      archive.disabled = m.status !== 'finalized';
+      if (archive.disabled) archive.title = '定案后就能归档';
+      controls.append(archive);
+    }
+    ui.header.replaceChildren(group('rt-line', title, light),
+      group('rt-line', group('rt-meta', project, el('strong', 'rt-progress', roundLabel(m)), guests), controls));
+  }
+
+  function brief(text) {
+    const parts = text.slice(0, 240).trim().match(/[^。！？!?\n]+[。！？!?]*/g);
+    const chars = Array.from(parts ? parts.slice(0, 2).join(' ') : text);
+    return chars.length > 104 ? chars.slice(0, 103).join('') + '…' : chars.join('');
+  }
+
+  function bubble(msg, animate) {
+    if (msg.msg_type === 'system' || msg.msg_type === 'error') {
+      return el('div', 'rt-notice', msg.full_text || msg.summary);
+    }
+    const host = msg.seat_id === 'host';
+    const person = seat(msg.seat_id);
+    const clock = new Date(msg.created_at).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false});
+    const sender = host || person ? identity(person).name : msg.sender_name;
+    const meta = group('rt-by', el('strong', '', sender), el('time', '', clock));
+    if (msg.msg_type === 'review') meta.append(el('span', 'rt-label', '独立冷审'));
+    if (msg.consensus) meta.append(el('span', 'rt-yes', '✓ 已一致'));
+    const body = group('rt-bubble');
+    if (!host) {
+      const target = msg.target_seat_id || (['host', '群主'].includes(msg.target_label) ? 'host' : null);
+      const label = target ? name(target) : msg.target_label || '所有人';
+      const mention = el('span', 'rt-mention', '@' + label);
+      if (target) mention.dataset.seat = identity(seat(target)).color;
+      body.append(mention);
+    }
+    const full = msg.full_text || msg.summary;
+    const short = host && full.length <= 240 ? full : brief(msg.summary || full);
+    const text = el('span', 'rt-text', short);
+    body.append(text);
+    if (short !== full || msg.dissent_note) {
+      const note = el('p', 'rt-note', msg.dissent_note ? '保留意见　' + msg.dissent_note : '');
+      note.hidden = true;
+      const toggle = button('展开全文', () => {
+        const open = toggle.getAttribute('aria-expanded') !== 'true';
+        toggle.setAttribute('aria-expanded', String(open));
+        text.textContent = open ? full : short;
+        note.hidden = !open || !msg.dissent_note;
+        toggle.textContent = open ? '收起' : '展开全文';
+        trackPosition();
+      }, 'btn link xs rt-toggle');
+      toggle.setAttribute('aria-expanded', 'false');
+      body.append(note, toggle);
+    }
+    const row = group('rt-message' + (animate ? ' rt-arrive' : ''), avatar(person), group('rt-speech', meta, body));
+    row.dataset.seat = identity(person).color;
+    return row;
+  }
+
+  function canDiscuss(m) {
+    return m.status === 'active' || (m.status === 'paused' && m.pause_reason !== 'ready_to_finalize');
+  }
+
+  function action(kind, extra) {
+    const id = room.id;
+    // 状态只从轮询更新，写入回执可能比当前画面更旧。
+    write('/meetings/' + id + '/action', Object.assign({action: kind}, extra), () => {
+      if (kind === 'claude_review' && room && room.id === id) bottom();
+    });
+  }
+
+  function taskAction(task, kind, done) {
+    // 插话或重试生成的新转发内容，不能重放旧的复制回执。
+    const revision = kind === 'copied' ? [task.generation_epoch, task.attempt_no, task.prompt_rev].join('.') : undefined;
+    return write('/tasks/' + task.task_id + '/action', {action: kind}, done, null, revision);
+  }
+
+  async function copy(text, recipient) {
+    if (await bridge.copyText(text, '已复制，粘贴到 ' + recipient + ' 发送即可')) return true;
+    const dialog = el('dialog', 'modal');
+    const preview = el('textarea', 'textarea');
+    preview.readOnly = true;
+    preview.rows = 7;
+    preview.value = text;
+    dialog.append(group('stack', field('请手动复制以下内容，发给 ' + recipient, preview),
+      button('关闭', () => dialog.close())));
+    dialog.onclose = () => dialog.remove();
+    root.append(dialog);
+    dialog.showModal();
+    preview.select();
+    return false;
+  }
+
+  async function relay(task) {
+    const recipient = name(task.seat_id);
+    if (!await copy(task.prompt_text, recipient)) return;
+    await taskAction(task, 'copied', async result => {
+      if (result.prompt_text !== task.prompt_text) {
+        if (!await copy(result.prompt_text, recipient)) bridge.showToast('内容刚有更新，请重新复制');
+      }
+    });
+  }
+
+  function renderTasks() {
+    const cards = [];
+    room.tasks.forEach(task => {
+      if (task.kind === 'claude_review') room.reviewRound = task.round_no;
+      const person = seat(task.seat_id);
+      const who = name(task.seat_id);
+      const skip = button('跳过', () => taskAction(task, 'skip'), 'btn xs link');
+      if (['failed', 'cancelled', 'interrupted'].includes(task.status) && task.kind !== 'finalize') {
+        const reason = {failed: '发言失败', cancelled: '已取消发言', interrupted: '发言中断'}[task.status];
+        cards.push(group('rt-notice rt-error', el('span', '', who + ' ' + reason),
+          button('重试', () => taskAction(task, 'retry'), 'btn xs'), skip));
+      } else if (task.status === 'waiting_external' && task.kind !== 'finalize') {
+        const card = group('rt-task', avatar(person));
+        if (task.kind === 'web_relay') {
+          const label = task.stale === 1 ? '群主已插话，点此复制最新版' : '📋 一键复制转发给 ' + who;
+          if (task.stale === 1) {
+            card.classList.add('rt-stale');
+            card.append(el('strong', '', who));
+          }
+          card.append(button(label, () => relay(task), 'btn xs link'));
+        } else {
+          const review = task.kind === 'claude_review';
+          const wake = '请只用 roundtable_read(action=detail, meeting_id=' + room.id +
+            ', for_task_id=' + task.task_id + ') 读取本次任务，按 turn_prompt ' +
+            (review ? '独立冷审' : '独立发言') + '并用 roundtable_act(action=post) 回传。' +
+            '回复头保留 TASK、SUMMARY 和 CONSENSUS: YES/NO（仅完全一致选 YES）。';
+          card.append(el('strong', '', review ? who + ' 冷审' : who),
+            button('🔗 复制唤醒口令', () => copy(wake, who), 'btn xs link'));
+        }
+        card.append(skip);
+        cards.push(card);
+      }
+    });
+    ui.tasks.replaceChildren(...cards);
+    ui.tasks.hidden = !cards.length;
+  }
+
+  function renderFinish() {
+    const m = room.m;
+    ui.composer.hidden = !canDiscuss(m);
+    ui.finish.hidden = false;
+    if (m.pause_reason === 'ready_to_finalize') {
+      const command = '圆桌收尾 ' + room.id + '，请通读讨论，定案并按需更新长期记忆与留档。';
+      const recipient = name('antigravity');
+      ui.finish.replaceChildren(el('strong', '', '讨论已结束，把口令发给 ' + recipient + ' 定案'),
+        button('复制收尾口令', () => copy(command, recipient), 'btn primary sm'));
+    } else if (!canDiscuss(m)) {
+      const details = el('details', 'rt-result');
+      details.append(el('summary', '', phase(m) + ' · 查看会议结论'), el('p', 'rt-text', m.final_summary));
+      ui.finish.replaceChildren(details);
+    } else {
+      const ask = button('🔍 请 ' + name('claude') + ' 独立冷审', () => action('claude_review'), 'btn sm ghost');
+      ask.disabled = room.reviewRound === m.current_round;
+      if (ask.disabled) ask.title = '本轮已邀请 ' + name('claude') + ' 冷审';
+      const end = button('✅ 一键结束会议', () => action('ready_finalize'), 'btn sm');
+      end.title = '停止未完成的发言，请 ' + name('antigravity') + ' 收尾';
+      const suggest = ['consensus', 'max_rounds'].includes(m.pause_reason);
+      if (suggest) end.classList.add('primary');
+      const tip = room.online && room.running.length ? room.running.map(name).join('、') + ' 正在思考…' :
+        m.status === 'paused' ? phase(m) : '随时可以收尾';
+      ui.finish.replaceChildren(el('small', suggest ? 'rt-yes' : '', tip), group('rt-controls', ask, end));
+      updateInput();
+    }
+  }
+
+  function composer() {
+    ui.input = el('textarea', 'textarea');
+    ui.input.rows = 2;
+    ui.input.placeholder = '说说你的想法，或把网页上的回复粘贴到这里…';
+    ui.input.setAttribute('aria-label', '群主插话或粘贴网页回复');
+    ui.input.oninput = inputChanged;
+    ui.ingest = button('提交网页回复', () => submit(true));
+    ui.interject = button('群主插话', () => submit(false));
+    ui.pick = group('rt-pick');
+    ui.pick.setAttribute('role', 'status');
+    ui.hint = el('small', '');
+    return group('rt-composer', ui.pick, ui.input,
+      group('rt-line', ui.hint, group('rt-controls', ui.ingest, ui.interject)));
+  }
+
+  function inputChanged() {
+    ui.pick.hidden = true;
+    ui.pick.replaceChildren();
+    if (!room) return;
+    if (ui.input.value !== (drafts.get(room.id) || '')) {
+      pendingWrites.delete('/meetings/' + room.id + '/interject');
+      pendingWrites.delete('/meetings/' + room.id + '/ingest');
+    }
+    if (ui.input.value) drafts.set(room.id, ui.input.value);
+    else drafts.delete(room.id);
+    updateInput();
+  }
+
+  function updateInput() {
+    const web = room.tasks.some(t => t.kind === 'web_relay' && t.status === 'waiting_external');
+    const reply = ui.input.value.includes('<<<RT_REPLY>>>');
+    const empty = !ui.input.value.trim();
+    ui.ingest.classList.toggle('primary', reply);
+    ui.interject.classList.toggle('primary', !reply);
+    ui.ingest.disabled = !web || empty;
+    ui.interject.disabled = empty;
+    ui.hint.textContent = reply ? '检测到网页回复，请点「提交网页回复」' : web ? '粘贴后可直接提交网页回复' : '';
+    if (!ui.pick.hidden && !room.tasks.some(t => t.task_id === ui.pick.dataset.task)) ui.pick.hidden = true;
+  }
+
+  function submit(web, candidate) {
+    const current = room;
+    const raw = ui.input.value;
+    if (raw.includes('<<<RT_PROMPT>>>')) {
+      bridge.showToast('这是发给嘉宾的问题，请粘贴 AI 的回复，再点「提交网页回复」');
+      return;
+    }
+    const body = web ? {raw_text: raw} : {text: raw};
+    if (candidate) {
+      if (!current.tasks.some(t => t.task_id === candidate.task_id && t.status === 'waiting_external')) {
+        bridge.showToast('这条发言已处理，请检查当前待办');
+        return;
+      }
+      body.forced_seat_id = candidate.seat_id;
+      body.forced_task_id = candidate.task_id;
+    }
+    write('/meetings/' + current.id + (web ? '/ingest' : '/interject'), body, data => {
+      if (drafts.get(current.id) !== raw) return;
+      if (data.status === 'needs_attribution') {
+        if (room !== current) return;
+        ui.pick.replaceChildren(el('strong', '', '这是谁的回复？'));
+        data.candidates.forEach(item => {
+          const choice = button(name(item.seat_id), () => submit(true, item));
+          choice.prepend(avatar(seat(item.seat_id)));
+          ui.pick.append(choice);
+        });
+        ui.pick.dataset.task = data.candidates[0].task_id;
+        ui.pick.hidden = false;
+        return;
+      }
+      drafts.delete(current.id);
+      if (room && current.id === room.id) {
+        ui.input.value = '';
+        inputChanged();
+        ui.input.focus();
+      }
+    });
+  }
+
+  function field(label, input) {
+    const wrap = el('label', '', label);
+    wrap.append(input);
+    return wrap;
+  }
+
+  function option(text, value) {
+    const item = el('option', '', text);
+    item.value = value;
+    return item;
+  }
+
+  function newMeeting() {
+    const dialog = el('dialog', 'modal rt-dialog');
+    dialog.setAttribute('aria-label', '发起新圆桌');
+    const form = el('form', 'stack');
+    form.oninput = () => pendingWrites.delete('/meetings');
+    const title = el('input', 'input');
+    title.required = title.autofocus = true;
+    title.maxLength = 256;
+    title.placeholder = '给这次讨论起个名字';
+    const topic = el('textarea', 'textarea');
+    topic.required = true;
+    topic.rows = 3;
+    topic.placeholder = '介绍背景、想解决的问题，以及希望大家给出的建议';
+    const people = el('fieldset', 'rt-field');
+    people.append(el('legend', '', '参会嘉宾'));
+    const choices = group('rt-choices');
+    const channels = {mcp_agent: '🔗 窗口协同', web_relay: '📋 网页中转'};
+    seats.forEach(person => {
+      const check = el('input');
+      check.type = 'checkbox';
+      check.value = person.seat_id;
+      check.checked = !!person.is_default_selected && person.seat_id !== 'claude';
+      const choice = el('label', 'rt-choice');
+      choice.append(check, avatar(person), el('strong', '', identity(person).name),
+        el('small', '', channels[person.adapter_type] || '⚡ 自动'));
+      choices.append(choice);
+    });
+    people.append(choices, el('small', '', name('claude') + ' 按需勾选省每周额度。网页嘉宾需要你转发问题、贴回回复。'),
+      el('small', 'rt-confidential', '勾选 Codex 讨论时，涉高度机密议题建议不要同时混入外部网页文本。'));
+    const levels = el('fieldset', 'rt-field');
+    const efforts = group('rt-levels');
+    levels.append(el('legend', '', '思考力度'), efforts);
+    [['fast', '🟢 快速脑暴'], ['balanced', '🔵 日常深入'], ['deep', '🟣 硬核深研']].forEach(pair => {
+      const radio = el('input');
+      radio.type = 'radio';
+      radio.name = 'effort';
+      radio.value = pair[0];
+      radio.checked = pair[0] === 'balanced';
+      const label = el('label', 'rt-choice');
+      label.append(radio, el('span', '', pair[1]));
+      efforts.append(label);
+    });
+    const project = el('select', 'select-sm');
+    project.append(option('不关联项目', ''));
+    bridge.getScopes().forEach(s => project.append(option(s.display_name || s.scope, s.scope)));
+    const rounds = el('select', 'select-sm');
+    for (let n = 2; n <= 8; n++) rounds.append(option(n + ' 轮', n));
+    rounds.value = '5';
+    const error = el('small', 'rt-error');
+    error.setAttribute('role', 'alert');
+    const start = el('button', 'btn primary', '发起圆桌');
+    start.type = 'submit';
+    const close = button('取消', () => dialog.close(), 'btn ghost');
+    form.append(el('h2', '', '发起新圆桌'), field('议题名称', title), field('讨论内容', topic), people, levels,
+      group('rt-settings', field('关联项目', project), field('最多讨论几轮', rounds)), error,
+      group('row end', close, start));
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const ids = Array.from(choices.querySelectorAll('input:checked'), box => box.value);
+      if (!title.value.trim() || !topic.value.trim() || !ids.length) {
+        error.textContent = '请写好议题和讨论内容，并至少选一位嘉宾。';
+        return;
+      }
+      error.textContent = '';
+      start.disabled = close.disabled = true;
+      const body = {title: title.value.trim(), topic: topic.value.trim(), seat_ids: ids,
+        scope: project.value || null, effort: form.elements.effort.value, max_rounds: Number(rounds.value)};
+      await write('/meetings', body, result => {
+        dialog.close();
+        archived = false;
+        meetings.unshift(Object.assign({title: body.title}, result));
+        selectRoom(result);
+        ui.list.scrollTop = 0;
+        listDue = 0;
+      }, error, JSON.stringify(body));
+      start.disabled = close.disabled = false;
+    };
+    dialog.onclose = () => dialog.remove();
+    dialog.append(form);
+    root.append(dialog);
+    dialog.showModal();
+  }
+})();

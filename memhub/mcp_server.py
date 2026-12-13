@@ -87,23 +87,26 @@ def _tools(agent):
         tool("meta", "只读列出作用域与记忆类型。指定 scope 或 workspace_path 可查看对齐、槽位与活跃交接。",
              [], dict(scope=name)),
         rt_tool("roundtable_read", "list 列出会议。detail 传 meeting_id，返回状态、待办、摘要和最近一轮全文。"
-                "可传 after_state_version 和 wait_s 等待变化，按 after_msg_id 翻页。", ["action"],
-                dict(action=dict(text, enum=["list", "detail"]), meeting_id=name,
+                "参会时传 for_task_id 获取隔离的 turn_prompt。可传 after_state_version 和 wait_s 等待变化，"
+                "按 after_msg_id 翻页，正文超出预算时可按 next_body_chars 增大 max_chars。", ["action"],
+                dict(action=dict(text, enum=["list", "detail"]), meeting_id=name, for_task_id=name,
                      limit=dict(type="integer", minimum=1, maximum=500), include_full=flag,
                      after_msg_id=dict(vid, minimum=0), after_state_version=dict(vid, minimum=0),
                      max_chars=dict(type="integer", minimum=1, maximum=262144),
                      wait_s=dict(type="integer", minimum=0, maximum=30))),
         rt_tool("roundtable_act", "create 传 title、topic、seat_ids。post 传 task_id、generation_epoch、raw_text。"
+                "ready_finalize 传 meeting_id，可指定 expected_state_version。"
                 "结束讨论后 save_finalize_plan 传 meeting_id 与 finalize_plan_json 数组字符串，"
                 "每项含 tool 和带固定 request_id、actor 的 args。按原参调用记忆工具后，"
                 "finalize 传 meeting_id、final_summary 和 linked_memory_ids（mid 数组）。",
                 ["action", "request_id"],
-                dict(action=dict(text, enum=["create", "post", "save_finalize_plan", "finalize"]),
+                dict(action=dict(text, enum=["create", "post", "ready_finalize", "save_finalize_plan", "finalize"]),
                      request_id=name, title=name, topic=text, scope=name, meeting_id=name, task_id=name,
                      effort=dict(text, enum=["fast", "balanced", "deep"]),
                      max_rounds=dict(type="integer", minimum=2, maximum=8),
                      seat_ids=dict(type="array", items=name, maxItems=64),
-                     generation_epoch=dict(vid, minimum=0), raw_text=text, finalize_plan_json=text,
+                     generation_epoch=dict(vid, minimum=0), expected_state_version=dict(vid, minimum=0),
+                     raw_text=dict(text, maxLength=131072), finalize_plan_json=text,
                      final_summary=text, linked_memory_ids=dict(type="array", items=mid, maxItems=256),
                      export_path=text)),
     ]}

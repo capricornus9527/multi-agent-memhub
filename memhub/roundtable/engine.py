@@ -20,6 +20,7 @@ class RoundtableEngine:
         self.grace = shutdown_grace_s
         self.lease = EngineLease(store.directory / "roundtable_engine.lock")
         self._stop = stop_event or threading.Event()
+        self._deadline = None
         self._guard = threading.Lock()
         self._workers = {}
         self._scheduler = None
@@ -29,9 +30,10 @@ class RoundtableEngine:
         return self.lease.is_leader
 
     def start(self, *, wait_for_database=False):
-        if self._scheduler:
+        if self._scheduler and self._scheduler.is_alive():
             return self.is_leader
         self._stop.clear()
+        self._deadline = None
         # 普通管理台冷启动有零落盘约束。在首次建库前只观察文件是否出现。
         lazy = wait_for_database and not self.store.path.exists()
         if not lazy and not self._elect():
@@ -47,6 +49,9 @@ class RoundtableEngine:
 
     def _elect(self):
         if not self.lease.try_acquire():
+            return False
+        if self._stop.is_set():
+            self.lease.release()
             return False
         try:
             self.store.mark_orphaned_running_interrupted()
@@ -65,32 +70,46 @@ class RoundtableEngine:
             except Exception:
                 logging.exception("圆桌巡检失败，下个周期重试")
             self._stop.wait(self.interval)
+        self.request_stop()
 
     def _dispatch(self):
+        running, pending = self.store.scheduler_state()
+        if self._stop.is_set():
+            return
         with self._guard:
-            running, pending = self.store.scheduler_state()
             self._signal_cancelled(running)
-            # 回写连接暂时不可用时线程已退出。只回收缺少本机执行者的确切尝试。
-            for key in running - self._workers.keys():
-                self.store.interrupt_attempt(*key)
+            orphaned = running - self._workers.keys()
+        for key in orphaned:
+            self.store.interrupt_attempt(*key)
         while pending and not self._stop.is_set():
             with self._guard:
                 if self._stop.is_set() or len(self._workers) >= 8:
                     return
-                task = self.store.claim_next_pending_auto_task()
-                if not task:
-                    return
-                key = (task["task_id"], task["generation_epoch"], task["attempt_no"])
-                cancel = threading.Event()
-                worker = threading.Thread(target=self._run, args=(key, task, cancel),
-                                          name=f"Roundtable-{task['seat_id']}", daemon=True)
+            task = self.store.claim_next_pending_auto_task()
+            if not task:
+                return
+            key = (task["task_id"], task["generation_epoch"], task["attempt_no"])
+            cancel = threading.Event()
+            worker = threading.Thread(target=self._run, args=(key, task, cancel),
+                                      name=f"Roundtable-{task['seat_id']}", daemon=True)
+            with self._guard:
                 self._workers[key] = (worker, cancel)
+            try:
+                if self._stop.is_set():
+                    return
                 worker.start()
+            finally:
+                if worker.ident is None:
+                    with self._guard:
+                        self._workers.pop(key, None)
+                    self.store.interrupt_attempt(*key)
 
     def _run(self, key, task, cancel):
         task_id, epoch, attempt = key
         token = dict(generation_epoch=epoch, attempt_no=attempt)
         try:
+            if cancel.is_set():
+                return
             try:
                 seat, meeting = task["seat"], task["meeting"]
                 adapter = self.factory(seat["adapter_type"], self.store.root, json.loads(seat["config_json"]))
@@ -118,26 +137,26 @@ class RoundtableEngine:
                 running, _ = self.store.scheduler_state()
                 self._signal_cancelled(running)
 
-    def stop(self):
+    def request_stop(self):
+        if self._deadline is None:
+            self._deadline = monotonic() + self.grace
         self._stop.set()
-        if self._scheduler:
-            self._scheduler.join()
-            self._scheduler = None
-        if not self.is_leader:
-            return
-        with self._guard:
-            workers = list(self._workers.values())
-        deadline = monotonic() + self.grace
-        for worker, _ in workers:
-            worker.join(max(0, deadline - monotonic()))
-        for worker, cancel in workers:
-            if worker.is_alive():
-                cancel.set()
-        # 已发出取消，允许适配器回收进程句柄。异常挂起的第三方线程没有写回权限。
-        deadline = monotonic() + 1
-        for worker, _ in workers:
-            worker.join(max(0, deadline - monotonic()))
+
+    def stop(self):
+        self.request_stop()
         try:
+            if self._scheduler and self._scheduler.ident is not None:
+                self._scheduler.join(max(0, self._deadline - monotonic()))
+            if not self.is_leader:
+                return
+            with self._guard:
+                workers = list(self._workers.values())
+            for worker, _ in workers:
+                if worker.ident is not None:
+                    worker.join(max(0, self._deadline - monotonic()))
+            for worker, cancel in workers:
+                if worker.ident is None or worker.is_alive():
+                    cancel.set()
             self.store.mark_orphaned_running_interrupted()
         finally:
             self.lease.release()

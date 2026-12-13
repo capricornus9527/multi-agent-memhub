@@ -1,5 +1,7 @@
 """真实项目内隔离根，含中文、空格、#、%。"""
+from contextlib import contextmanager
 import json
+import re
 from pathlib import Path
 import sqlite3
 import unittest
@@ -7,7 +9,7 @@ from unittest.mock import patch
 import zipfile
 
 from memhub.cloud import Cloud
-from memhub.db import file_lock
+from memhub.db import Database, file_lock
 from memhub.models import HubError
 from memhub.roundtable import store
 from memhub.roundtable.store import EngineLease, RoundtableStore
@@ -27,7 +29,7 @@ class StorageTests(unittest.TestCase):
     def test_isolated_schema_seats_and_snapshot(self):
         self.assertFalse((self.root / "data/hub.sqlite3").exists())
         with self.rt.read() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
             self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
             self.assertEqual(db.execute("PRAGMA wal_autocheckpoint").fetchone()[0], 0)
             tables = [r for r in db.execute("PRAGMA table_list") if r["name"].startswith("rt_")]
@@ -106,7 +108,81 @@ class StorageTests(unittest.TestCase):
         self.assertEqual((retry["task_id"], retry["generation_epoch"], retry["attempt_no"], retry["status"]),
                          (task["task_id"], task["generation_epoch"] + 1, 2, "pending"))
 
+    def test_old_web_receipts_rejected_even_with_forced_attribution(self):
+        mid = self.rt.create_meeting(**dict(self.args, seat_ids=["web_gemini"]))["meeting_id"]
+
+        def current():
+            task, = self.rt.poll_meeting(mid)["active_tasks"]
+            return task, re.search(r"(?m)^TASK: (.+)$", task["prompt_text"])[1]
+
+        def send(code, key="paste", **options):
+            return self.rt.ingest_web_reply(mid, request_id=key, **options,
+                raw_text=f"TASK: {code}\nCONSENSUS: YES\n<<<RT_BODY>>>\n赞成")
+
+        task, old = current()
+        tid = task["task_id"]
+        self.rt.cancel_meeting(mid, request_id="cancel")
+        self.rt.retry_task(tid, request_id="retry")
+        self.rt.resume_meeting(mid, request_id="resume")
+        with self.assertRaises(HubError) as caught:
+            send(old, forced_seat_id="web_gemini")
+        self.assertEqual(caught.exception.code, "INVALID_STATE")
+        _, retried = current()
+        self.assertNotEqual(old, retried)
+        self.rt.append_host_interject(mid, text="补充", request_id="host")
+        refreshed, latest = current()
+        self.assertNotEqual(retried, latest)
+        with self.assertRaises(HubError) as caught:
+            send(latest)
+        self.assertEqual(caught.exception.code, "INVALID_STATE")
+        copied = self.rt.mark_copied(tid, request_id="copy")
+        self.assertEqual(copied["prompt_text"], refreshed["prompt_text"])
+        for receipt in (old, retried, tid):
+            with self.assertRaises(HubError):
+                send(receipt, forced_task_id=tid)
+        self.assertEqual(len(self.rt.read_detail(mid)["messages"]), 1)
+        self.assertEqual(send(latest, forced_task_id=tid)["current_round"], 2)
+        with self.assertRaises(HubError):
+            self.rt.ingest_web_reply(mid, raw_text="无头", forced_task_id=tid, request_id="next")
+
+    def test_v1_waiting_web_prompt_migrates_once(self):
+        mid = self.rt.create_meeting(**dict(self.args, seat_ids=["web_gemini"]))["meeting_id"]
+        with self.rt._write() as db:
+            db.execute("ALTER TABLE rt_task DROP COLUMN prompt_rev")
+            db.execute("UPDATE rt_task SET prompt_text='TASK: '||task_id")
+            db.execute("PRAGMA user_version=1")
+        other = RoundtableStore(self.root)
+        # 纯 MCP 可能先读取遗留会话。只读请求不得执行迁移。
+        self.assertEqual(other.read_detail(mid)["active_tasks"][0]["stale"], 1)
+        with other.read() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+        other.ensure_ready()
+        state = other.poll_meeting(mid)
+        task, = state["active_tasks"]
+        self.assertEqual((task["stale"], task["prompt_rev"]), (1, 1))
+        self.assertIn("TASK: " + task["task_id"] + "#0.1.1", task["prompt_text"])
+        other.ensure_ready()
+        self.assertEqual(other.state_version(mid), state["state_version"])
+
+    def test_sentinel_and_lossless_pages(self):
+        mid = self.rt.create_meeting(**self.args)["meeting_id"]
+        with self.assertRaisesRegex(HubError, "发件提示词"):
+            self.rt.append_host_interject(mid, text="引用\n<<<RT_PROMPT>>>", request_id="wrong")
+        for i, body in enumerate(("短", "长" * 131071 + "尾")):
+            self.rt.append_host_interject(mid, text=body, request_id=f"msg{i}")
+        for full in (False, True):
+            first = self.rt.read_detail(mid, max_chars=10, include_full=full)
+            self.assertTrue(first["has_more"])
+            self.assertEqual([m["full_text"] for m in first["messages"]], ["短"])
+            cursor = first["next_after_msg_id"]
+            small = self.rt.read_detail(mid, after_msg_id=cursor, max_chars=10, include_full=full)
+            self.assertEqual((small["messages"], small["next_after_msg_id"], small["has_more"]), ([], cursor, True))
+            page = self.rt.read_detail(mid, after_msg_id=cursor, max_chars=131072, include_full=full)
+            self.assertEqual(page["messages"][0]["full_text"], "长" * 131071 + "尾")
+            self.assertFalse(page["has_more"])
+
     def test_finalize_plan_is_frozen_and_recoverable(self):
+        hub = Service(self.root)
         mid = self.rt.create_meeting(**self.args)["meeting_id"]
         self.rt.mark_ready_to_finalize(mid, request_id="finish")
         plan = json.dumps([dict(tool="memory_record", args=dict(request_id=mid + "-1", scope="demo", actor="窗口",
@@ -122,6 +198,12 @@ class StorageTests(unittest.TestCase):
                 self.rt.save_finalize_plan(mid, finalize_plan_json=bad, request_id="save")
         self.rt.save_finalize_plan(mid, finalize_plan_json=plan, request_id="save")
         with self.assertRaises(HubError):
+            self.rt.finalize_meeting(mid, **args)
+        real = hub.record(**json.loads(plan)[0]["args"], sync=False)
+        with self.assertRaises(HubError):
+            self.rt.finalize_meeting(mid, **args)
+        args["linked_memory_ids"] = [real["mid"]]
+        with self.assertRaises(HubError):
             self.rt.save_finalize_plan(mid, finalize_plan_json="[]", request_id="replace")
         reopened = RoundtableStore(self.root)
         self.assertEqual(reopened.get_meeting(mid)["finalize_plan_json"], plan)
@@ -131,3 +213,58 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(self.rt.finalize_meeting(mid, **args), result)
         with self.assertRaises(HubError):
             self.rt.append_host_interject(mid, text="迟到", request_id="late")
+
+    def test_repair_only_unexecuted_plan_items_and_require_matching_receipt(self):
+        hub = Service(self.root)
+        mid = self.rt.create_meeting(**self.args)["meeting_id"]
+        self.rt.mark_ready_to_finalize(mid, request_id="ready")
+        first = dict(tool="memory_record", args=dict(scope="demo", actor="a", request_id="record", kind="fact",
+                                                     title="方案", body="初稿", pinned=True, visibility="private"))
+        def save(items, rid):
+            return self.rt.save_finalize_plan(mid, finalize_plan_json=json.dumps(items), request_id=rid)
+
+        save([first], "save")
+        saved = hub.record(**first["args"], sync=False)
+        edit = dict(tool="memory_supersede", args=dict(mid=saved["mid"], actor="b", request_id="edit",
+                                                       expected_vid=999, body="定稿"))
+        save([first, edit], "extend")
+        with self.assertRaises(HubError):
+            hub.supersede(**edit["args"], sync=False)
+        edit["args"]["expected_vid"] = saved["vid"]
+        with self.assertRaises(HubError):
+            save([dict(first, args=dict(first["args"], body="改写")), edit], "repair")
+        save([first, edit], "repair")
+        hub.supersede(**dict(edit["args"], body="另一请求"), sync=False)
+        final = dict(final_summary="确认", linked_memory_ids=[saved["mid"]], request_id="done")
+        with self.assertRaises(HubError):
+            self.rt.finalize_meeting(mid, **final)
+        edit["args"].update(request_id="edit-new", expected_vid=saved["vid"] + 1)
+        save([first, edit], "new")
+        hub.supersede(**edit["args"], sync=False)
+        self.assertEqual(self.rt.finalize_meeting(mid, **final)["status"], "finalized")
+
+    def test_plan_changed_between_receipt_read_and_finalize(self):
+        hub = Service(self.root)
+        mid = self.rt.create_meeting(**self.args)["meeting_id"]
+        self.rt.mark_ready_to_finalize(mid, request_id="ready")
+        args = dict(request_id="first", actor="a", scope="demo", kind="fact", title="定案", body="内容")
+        plan = [dict(tool="memory_record", args=args)]
+        self.rt.save_finalize_plan(mid, finalize_plan_json=json.dumps(plan), request_id="save")
+        saved = hub.record(**args, sync=False)
+        original = Database.read
+        changed = False
+
+        @contextmanager
+        def concurrent_read(database):
+            nonlocal changed
+            with original(database) as db:
+                yield db
+            if not changed:
+                changed = True
+                plan.append(dict(tool="memory_record", args=dict(args, request_id="next", title="新条目")))
+                self.rt.save_finalize_plan(mid, finalize_plan_json=json.dumps(plan), request_id="append")
+
+        with patch.object(Database, "read", concurrent_read), self.assertRaises(HubError) as caught:
+            self.rt.finalize_meeting(mid, final_summary="完成", linked_memory_ids=[saved["mid"]], request_id="finish")
+        self.assertEqual(caught.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(self.rt.get_meeting(mid)["pause_reason"], "ready_to_finalize")

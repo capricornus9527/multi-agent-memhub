@@ -1,0 +1,8 @@
+{
+  "antigravity": {"name": "Antigravity", "color": "antigravity", "file": "rt_avatar_antigravity.svg"},
+  "codex": {"name": "Codex", "color": "codex", "file": "rt_avatar_codex.svg"},
+  "claude": {"name": "Claude", "color": "claude", "file": "rt_avatar_claude.svg"},
+  "chatgpt": {"name": "ChatGPT", "color": "chatgpt", "file": "rt_avatar_chatgpt.svg"},
+  "gemini": {"name": "Gemini", "color": "gemini", "file": "rt_avatar_gemini.svg"},
+  "host": {"name": "群主", "color": "host", "file": "rt_avatar_host.svg"}
+}

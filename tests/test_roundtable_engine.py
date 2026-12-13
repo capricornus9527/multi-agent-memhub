@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
+from unittest.mock import patch
 
 from memhub.db import file_lock
 from memhub.models import HubError
@@ -102,7 +103,8 @@ class EngineTests(HubCase):
 
     def complete(self, task, agree=True):
         return self.store.complete_task_with_message(task["task_id"], generation_epoch=task["generation_epoch"],
-            attempt_no=task["attempt_no"], reply=dict(summary="自动", full_text="最新自动观点", consensus=agree))
+            attempt_no=task["attempt_no"], reply=dict(summary="自动", consensus=agree,
+                full_text=f"第{task['round_no']}轮-{task['seat_id']}-观点"))
 
     def post(self, task, key, agree=True):
         return self.engine.submit_mcp_reply(task["task_id"], generation_epoch=task["generation_epoch"],
@@ -113,7 +115,9 @@ class EngineTests(HubCase):
         for _ in range(2):
             self.complete(self.store.claim_next_pending_auto_task())
         tasks = self.store.poll_meeting(self.mid)["active_tasks"]
-        self.assertNotIn("最新自动观点", next(t["prompt_text"] for t in tasks if t["kind"] == "web_relay"))
+        web = next(t["prompt_text"] for t in tasks if t["kind"] == "web_relay")
+        for sid in ("codex", "other"):
+            self.assertNotIn(f"第1轮-{sid}-观点", web)
         self.post(next(t for t in tasks if t["kind"] == "mcp_turn"), "m1")
         self.engine.ingest_web_reply(self.mid, raw_text=reply(), request_id="w1")
         a, b = (self.store.claim_next_pending_auto_task() for _ in range(2))
@@ -125,7 +129,9 @@ class EngineTests(HubCase):
         self.complete(self.store.claim_next_pending_auto_task())
         tasks = self.store.poll_meeting(self.mid)["active_tasks"]
         self.assertCountEqual([t["kind"] for t in tasks], ["web_relay", "mcp_turn"])
-        self.assertIn("最新自动观点", next(t["prompt_text"] for t in tasks if t["kind"] == "web_relay"))
+        web = next(t["prompt_text"] for t in tasks if t["kind"] == "web_relay")
+        for sid in ("codex", "other"):
+            self.assertIn(f"第2轮-{sid}-观点", web)
         self.assertEqual(self.store.get_meeting(self.mid)["status"], "active")
 
     def test_interject_invalidates_votes_and_refreshes_web(self):
@@ -241,6 +247,82 @@ class EngineTests(HubCase):
         self.assertEqual(self.store.read_detail(self.mid)["active_tasks"][0]["status"], "interrupted")
         self.assertEqual(self.prompts, [])
 
+    def test_first_round_review_is_private_and_cancelled_review_does_not_follow(self):
+        self.create(["antigravity", "web_chatgpt"])
+        self.engine.ingest_web_reply(self.mid, raw_text="首轮保密观点", request_id="web")
+        review = self.engine.request_claude_review(self.mid, request_id="review")
+        d = self.store.read_detail(self.mid, for_task_id=review["task_id"])
+        self.assertNotIn("首轮保密观点", d["turn_prompt"])
+        self.assertFalse(d["messages"])
+        self.engine.cancel(self.mid, request_id="cancel")
+        t = next(t for t in d["active_tasks"] if t["kind"] == "mcp_turn")
+        self.engine.skip_task(t["task_id"], request_id="skip")
+        self.engine.resume(self.mid, request_id="resume")
+        new = self.store.read_detail(self.mid)
+        self.assertEqual(new["meeting"]["current_round"], 2)
+        self.assertEqual([t["round_no"] for t in new["active_tasks"]], [2, 2])
+
+    def test_stop_during_claim_never_starts_adapter(self):
+        self.create(["codex"])
+        stop = threading.Event()
+        engine = self.new_engine(stop_event=stop)
+        claim = engine.store.claim_next_pending_auto_task
+
+        def claim_then_stop():
+            task = claim()
+            stop.set()
+            return task
+
+        with patch.object(engine.store, "claim_next_pending_auto_task", claim_then_stop):
+            engine.start()
+            self.assertTrue(stop.wait(3))
+            engine.stop()
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.store.read_detail(self.mid)["active_tasks"][0]["status"], "interrupted")
+
+    def test_worker_start_failure_releases_lease_and_interrupts(self):
+        self.create(["codex"])
+        real_start = threading.Thread.start
+        failed = threading.Event()
+
+        def start(thread):
+            if thread.name == "Roundtable-codex":
+                failed.set()
+                raise RuntimeError("模拟无法启动线程")
+            real_start(thread)
+
+        with patch.object(threading.Thread, "start", start), self.assertLogs(level="ERROR"):
+            self.engine.start()
+            self.assertTrue(failed.wait(3))
+            self.wait(lambda d: d["active_tasks"][0]["status"] == "interrupted")
+            self.engine.stop()
+        self.assertFalse(self.engine.is_leader)
+        self.assertTrue(self.new_engine().start())
+
+    def test_scheduler_and_worker_share_one_deadline(self):
+        self.blocked()
+        entered = threading.Event()
+        release = threading.Event()
+        real_state = self.engine.store.scheduler_state
+
+        def stalled_poll():
+            entered.set()
+            release.wait(2)
+            return real_state()
+
+        try:
+            with patch.object(self.engine.store, "scheduler_state", stalled_poll):
+                self.assertTrue(entered.wait(3))
+                started = time.monotonic()
+                self.engine.request_stop()
+                self.engine.stop()
+                self.assertLess(time.monotonic() - started, .75)
+                self.assertTrue(self.cancels[0].is_set())
+        finally:
+            self.go.set()
+            release.set()
+            self.engine._scheduler.join(3)
+
 
 class ShutdownTests(FakeCliCase):
     def test_default_grace_then_kill_real_cli_tree(self):
@@ -252,7 +334,9 @@ class ShutdownTests(FakeCliCase):
         gone = self.track_child()
         start = time.monotonic()
         engine.stop()
-        self.assertGreaterEqual(time.monotonic() - start, 1.95)
+        elapsed = time.monotonic() - start
+        self.assertGreaterEqual(elapsed, 1.95)
+        self.assertLess(elapsed, 2.8)
         gone()
         self.assertFalse(engine.is_leader)
         self.assertEqual(store.read_detail(mid)["active_tasks"][0]["status"], "interrupted")
