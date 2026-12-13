@@ -10,6 +10,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .models import HubError, KINDS, REQUIRED_SLOT, compact, invalid, line
 from .prompt_drift import PromptDriftWatcher
+from .roundtable.web_api import invoke_mcp
 
 
 def _result(payload, failed=False):
@@ -25,6 +26,11 @@ async def _check_envelope(ctx, call_next):
         if "arguments" in raw and type(raw["arguments"]) is not dict:
             return _result(HubError("INVALID_ARGUMENT", "arguments 必须是对象").as_dict(), True)
     return await call_next(ctx)
+
+
+def rt_tool(name, description, required, properties):
+    return Tool(name=name, description=description, input_schema=dict(
+        type="object", properties=properties, required=required, additionalProperties=False))
 
 
 def _tools(agent):
@@ -80,6 +86,26 @@ def _tools(agent):
              [], dict(check=flag, mid=mid, limit=dict(type="integer", minimum=1, maximum=100000))),
         tool("meta", "只读列出作用域与记忆类型。指定 scope 或 workspace_path 可查看对齐、槽位与活跃交接。",
              [], dict(scope=name)),
+        rt_tool("roundtable_read", "list 列出会议。detail 传 meeting_id，返回状态、待办、摘要和最近一轮全文。"
+                "可传 after_state_version 和 wait_s 等待变化，按 after_msg_id 翻页。", ["action"],
+                dict(action=dict(text, enum=["list", "detail"]), meeting_id=name,
+                     limit=dict(type="integer", minimum=1, maximum=500), include_full=flag,
+                     after_msg_id=dict(vid, minimum=0), after_state_version=dict(vid, minimum=0),
+                     max_chars=dict(type="integer", minimum=1, maximum=262144),
+                     wait_s=dict(type="integer", minimum=0, maximum=30))),
+        rt_tool("roundtable_act", "create 传 title、topic、seat_ids。post 传 task_id、generation_epoch、raw_text。"
+                "结束讨论后 save_finalize_plan 传 meeting_id 与 finalize_plan_json 数组字符串，"
+                "每项含 tool 和带固定 request_id、actor 的 args。按原参调用记忆工具后，"
+                "finalize 传 meeting_id、final_summary 和 linked_memory_ids（mid 数组）。",
+                ["action", "request_id"],
+                dict(action=dict(text, enum=["create", "post", "save_finalize_plan", "finalize"]),
+                     request_id=name, title=name, topic=text, scope=name, meeting_id=name, task_id=name,
+                     effort=dict(text, enum=["fast", "balanced", "deep"]),
+                     max_rounds=dict(type="integer", minimum=2, maximum=8),
+                     seat_ids=dict(type="array", items=name, maxItems=64),
+                     generation_epoch=dict(vid, minimum=0), raw_text=text, finalize_plan_json=text,
+                     final_summary=text, linked_memory_ids=dict(type="array", items=mid, maxItems=256),
+                     export_path=text)),
     ]}
 
 
@@ -128,6 +154,15 @@ def _invoke(hub, tools, params, *, agent, watcher):
             invalid("缺少参数 " + ", ".join(sorted(missing)))
         for key, value in args.items():
             _validate(key, value, props[key])
+        if tool.name.startswith("roundtable_"):
+            try:
+                return _result(invoke_mcp(hub, tool.name, **args))
+            except HubError:
+                raise
+            except (OSError, sqlite3.Error) as exc:
+                raise HubError("IO_ERROR", "圆桌数据读写失败") from exc
+            except Exception as exc:
+                raise HubError("INTERNAL_ERROR", "圆桌操作失败") from exc
         if "actor" in props and "actor" not in args:
             args = dict(args, actor=props["actor"]["default"])
         op = tool.name.removeprefix("memory_")

@@ -22,6 +22,9 @@ from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .markdown import relative_path
 from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
+from .roundtable import web_api as rt_api
+from .roundtable.engine import RoundtableEngine
+from .roundtable.store import RoundtableStore
 from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
@@ -410,6 +413,8 @@ def _markdown_path(hub, mid):
 
 
 def _write(server, route, key, body):
+    if route.startswith("rt_"):
+        return rt_api.write(server, "rt_create" if route == "rt_meetings" else route, key, body)
     hub = server.hub
     if route == "catalog_sources":
         if body.keys() - {"path", "api_url", "label"} != {"source_type"}:
@@ -542,6 +547,12 @@ class _Server(ThreadingHTTPServer):
         self.stopping = self.ever_connected = False
         self.idle_deadline = None
         self.startup_deadline = monotonic() + startup_timeout
+        try:
+            self.roundtable = RoundtableEngine(hub, RoundtableStore(hub.root), stop_event=self.stop_event)
+            self.roundtable.start(wait_for_database=True)
+        except BaseException:
+            super().server_close()
+            raise
         if auto_exit:
             threading.Thread(target=self._monitor, daemon=True, name="MemHub-lifecycle").start()
 
@@ -598,10 +609,17 @@ class _Server(ThreadingHTTPServer):
             self.stop_event.set()
             self.condition.notify_all()
             self.condition.wait_for(lambda: not self.active_writes)
-        super().server_close()
+        try:
+            self.roundtable.stop()
+        finally:
+            super().server_close()
 
 
 _ROUTES = {
+    "/api/roundtable/seats": ("rt_seats", "GET"),
+    "/api/roundtable/meetings": ("rt_meetings", "GET, POST"),
+    "/api/roundtable/poll": ("rt_poll", "GET"),
+    "/api/roundtable/detail": ("rt_detail", "GET"),
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
     "/api/memories": ("memories", "GET"),
@@ -634,6 +652,10 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/roundtable/meetings/([0-9a-f]{32})/ingest", "rt_ingest", "POST"),
+    (r"/api/roundtable/meetings/([0-9a-f]{32})/interject", "rt_interject", "POST"),
+    (r"/api/roundtable/meetings/([0-9a-f]{32})/action", "rt_action", "POST"),
+    (r"/api/roundtable/tasks/(T[0-9a-f]{32})/action", "rt_task_action", "POST"),
     (r"/api/catalog/sources/([^/]+)", "catalog_remove", "DELETE"),
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
@@ -731,7 +753,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(lengths) != 1 or not re.fullmatch("[0-9]+", lengths[0]):
             invalid("Content-Length 无效")
         digits = lengths[0].lstrip("0") or "0"
-        limit = 256 if route in _IMPORT_ROUTES else 64
+        limit = 256 if route in _IMPORT_ROUTES or route == "rt_ingest" else 64
         if len(digits) > 6 or int(digits) > limit * 1024:
             raise HubError("PAYLOAD_TOO_LARGE", f"请求体超过 {limit} KiB")
         size = int(digits)
@@ -793,7 +815,9 @@ class _Handler(BaseHTTPRequestHandler):
         elif route == "lifecycle":
             self._lifecycle()
         else:
-            if route == "overview":
+            if route.startswith("rt_"):
+                data = rt_api.get(server, route, args)
+            elif route == "overview":
                 data = _overview(server)
             elif route == "memories":
                 data = _memories(hub, args)
@@ -848,7 +872,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, (_ASSETS / key).read_bytes(), _TYPES[key])
             return
         self._authorize(writing)
-        if args and (writing or route != "memories" and route not in _READ_PARAMS and route not in _LOCAL_PARAMS):
+        if args and (writing or route not in ("memories", "rt_poll", "rt_meetings", "rt_detail")
+                     and route not in _READ_PARAMS and route not in _LOCAL_PARAMS):
             invalid("不支持额外查询参数")
         if route == "import_preview":
             body = self._body(route)
