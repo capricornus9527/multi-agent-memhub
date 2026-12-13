@@ -371,6 +371,48 @@ class Catalog(Database):
             item["metadata"] = json.loads(item.pop("metadata_json"))
         return {"items": items}
 
+    def resolve_open_target(self, item_id, *, mode="file"):
+        if type(item_id) is not int or item_id <= 0 or item_id >= 2**63:
+            invalid("需要有效的正整数资料 ID")
+        if mode not in ("file", "folder"):
+            invalid("mode 必须为 file 或 folder")
+        with self.read_strict() as conn:
+            if conn is None:
+                raise HubError("NOT_FOUND", "尚未建立本地资料索引")
+            row = conn.execute(
+                "SELECT id, source_id, source_type, path FROM catalog_item WHERE id=?", (item_id,)
+            ).fetchone()
+        if row is None:
+            raise HubError("NOT_FOUND", "资料条目不存在")
+        sources = {s["id"]: s for s in self.state.read_readonly()["catalog_sources"]}
+        source = sources.get(row["source_id"])
+        if source is None:
+            raise HubError("FORBIDDEN", "该资料所属来源已移出白名单")
+        if source.get("api_url") or not source.get("path"):
+            invalid("本机 API 条目没有可直接打开的本地文件")
+        raw_path = row["path"]
+        if raw_path.startswith(("http://", "https://")):
+            invalid("本机 API 条目没有可直接打开的本地文件")
+        target = Path(raw_path)
+        if target.name.casefold() == "zotero.sqlite":
+            raise HubError("FORBIDDEN", "禁止打开活跃 zotero.sqlite")
+        if row["source_type"] == "jupyter" and _checkpoint(target):
+            raise HubError("FORBIDDEN", "禁止打开检查点目录内的文件")
+        try:
+            src_root = _source_path(source["source_type"], source["path"])
+            plain_file(target)
+            src_real = Path(_strip_prefix(os.path.realpath(src_root, strict=True)))
+            target_real = Path(_strip_prefix(os.path.realpath(target, strict=True)))
+            if target_real != src_real and not target_real.is_relative_to(src_real):
+                raise HubError("FORBIDDEN", "目标文件不在授权白名单目录内")
+            return target_real if mode == "file" else target_real.parent
+        except FileNotFoundError as exc:
+            raise HubError("NOT_FOUND", "文件已移动或删除，请先刷新索引") from exc
+        except HubError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise HubError("FORBIDDEN", "仅允许打开白名单内未重定向的普通文件") from exc
+
 
 _SKIP = {".git", ".venv", ".memhub", ".ipynb_checkpoints", "node_modules", "__pycache__"}
 _OOXML = {".docx", ".pptx", ".xlsx"}

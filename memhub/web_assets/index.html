@@ -1,323 +1,621 @@
 <!doctype html>
-<html lang="zh-CN" data-app-mode="{{APP_MODE}}">
+<html lang="zh-CN" data-app-mode="{{APP_MODE}}" data-theme="auto">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MemHub · 记忆管理台</title>
+  <title>MemHub · 个人 AI 记忆副驾</title>
   <link rel="icon" href="/assets/icon.ico">
   <link rel="stylesheet" href="/assets/app.css">
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true">
-    <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></symbol>
-    <symbol id="sync-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></symbol>
-    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><path d="M14 6.5h7M17.5 3v7"/></symbol>
-    <symbol id="db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></symbol>
-    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
-    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4q0-1-1-1H4Q3 3 3 4v10q0 1 1 1h1"/></symbol>
-    <symbol id="history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v6l4 2"/></symbol>
-    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
-    <symbol id="upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v4h16v-4"/></symbol>
-    <symbol id="cloud-icon" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-.8-9.94A7 7 0 0 1 18.8 10 4.5 4.5 0 0 1 18 19Z"/></symbol>
-    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
-    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
-    <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></symbol>
+    <symbol id="ic-send" viewBox="0 0 24 24"><path d="M21 3 10 14"/><path d="M21 3 14 21l-4-7-7-4 18-7Z"/></symbol>
+    <symbol id="ic-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></symbol>
+    <symbol id="ic-tools" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></symbol>
+    <symbol id="ic-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
+    <symbol id="ic-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="ic-sync" viewBox="0 0 24 24"><path d="M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6M4 14a8 8 0 0 0 14 4l3-3m0 6v-6h-6"/></symbol>
+    <symbol id="ic-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m15.5 15.5 5.5 5.5"/></symbol>
+    <symbol id="ic-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="ic-folder" viewBox="0 0 24 24"><path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="ic-spark" viewBox="0 0 24 24"><path d="M12 3 14.5 9.5 21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></symbol>
+    <symbol id="ic-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4m11.4-11.4 1.4-1.4"/></symbol>
+    <symbol id="ic-cloud" viewBox="0 0 24 24"><path d="M6.5 19a4.5 4.5 0 0 1-.8-8.93A6.5 6.5 0 0 1 18.3 9.5a4 4 0 0 1-.3 9.5Z"/></symbol>
+    <symbol id="ic-file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></symbol>
+    <symbol id="ic-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 17v3h16v-3"/></symbol>
+    <symbol id="ic-download" viewBox="0 0 24 24"><path d="M12 4v12m-5-5 5 5 5-5M4 17v3h16v-3"/></symbol>
+    <symbol id="ic-pin" viewBox="0 0 24 24"><path d="M12 17v5M7 4h10l-1 6 3 3v2H5v-2l3-3Z"/></symbol>
+    <symbol id="ic-edit" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/></symbol>
   </svg>
-  <aside>
-    <div class="brand"><img src="/assets/icon.ico" alt="" width="36" height="36">MemHub</div>
-    <nav aria-label="管理台">
-      <button data-page="browse" aria-current="page"><svg><use href="#book"/></svg>记忆浏览</button>
-      <button data-page="sync"><svg><use href="#sync-icon"/></svg>同步与备份<span id="badge" hidden></span></button>
-      <button data-page="platforms"><svg><use href="#grid"/></svg>平台接入</button>
-    </nav>
-    <footer>
-      <div class="row"><svg><use href="#db"/></svg>本地数据库<span id="online"></span></div>
-      <div id="stats">正在连接…</div>
-    </footer>
-  </aside>
-  <main>
-    <header class="row">
-      <h1 id="heading">记忆浏览</h1>
-      <div id="browseMode" class="row tabs" role="group" aria-label="切换浏览内容">
-        <button id="showCore" aria-controls="browse" aria-pressed="true">核心记忆</button>
-        <button id="showCatalog" aria-controls="catalog" aria-pressed="false" disabled>本地资料目录</button>
-      </div>
-      <button class="plain push" id="refresh"><svg><use href="#sync-icon"/></svg><span id="refreshText">刷新</span></button>
-    </header>
-    <section id="browse">
-      <details id="wakeupCard" class="card">
-        <summary class="row">
-          <span class="row"><svg><use href="#history"/></svg>手头在忙什么</span>
-          <span id="handoffStrip" class="row"><small>正在读取…</small></span>
-          <span class="wake-toggle">30 秒项目唤醒卡</span>
-        </summary>
-        <div id="wakeContent" class="stack"></div>
-        <div class="row wrap wake-tools">
-          <button id="openPack"><svg><use href="#copy"/></svg>Context Pack / 5 秒接力</button>
-          <button id="openFeedback"><svg><use href="#download"/></svg>网页 AI 反哺</button>
-          <button id="openPortfolio"><svg><use href="#book"/></svg>成果证据账本</button>
-        </div>
-      </details>
-      <div class="filters">
-        <div class="search row">
-          <svg><use href="#search"/></svg>
-          <input id="query" type="text" maxlength="512" aria-label="搜索记忆" placeholder="搜索标题、正文或标签…">
-          <button class="plain" id="clear" aria-label="清空搜索" hidden>×</button>
-        </div>
-        <select id="scope" aria-label="作用域"><option value="">全部作用域</option></select>
-        <button class="plain" id="mergeScope" disabled>合并作用域</button>
-        <select id="actor" aria-label="来源"><option value="">全部来源</option></select>
-        <select id="status" aria-label="状态">
-          <option value="active">活跃</option>
-          <option value="with_expired">含过期</option>
-          <option value="archived">已归档</option>
-          <option value="recent_7d">近 7 天</option>
-        </select>
-      </div>
-      <div class="row types"><div id="kinds" class="row"></div><small class="push" id="count"></small></div>
-      <div class="split" id="results">
-        <div id="list" class="stack" aria-label="记忆列表"></div>
-        <article id="reader" class="card"></article>
-      </div>
-      <div class="card empty" id="empty" hidden>
-        <svg class="illustration" viewBox="0 0 164 112" aria-hidden="true">
-          <ellipse cx="82" cy="59" rx="78" ry="49" fill="#eef7f5" stroke="none"/>
-          <g stroke="#52a69d" fill="white" stroke-width="2">
-            <rect x="47" y="21" width="66" height="76" rx="8" transform="rotate(-14 80 59)" fill="#c7ece5"/>
-            <rect x="52" y="17" width="66" height="76" rx="8" transform="rotate(7 85 55)"/>
-            <path d="m70 35 28 3m-30 9 38 5m-39 6 32 4m-34 7 19 2" stroke-width="4"/>
-            <circle cx="115" cy="78" r="13" stroke="#0f766e" stroke-width="5"/>
-            <path d="m125 88 12 12" stroke="#0f766e" stroke-width="6"/>
-            <path d="M29 30h10m-5-5v10m95-10h12m-6-6v12"/>
-          </g>
-        </svg>
-        <h2 id="emptyTitle"></h2><p id="emptyHint"></p><button id="emptyAction"></button>
-      </div>
-    </section>
-    <section id="catalog" class="stack" aria-label="本地资料目录" hidden>
-      <div class="row catalog-note">
-        <svg><use href="#db"/></svg>
-        独立本机目录库（data/catalog.sqlite3）· 不进入核心记忆与云盘快照 · 不混入 AI 召回
-      </div>
-      <div class="row wrap catalog-tools">
-        <div class="search row">
-          <svg><use href="#search"/></svg>
-          <input id="catalogQuery" type="search" maxlength="512" aria-label="搜索本地资料" placeholder="搜索标题、摘录或路径…">
-        </div>
-        <select id="catalogType" aria-label="按来源类型筛选">
-          <option value="">全部</option>
-          <option value="jupyter">Jupyter</option>
-          <option value="zotero">Zotero</option>
-          <option value="project_docs">项目文档</option>
-          <option value="office_folder">办公资料</option>
-        </select>
-        <div class="row wrap">
-          <button id="scanCatalog" class="primary"><svg><use href="#sync-icon"/></svg>增量扫描</button>
-          <button id="rebuildCatalog">重建目录</button>
-          <button id="manageSources">管理来源</button>
-          <button id="openInbox"><svg><use href="#folder"/></svg>桌面收件口整理</button>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/assets/icon.ico" alt="" width="34" height="34">
+        <div class="brand-text">
+          <strong>MemHub</strong>
+          <span>个人 AI 记忆副驾</span>
         </div>
       </div>
-      <div class="row wrap catalog-status">
-        <div id="scanReport" role="status"></div>
-        <small class="push" id="catalogCount" role="status"></small>
-      </div>
-      <div class="split" id="catalogResults" hidden>
-        <div id="catalogList" class="stack" aria-label="本地资料列表"></div>
-        <article id="catalogPreview" aria-label="资料详情" class="card stack"></article>
-      </div>
-      <div class="card empty" id="catalogEmpty" hidden>
-        <svg><use href="#folder"/></svg>
-        <h2>暂无匹配资料</h2>
-        <p>首次使用请在「管理来源」中添加白名单，再点「增量扫描」。已有索引时，可更换关键词或来源类型。</p>
-      </div>
-    </section>
-    <section id="sync" class="stack" hidden>
-      <article class="card" id="cloudCard" aria-labelledby="cloudTitle">
-        <div class="row wrap">
-          <h2 id="cloudTitle" class="row"><svg><use href="#cloud-icon"/></svg>云盘快照与双机同步</h2>
-          <button id="configureCloud" class="plain push"><svg><use href="#folder"/></svg>配置目录</button>
+
+      <nav class="nav" aria-label="主导航">
+        <button data-page="command" aria-current="page">
+          <svg><use href="#ic-send"/></svg>
+          <span class="nav-label"><strong>发给 AI</strong><small>打包背景与动态口令</small></span>
+        </button>
+        <button data-page="profile">
+          <svg><use href="#ic-user"/></svg>
+          <span class="nav-label"><strong>我的画像</strong><small>长期习惯与项目记忆</small></span>
+        </button>
+        <button data-page="tools">
+          <svg><use href="#ic-tools"/></svg>
+          <span class="nav-label"><strong>小工具库</strong><small>本机资料 · 桌面 · 扩展栏</small></span>
+        </button>
+        <button data-page="settings">
+          <svg><use href="#ic-settings"/></svg>
+          <span class="nav-label"><strong>设置与同步</strong><small>接入 AI · 云盘 · 维护</small></span>
+          <span id="settingsBadge" class="badge" hidden></span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-row">
+          <span id="onlineDot" class="dot"></span>
+          <span id="sidebarStats">正在连接本机库…</span>
         </div>
-        <div id="cloudError" class="error" role="alert" hidden></div>
-        <div id="cloudInfo" hidden>
-          <div class="cloud-summary" aria-live="polite">
-            <div><strong id="backupAge"></strong><small id="backupStatus"></small></div>
-            <div><div id="cloudState" class="row wrap"></div><small id="remoteSummary"></small></div>
+        <div class="theme-bar" role="group" aria-label="界面主题">
+          <button data-theme-choice="auto" class="chip-sm">自动</button>
+          <button data-theme-choice="light" class="chip-sm">浅色</button>
+          <button data-theme-choice="dark" class="chip-sm">深色</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">发给 AI</h1>
+          <p id="pageSub">不管换什么 AI，一键带上你的背景、习惯和规矩直接开工</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="openQuickAdd" class="btn primary"><svg><use href="#ic-plus"/></svg>随手记一句</button>
+          <button id="refreshAll" class="btn ghost"><svg><use href="#ic-sync"/></svg><span id="refreshText">刷新</span></button>
+        </div>
+      </header>
+
+      <!-- ================= 1. 首页：发给 AI（总控驾驶舱） ================= -->
+      <section id="page-command" class="page stack">
+        <!-- 动态建议横幅（空库冷启动 / 日常时间感知建议） -->
+        <div id="dynamicBanner" class="banner" hidden></div>
+
+        <!-- 项目选择胶囊 + 3 张 Cockpit 概览卡 -->
+        <div class="card compact">
+          <div class="row wrap between">
+            <div class="row wrap gap-sm">
+              <span class="label-muted">选择项目：</span>
+              <div id="cmdScopePills" class="row wrap gap-xs" role="group" aria-label="选择当前项目"></div>
+            </div>
+            <button id="copyUserCardQuick" class="btn ghost sm" disabled>
+              <svg><use href="#ic-copy"/></svg>只复制我的个人习惯
+            </button>
           </div>
-          <p id="copyWarning" class="error" role="alert" hidden></p>
-          <p id="cloudWarning" class="warning" hidden></p>
-          <div class="row wrap cloud-actions">
-            <span id="cloudPath" class="row"><svg><use href="#folder"/></svg><span class="ellipsis" id="directory"></span></span>
-            <select id="remoteDevice" aria-label="拉取来源设备" hidden></select>
-            <button class="primary" id="cloudPush" disabled><svg><use href="#upload"/></svg>推送快照</button>
-            <button id="cloudPull" disabled><svg><use href="#download"/></svg>拉取合并</button>
+          <div class="stat-grid">
+            <div class="stat-card" id="statCardProject">
+              <span class="stat-k">当前上下文范围</span>
+              <strong id="statScopeName">全部项目</strong>
+              <small id="statScopeHint">正在读取…</small>
+            </div>
+            <div class="stat-card" id="statCardRules">
+              <span class="stat-k">必须遵守的规矩</span>
+              <strong id="statRulesCount">0 条</strong>
+              <small id="statRulesHint">打包时自动置顶提醒 AI</small>
+            </div>
+            <div class="stat-card" id="statCardHandoff">
+              <span class="stat-k">正在推进的进度</span>
+              <strong id="statHandoffTitle">暂无进行中交接</strong>
+              <small id="statHandoffHint">有未完工作时可一键接着干</small>
+            </div>
           </div>
         </div>
-        <p class="hint privacy">private 仅限制对外出站。私有云盘仍会备份这些记忆用于换机，本机接入的云端模型也可能看到它们。</p>
-      </article>
-      <div id="cloudConflicts" class="stack" hidden></div>
-      <div class="card row wrap">
-        <div><h2 class="row wrap"><svg><use href="#file"/></svg>Markdown 视图同步<small id="syncSummary"></small></h2><p class="hint" id="views"></p></div>
-        <div class="row push wrap">
-          <button id="check">检查同步（只预览）</button>
-          <button class="primary" id="apply"><svg><use href="#sync-icon"/></svg>立即同步</button>
+
+        <!-- 核心主卡：一键打包发给网页 AI / 新窗口 -->
+        <article class="card stack">
+          <div class="row wrap between">
+            <div>
+              <h2>一键打包背景发给 AI</h2>
+              <p class="hint">选好目的后点复制，直接贴进 ChatGPT / Gemini / Claude 网页端或任何新窗口；已自动屏蔽本机私有内容</p>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="toggleAirdrop" class="btn ghost sm"><svg><use href="#ic-upload"/></svg>写进项目目录</button>
+              <button id="copyPackBtn" class="btn primary" disabled><svg><use href="#ic-copy"/></svg>一键复制发给 AI</button>
+            </div>
+          </div>
+
+          <div class="pack-controls stack-sm">
+            <div class="row wrap gap-sm">
+              <span class="label-muted">本次用途：</span>
+              <div id="presetTabs" class="seg-group" role="group" aria-label="打包用途">
+                <button data-preset="coding" aria-pressed="true">写代码 / 推进任务</button>
+                <button data-preset="cold_review" aria-pressed="false">独立审稿查错</button>
+                <button data-preset="quick_handoff" aria-pressed="false">新窗口接手进度</button>
+              </div>
+            </div>
+            <div class="row wrap gap-md">
+              <span class="label-muted">顺便带上：</span>
+              <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局通用习惯与规矩</label>
+              <label class="check-pill"><input type="checkbox" id="optCard" checked> 300 字个人说明书</label>
+              <label class="check-pill"><input type="checkbox" id="optPortfolio"> 真实成果证据</label>
+              <select id="optPlaybook" class="select-sm" aria-label="附加领域方法">
+                <option value="">不附加领域方法</option>
+              </select>
+            </div>
+            <div class="row wrap gap-sm">
+              <label class="label-muted" for="customTaskInput">这次想让 AI 干嘛（可选）：</label>
+              <input id="customTaskInput" class="input grow" type="text" maxlength="500" placeholder="例如：帮我把开题报告第 2 节框架理顺，或直接留空只发背景…">
+            </div>
+          </div>
+
+          <!-- 从本机资料架勾选挂载的参考文件 -->
+          <div id="attachedFilesBar" class="attached-bar" hidden>
+            <div class="row wrap between">
+              <span class="label-muted">已挂载本机参考资料（会自动附在开场白末尾，方便 AI 读取）：</span>
+              <button id="clearAttachedFiles" class="btn link sm">清空</button>
+            </div>
+            <div id="attachedFilesList" class="row wrap gap-xs"></div>
+          </div>
+
+          <!-- 写进项目目录折叠区（空投 .memhub/ACTIVE_BRIEF.md） -->
+          <div id="airdropBox" class="sub-box" hidden>
+            <div class="row wrap gap-sm">
+              <input id="airdropTargetDir" class="input grow" type="text" placeholder="输入本地项目目录绝对路径，写入 .memhub/ACTIVE_BRIEF.md" autocomplete="off">
+              <button id="airdropSubmit" class="btn primary sm" disabled>立即写入项目</button>
+            </div>
+            <small id="airdropResult" class="hint" role="status"></small>
+          </div>
+
+          <div class="preview-wrap">
+            <div class="preview-head">
+              <span id="packMeta" class="hint" role="status">正在准备上下文…</span>
+              <span class="hint">所见即所得 · 复制后可直接 Ctrl+V</span>
+            </div>
+            <pre id="packPreview" class="code-box" tabindex="0" aria-label="即将发给 AI 的内容预览"></pre>
+          </div>
+        </article>
+
+        <!-- 动态快捷口令墙（Prompt-as-a-Button，支持 AI 自动维护 + 按频次排序 + 自定义） -->
+        <article class="card stack">
+          <div class="row wrap between">
+            <div>
+              <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷派活口令（点一下复制发给 AI）</h2>
+              <p class="hint">Antigravity 与 Codex 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
+            </div>
+            <button id="addCustomPromptBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新建我的口令</button>
+          </div>
+          <div id="promptGrid" class="prompt-grid"></div>
+        </article>
+      </section>
+
+      <!-- ================= 2. 我的画像（类网页端 AI 记忆库 + 记忆管理） ================= -->
+      <section id="page-profile" class="page stack" hidden>
+        <div class="info-strip">
+          <svg><use href="#ic-spark"/></svg>
+          <div>
+            <strong>本机长期记忆画像（Antigravity 与 Codex 对话时会自动维护更新）</strong>
+            <span>—— 换任何 AI 时，这里记下的习惯、方向与规矩都能一键带走；想手动查漏补缺，可点右侧生成更新提示词发给 AI。</span>
+          </div>
+          <button id="copyProfileRefreshPrompt" class="btn ghost sm push">📋 生成画像更新提示词</button>
         </div>
-      </div>
-      <div id="report" class="card" hidden></div>
-      <details id="pending" class="card"></details>
-      <div id="conflicts" class="stack"></div>
-    </section>
-    <section id="platforms" hidden>
-      <div class="split">
-        <div>
-          <div id="groups"></div>
-          <button class="wide" id="add"><svg><use href="#plus"/></svg>新增平台</button>
-          <p class="hint">需要接入其他平台？也可以直接告诉 AI 平台名称和配置要求。</p>
+
+        <!-- 5 维度个人画像卡片墙 -->
+        <div id="profileCards" class="profile-grid"></div>
+
+        <!-- 全部已记住的内容：直观备忘录浏览 + 页内直改 -->
+        <article class="card stack">
+          <div class="row wrap between">
+            <div>
+              <h2>全部已记住的内容</h2>
+              <p class="hint">按项目查看 AI 记住的每一条决定、规矩、进度与避坑，支持页内直接编辑和隐私开关</p>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="profileAddBtn" class="btn primary sm"><svg><use href="#ic-plus"/></svg>记一条新内容</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-box grow">
+              <svg><use href="#ic-search"/></svg>
+              <input id="memQuery" type="text" maxlength="512" placeholder="搜标题、正文或标签…">
+              <button id="memClear" class="icon-btn" aria-label="清空搜索" hidden>×</button>
+            </div>
+            <select id="memScope" class="select-sm" aria-label="按项目筛选"><option value="">全部项目</option></select>
+            <select id="memKind" class="select-sm" aria-label="按类型筛选">
+              <option value="">全部类型</option>
+              <option value="decision">规矩与决定</option>
+              <option value="handoff">当前进度</option>
+              <option value="preference">习惯偏好</option>
+              <option value="pitfall">避坑提醒</option>
+              <option value="fact">背景与事实</option>
+            </select>
+            <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
+            <select id="memStatus" class="select-sm" aria-label="按状态筛选">
+              <option value="active">当前有效</option>
+              <option value="recent_7d">近 7 天</option>
+              <option value="with_expired">含已过期</option>
+              <option value="archived">已收起归档</option>
+            </select>
+          </div>
+
+          <div class="row wrap between">
+            <div id="memCount" class="hint"></div>
+          </div>
+
+          <div id="memSplit" class="split">
+            <div id="memList" class="mem-list" aria-label="记忆列表"></div>
+            <article id="memDetail" class="mem-detail"></article>
+          </div>
+
+          <div id="memEmpty" class="empty-card" hidden>
+            <h3 id="memEmptyTitle">还没有记下任何内容</h3>
+            <p id="memEmptyHint">点下方按钮复制一段“新手初始化提示词”发给 AI，5 分钟就能帮你整理好个人画像和项目记忆。</p>
+            <div class="row wrap gap-sm center">
+              <button id="memEmptyInitPrompt" class="btn primary">🌱 复制初始化提示词给 AI</button>
+              <button id="memEmptyAction" class="btn ghost">手动记一条</button>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- ================= 3. 小工具库（专为后续扩展预留的独立模块栏） ================= -->
+      <section id="page-tools" class="page stack" hidden>
+        <div class="tool-selector" role="tablist" aria-label="小工具切换">
+          <button data-tool="catalog" class="tool-tile" aria-selected="true">
+            <strong>📂 本机资料架</strong>
+            <small>搜 Jupyter / 文档 / Zotero，直开或塞给 AI</small>
+          </button>
+          <button data-tool="inbox" class="tool-tile" aria-selected="false">
+            <strong>🧹 桌面散落整理</strong>
+            <small>让 AI 规划归位，或本机安全移动并可撤销</small>
+          </button>
+          <button data-tool="portfolio" class="tool-tile" aria-selected="false">
+            <strong>🏆 成果证据账本</strong>
+            <small>按项目整理有据可查的真实成果与履历素材</small>
+          </button>
+          <div class="tool-tile placeholder-tile" aria-hidden="true">
+            <strong>➕ 预留扩展栏位</strong>
+            <small>后续有新顺手小功能，直接往这里加卡片</small>
+          </div>
         </div>
-        <article class="card" id="preview"></article>
-      </div>
-    </section>
-  </main>
-  <dialog id="sourcesDialog" class="tool" aria-labelledby="sourcesTitle">
-    <div class="row tool-heading">
-      <h2 id="sourcesTitle">管理白名单来源</h2>
-      <button class="plain push" data-close>关闭</button>
-    </div>
-    <fieldset id="sourceControls">
-      <form id="sourceForm">
-        <div class="fields">
-          <label>来源类型<select id="sourceType" required></select></label>
-          <label>自定义标签<input id="sourceLabel" maxlength="256" placeholder="可选，默认取路径名"></label>
-          <label>本地目录、快照文件路径或本机 Zotero API URL
-            <input id="sourceLocation" required autocomplete="off" spellcheck="false" placeholder="请输入已有目录的绝对路径">
-          </label>
+
+        <!-- 工具 1：本机资料架 -->
+        <article id="tool-catalog" class="card stack">
+          <div class="row wrap between">
+            <div>
+              <h2>本机资料架</h2>
+              <p class="hint">独立存于本机（data/catalog.sqlite3），不会混入 AI 长期记忆；搜到后可直接打开、或加入「发给 AI」参考清单</p>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="catalogScanBtn" class="btn primary sm"><svg><use href="#ic-sync"/></svg>更新索引</button>
+              <button id="catalogRebuildBtn" class="btn ghost sm">重建索引</button>
+              <button id="catalogSourcesBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>管理目录白名单</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-box grow">
+              <svg><use href="#ic-search"/></svg>
+              <input id="catalogQuery" type="search" maxlength="512" placeholder="搜笔记标题、正文摘录或路径，例如：构图、异常检测…">
+            </div>
+            <select id="catalogType" class="select-sm" aria-label="按资料类型筛选">
+              <option value="">全部类型</option>
+              <option value="jupyter">Jupyter 笔记</option>
+              <option value="zotero">Zotero 文献</option>
+              <option value="project_docs">项目文档</option>
+              <option value="office_folder">办公资料</option>
+            </select>
+          </div>
+
+          <div class="row wrap between">
+            <div id="catalogScanReport" class="hint" role="status"></div>
+            <small id="catalogCount" class="hint" role="status"></small>
+          </div>
+
+          <div id="catalogSplit" class="split" hidden>
+            <div id="catalogList" class="mem-list" aria-label="资料列表"></div>
+            <article id="catalogDetail" class="mem-detail"></article>
+          </div>
+
+          <div id="catalogEmpty" class="empty-card" hidden>
+            <h3>暂无匹配的本机资料</h3>
+            <p>先点右上角「管理目录白名单」添加目录，再点「更新索引」即可检索。</p>
+          </div>
+        </article>
+
+        <!-- 工具 2：桌面散落文件整理 -->
+        <article id="tool-inbox" class="card stack" hidden>
+          <div class="row wrap between">
+            <div>
+              <h2>桌面散落文件整理</h2>
+              <p class="hint">锁定桌面：<span id="inboxDesktopPath">读取中…</span> · 绝不未经确认自动移动</p>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="inboxCopyPromptBtn" class="btn primary sm"><svg><use href="#ic-spark"/></svg>复制提示词让 AI 帮我规划整理</button>
+              <button id="inboxScanBtn" class="btn ghost sm"><svg><use href="#ic-sync"/></svg>刷新桌面清单</button>
+            </div>
+          </div>
+
+          <div id="inboxRows" class="stack-sm"></div>
+
+          <div class="row wrap between">
+            <span id="inboxStatus" class="hint" role="status"></span>
+            <button id="inboxApplyBtn" class="btn primary sm" disabled>仅移动勾选文件</button>
+          </div>
+          <div id="inboxResults" class="hint" role="status"></div>
+
+          <details class="sub-box">
+            <summary><strong>最近移动记录与一键撤销</strong></summary>
+            <div id="inboxHistory" class="stack-sm mt-sm"></div>
+          </details>
+        </article>
+
+        <!-- 工具 4：成果证据账本 -->
+        <article id="tool-portfolio" class="card stack" hidden>
+          <div class="row wrap between">
+            <div>
+              <h2>成果证据账本</h2>
+              <p class="hint">仅汇总有据可查的真实项目概况、核实指标与贡献亮点；严禁 AI 编造任何未核实数字</p>
+            </div>
+            <div class="row wrap gap-xs">
+              <select id="portfolioScope" class="select-sm" aria-label="选择成果项目"></select>
+              <button id="copyPortfolioBtn" class="btn primary sm" disabled><svg><use href="#ic-copy"/></svg>复制履历素材包</button>
+            </div>
+          </div>
+          <small id="portfolioStats" class="hint" role="status"></small>
+          <div id="portfolioLedger" class="stack-sm"></div>
+        </article>
+      </section>
+
+      <!-- ================= 4. 设置与同步（低频维护全收在这里） ================= -->
+      <section id="page-settings" class="page stack" hidden>
+        <div class="seg-group" id="settingsTabs" role="tablist" aria-label="设置分类">
+          <button data-stab="platforms" aria-pressed="true">🔌 接入 AI 工具</button>
+          <button data-stab="cloud" aria-pressed="false">☁️ 换电脑云盘同步</button>
+          <button data-stab="advanced" aria-pressed="false">📄 高级维护与合并</button>
         </div>
-        <div class="row wrap">
-          <p class="hint">Zotero 仅支持本机只读 API、JSON 快照或 zotero.sqlite.bak。绝不读取或复制活跃 zotero.sqlite。</p>
-          <button class="primary push"><svg><use href="#plus"/></svg>添加来源</button>
-        </div>
-      </form>
-      <p id="sourceStatus" role="status"></p>
-      <div id="sourceList" class="stack"></div>
-    </fieldset>
-  </dialog>
-  <dialog id="inboxDialog" class="tool" aria-labelledby="inboxTitle">
-    <div class="row tool-heading">
-      <h2 id="inboxTitle">桌面收件口整理助手</h2>
-      <button class="plain push" data-close>关闭</button>
-    </div>
-    <fieldset id="inboxControls" class="stack">
-      <div class="row wrap">
-        <div>
-          <strong>仅生成归位建议，绝不未经确认自动移动</strong>
-          <p class="hint">锁定桌面 · <span id="desktopPath"></span></p>
-        </div>
-        <button id="scanInbox" class="push"><svg><use href="#sync-icon"/></svg>扫描建议</button>
+
+        <!-- 设置 1：接入 AI 工具 -->
+        <article id="stab-platforms" class="card stack">
+          <div class="row wrap between">
+            <div>
+              <h2>接入更多 AI 工具</h2>
+              <p class="hint">一键复制配置片段和协作规则，让 Antigravity、Codex 或其他支持 MCP 的工具共用这份本机记忆</p>
+            </div>
+            <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+          </div>
+          <div class="split">
+            <div id="platformGroups" class="stack-sm"></div>
+            <article id="platformPreview" class="mem-detail"></article>
+          </div>
+        </article>
+
+        <!-- 设置 2：换电脑云盘同步 -->
+        <article id="stab-cloud" class="card stack" hidden>
+          <div class="row wrap between">
+            <div>
+              <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>换电脑云盘快照同步</h2>
+              <p class="hint">活跃数据库始终留在本机，推送的是不可变加密友好快照；私有记忆也会随快照备份换机</p>
+            </div>
+            <button id="cloudConfigBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>配置云盘目录</button>
+          </div>
+          <div id="cloudError" class="alert error" role="alert" hidden></div>
+          <div id="cloudBody" class="stack-sm" hidden>
+            <div class="stat-grid two">
+              <div class="stat-card">
+                <span class="stat-k">本机备份状态</span>
+                <strong id="cloudBackupAge">—</strong>
+                <small id="cloudBackupHint"></small>
+              </div>
+              <div class="stat-card">
+                <span class="stat-k">同步状态与远端设备</span>
+                <div id="cloudStateTags" class="row wrap gap-xs"></div>
+                <small id="cloudRemoteSummary"></small>
+              </div>
+            </div>
+            <p id="cloudCopyWarn" class="alert error" role="alert" hidden></p>
+            <p id="cloudWarn" class="alert warn" hidden></p>
+            <div class="row wrap between sub-box">
+              <span id="cloudDirText" class="hint mono"></span>
+              <div class="row wrap gap-xs">
+                <select id="cloudRemoteSelect" class="select-sm" aria-label="拉取来源设备" hidden></select>
+                <button id="cloudPushBtn" class="btn primary sm" disabled><svg><use href="#ic-upload"/></svg>推送快照</button>
+                <button id="cloudPullBtn" class="btn ghost sm" disabled><svg><use href="#ic-download"/></svg>拉取合并</button>
+              </div>
+            </div>
+          </div>
+          <div id="cloudConflicts" class="stack-sm" hidden></div>
+        </article>
+
+        <!-- 设置 3：高级维护（Markdown 双向同步 + 合并项目） -->
+        <article id="stab-advanced" class="card stack" hidden>
+          <div class="sub-box row wrap between">
+            <div>
+              <h3>Markdown 视图双向同步</h3>
+              <p id="mdViewsPath" class="hint"></p>
+              <small id="mdSyncSummary" class="hint"></small>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="mdCheckBtn" class="btn ghost sm">检查变化（预览）</button>
+              <button id="mdApplyBtn" class="btn primary sm"><svg><use href="#ic-sync"/></svg>立即同步</button>
+            </div>
+          </div>
+          <div id="mdSyncReport" class="sub-box" hidden></div>
+          <details id="mdPendingBox" class="sub-box" hidden></details>
+          <div id="mdConflicts" class="stack-sm"></div>
+
+          <div class="sub-box row wrap between">
+            <div>
+              <h3>合并重复项目</h3>
+              <p class="hint">不小心把同一个项目建了两个名字？可在此安全预检并合并（保留旧名作别名）</p>
+            </div>
+            <button id="mergeScopeBtn" class="btn ghost sm" disabled>合并两个项目</button>
+          </div>
+
+          <details class="sub-box" id="advancedImportBox">
+            <summary><strong>高级：JSON 批量导入（无桌面 AI 时的备用入口）</strong></summary>
+            <div class="stack-sm mt-sm">
+              <p class="hint">日常推荐先把网页 AI 聊天要点贴给桌面端 Antigravity / Codex 核实把关后再沉淀；仅在需要手工批量导入 JSON 建议时展开此项。</p>
+              <div class="row wrap between">
+                <select id="feedbackScope" class="select-sm" aria-label="提取范围"></select>
+                <button id="distillCopyBtn" class="btn ghost sm"><svg><use href="#ic-copy"/></svg>导出待提纯包模板</button>
+              </div>
+              <small id="distillStats" class="hint" role="status"></small>
+              <details id="distillPreviewWrap" hidden>
+                <summary class="hint">展开查看模板内容</summary>
+                <pre id="distillPreview" class="code-box sm"></pre>
+              </details>
+              <textarea id="importInput" class="textarea" rows="5" placeholder="粘贴 JSON 数组、含 items 的对象或单个 ```json 围栏块…" spellcheck="false"></textarea>
+              <div class="row wrap between">
+                <button id="importPreviewBtn" class="btn ghost sm">识别并预览条目</button>
+                <small id="importStatus" class="hint" role="status"></small>
+                <button id="importApplyBtn" class="btn primary sm" disabled>确认存进记忆库</button>
+              </div>
+              <div id="importRows" class="stack-sm"></div>
+            </div>
+          </details>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- 弹窗 1：随手记一条 / 快速编辑画像卡片 -->
+  <dialog id="quickAddDialog" class="modal" aria-labelledby="quickAddTitle">
+    <form id="quickAddForm" class="stack-sm">
+      <div class="row between">
+        <h2 id="quickAddTitle">随手记一条给 AI</h2>
+        <button type="button" class="btn ghost sm" data-close>关闭</button>
       </div>
-      <div>
-        <h3>归位建议清单</h3>
-        <p class="hint">请核对并填写已有的本机目标目录。重名提示以扫描时的建议目录为准。</p>
+      <div class="form-grid">
+        <label>归属项目
+          <input id="qaScope" class="input" list="qaScopeOptions" required placeholder="如：global 或 毕业设计">
+          <datalist id="qaScopeOptions"></datalist>
+        </label>
+        <label>记录类型
+          <select id="qaKind" class="select-sm">
+            <option value="fact">背景 / 事实</option>
+            <option value="decision">必守规矩 / 决定</option>
+            <option value="preference">个人习惯偏好</option>
+            <option value="pitfall">踩坑提醒</option>
+            <option value="handoff">当前推进进度</option>
+          </select>
+        </label>
       </div>
-      <div id="inboxRows" class="stack"></div>
-      <div class="row wrap">
-        <span id="inboxStatus" role="status"></span>
-        <button id="applyInbox" class="primary push" disabled>仅移动勾选文件</button>
+      <div class="form-grid" id="qaSlotRow">
+        <label id="qaSlotLabel">固定槽位 / 任务代号（选填，规矩/偏好/进度必填）
+          <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">
+        </label>
+        <label>可见范围
+          <select id="qaVisibility" class="select-sm">
+            <option value="shareable">可发给网页 AI（默认）</option>
+            <option value="private">🔒 仅本机使用（不外发给网页 AI）</option>
+          </select>
+        </label>
       </div>
-      <div id="moveResults" role="status"></div>
-      <h3 class="row drop"><svg><use href="#history"/></svg>最近移动记录 &amp; 一键撤销</h3>
-      <div id="inboxHistory" class="stack"></div>
-    </fieldset>
-  </dialog>
-  <dialog id="packDialog" class="tool" aria-labelledby="packTitle">
-    <div class="row tool-heading">
-      <h2 id="packTitle">Context Pack / 5 秒接力</h2>
-      <button class="plain push" data-close>关闭</button>
-    </div>
-    <div class="stack">
-      <div class="row wrap personal">
-        <button id="copyCard" disabled><svg><use href="#copy"/></svg>一键复制 300 字个人说明书</button>
-        <small id="cardState" role="status"></small>
+      <label>标题
+        <input id="qaTitle" class="input" required maxlength="512" placeholder="一句话概括这条记忆…">
+      </label>
+      <label>内容
+        <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
+      </label>
+      <div class="row wrap between">
+        <label class="check-pill"><input type="checkbox" id="qaPinned"> 置顶为必须遵守的规矩</label>
+        <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
       </div>
-      <div>
-        <div class="row wrap"><h3>场景预设</h3><small class="tool-scope push"></small></div>
-        <div id="presets" class="row tabs" role="group" aria-label="场景预设">
-          <button data-preset="coding">写代码</button>
-          <button data-preset="cold_review">独立冷审</button>
-          <button data-preset="quick_handoff">快速交接 &amp; 接力棒</button>
-        </div>
-        <div id="packOptions" class="row wrap">
-          <label><input type="checkbox" id="packGlobal"> 包含 global</label>
-          <label><input type="checkbox" id="packCard"> 个人说明书</label>
-          <label><input type="checkbox" id="packPortfolio"> 履历素材包</label>
-          <select id="playbook" class="push" aria-label="工作流"></select>
-        </div>
+      <p id="qaError" class="alert error" role="alert" hidden></p>
+      <div class="row end gap-xs">
+        <button type="button" class="btn ghost" data-close>取消</button>
+        <button type="submit" id="qaSubmit" class="btn primary">保存入库</button>
       </div>
-      <div class="row wrap">
-        <small id="packStats" role="status"></small>
-        <button id="copyPack" class="primary push" disabled><svg><use href="#copy"/></svg>复制上下文包</button>
-      </div>
-      <pre id="packText" class="snippet" tabindex="0" aria-label="上下文包预览"></pre>
-      <div class="drop">
-        <label for="targetDir">5 秒空投 <code>.memhub/ACTIVE_BRIEF.md</code></label>
-        <p class="hint">将更新目标目录的本机简报。Git 仓库会自动添加本地排除规则。</p>
-        <div class="row wrap">
-          <input id="targetDir" type="text" placeholder="已有目录的绝对路径" autocomplete="off">
-          <button id="airdrop" disabled><svg><use href="#upload"/></svg>空投简报</button>
-        </div>
-        <p id="dropResult" role="status"></p>
-      </div>
-    </div>
-  </dialog>
-  <dialog id="feedbackDialog" class="tool" aria-labelledby="feedbackTitle">
-    <div class="row tool-heading">
-      <h2 id="feedbackTitle">网页 AI 反哺</h2>
-      <button class="plain push" data-close>关闭</button>
-    </div>
-    <div class="stack">
-      <div class="row wrap">
-        <button id="distill"><svg><use href="#copy"/></svg>导出待提纯包并复制</button>
-        <small class="tool-scope"></small>
-      </div>
-      <div id="distillResult" hidden>
-        <small id="distillStats" role="status"></small>
-        <pre id="distillText" class="snippet" tabindex="0" aria-label="待提纯包"></pre>
-      </div>
-      <label for="importText">粘贴网页 AI 回复</label>
-      <textarea id="importText" rows="5" placeholder="JSON 数组、含 items 的对象或一个 json 围栏块" spellcheck="false"></textarea>
-      <div class="row wrap">
-        <button id="previewImport">预览校验</button>
-        <small>逐条核对目标、正文和可见性，勾选后才会写入。</small>
-      </div>
-      <div class="stack" id="importRows"></div>
-      <div class="row wrap import-actions">
-        <span id="importStatus" role="status"></span>
-        <button id="applyImport" class="primary push" disabled>确认入库</button>
-      </div>
-    </div>
-  </dialog>
-  <dialog id="portfolioDialog" class="tool" aria-labelledby="portfolioTitle">
-    <div class="row tool-heading">
-      <h2 id="portfolioTitle">成果证据账本</h2>
-      <button class="plain push" data-close>关闭</button>
-    </div>
-    <p class="warning">仅引用有出处的真实成果。严禁 AI 编造任何未核实的量化数字或指标。</p>
-    <div class="row wrap">
-      <small class="tool-scope"></small>
-      <button id="copyPortfolio" class="primary push" disabled><svg><use href="#copy"/></svg>复制履历素材包</button>
-    </div>
-    <p id="portfolioStats" role="status"></p>
-    <div id="ledger" class="stack"></div>
-  </dialog>
-  <dialog id="modal" aria-labelledby="modalTitle">
-    <form id="modalForm">
-      <h2 id="modalTitle"></h2>
-      <div id="modalBody"></div>
-      <p id="modalError" role="alert"></p>
-      <div class="row end"><button type="button" id="cancel">取消</button>
-        <button class="primary" id="submit">确认</button></div>
     </form>
   </dialog>
-  <div id="toast" role="status" hidden></div>
+
+  <!-- 弹窗 2：新建 / 编辑自定义快捷口令 -->
+  <dialog id="promptDialog" class="modal" aria-labelledby="promptDialogTitle">
+    <form id="promptForm" class="stack-sm">
+      <div class="row between">
+        <h2 id="promptDialogTitle">自定义快捷口令</h2>
+        <button type="button" class="btn ghost sm" data-close>关闭</button>
+      </div>
+      <p class="hint">可用动态变量：<code>{项目}</code>、<code>{目录}</code>、<code>{日期}</code>、<code>{记忆摘要}</code>，点击复制时会自动替换成当下实况。</p>
+      <div class="form-grid">
+        <label>口令名称
+          <input id="pfTitle" class="input" required maxlength="80" placeholder="例如：每周五帮我复盘进展">
+        </label>
+        <label>分类标签
+          <input id="pfCategory" class="input" maxlength="40" placeholder="例如：日常维护 / 写作">
+        </label>
+      </div>
+      <label>一句话说明
+        <input id="pfDesc" class="input" maxlength="200" placeholder="说明点这个按钮发给 AI 会干什么">
+      </label>
+      <label>提示词正文
+        <textarea id="pfTemplate" class="textarea" rows="7" required maxlength="4000"></textarea>
+      </label>
+      <p id="pfError" class="alert error" role="alert" hidden></p>
+      <div class="row between">
+        <button type="button" id="pfDelete" class="btn danger sm" hidden>删除 / 恢复默认</button>
+        <div class="row gap-xs push">
+          <button type="button" class="btn ghost" data-close>取消</button>
+          <button type="submit" class="btn primary">保存口令</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 3：管理本机资料目录白名单 -->
+  <dialog id="sourcesDialog" class="modal wide" aria-labelledby="sourcesDialogTitle">
+    <div class="stack-sm">
+      <div class="row between">
+        <h2 id="sourcesDialogTitle">管理本机资料目录白名单</h2>
+        <button type="button" class="btn ghost sm" data-close>关闭</button>
+      </div>
+      <form id="sourceForm" class="stack-sm sub-box">
+        <div class="form-grid">
+          <label>资料类型
+            <select id="srcType" class="select-sm" required></select>
+          </label>
+          <label>显示名称（可选）
+            <input id="srcLabel" class="input" maxlength="256" placeholder="默认取文件夹名">
+          </label>
+        </div>
+        <label>本地目录绝对路径 / Zotero 只读接口地址
+          <input id="srcLocation" class="input" required autocomplete="off" spellcheck="false" placeholder="输入已有目录路径，或 http://127.0.0.1:23119/api/users/0/items/top?limit=100">
+        </label>
+        <div class="row wrap between">
+          <small class="hint">Zotero 仅支持本机只读 API、JSON 快照或 zotero.sqlite.bak，绝不接触活跃 zotero.sqlite。</small>
+          <button type="submit" class="btn primary sm"><svg><use href="#ic-plus"/></svg>添加来源</button>
+        </div>
+      </form>
+      <p id="srcStatus" class="hint" role="status"></p>
+      <div id="srcList" class="stack-sm"></div>
+    </div>
+  </dialog>
+
+  <!-- 弹窗 4：通用确认与表单模态框 -->
+  <dialog id="modal" class="modal" aria-labelledby="modalTitle">
+    <form id="modalForm" class="stack-sm">
+      <div class="row between">
+        <h2 id="modalTitle"></h2>
+        <button type="button" class="btn ghost sm" id="modalClose">关闭</button>
+      </div>
+      <div id="modalBody" class="stack-sm"></div>
+      <p id="modalError" class="alert error" role="alert" hidden></p>
+      <div class="row end gap-xs">
+        <button type="button" class="btn ghost" id="modalCancel">取消</button>
+        <button type="submit" class="btn primary" id="modalSubmit">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

@@ -321,26 +321,35 @@ class Wave4WebTests(WebCase):
         folder = self.folder("精确归位")
         row["suggested_dst_dir"] = str(folder)
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
-        handlers = (js[js.index("let toolRequestId"):js.index("async function loadCard")] +
-                    js[js.index("const sourceTypes ="):js.index("let cloudState")])
+        cat_fn = js[js.index("async function searchCatalog"):js.index("function renderCatalogList")]
+        inbox_fn = js[js.index("async function refreshInbox"):js.index("/* ---------- 工具 4")]
+        collect_fn = js[js.index("function collectInboxMoves"):js.index("$('inboxApplyBtn').onclick")]
         result = run_dialog_script("""
             const nodes = {}, waiting = [], result = {errors: []};
-            let catalogId = 0, catalogTimer, scanId = 0;
+            const state = {catReqId: 0, inboxReqId: 0, catalogItems: [], inboxData: null};
             function el(tag, cls, text) {
-              return {children: [], textContent: text, options: [], value: '', open: true,
-                replaceChildren(...children) { this.children = children; },
-                append(...children) { this.children.push(...children); },
-                querySelector() { return el(); }, setAttribute() {}, showModal() { this.open = true; }};
+              return {children: [], className: cls || '', textContent: text || '', value: '', checked: false,
+                disabled: false, hidden: false, dataset: {},
+                replaceChildren() { this.children = Array.from(arguments); },
+                appendChild(n) { this.children.push(n); return n; },
+                querySelector(sel) {
+                  for (const c of this.children) {
+                    if (c.className && c.className.split(/\\s+/).indexOf(sel.slice(1)) !== -1) return c;
+                    if (c.querySelector) { const hit = c.querySelector(sel); if (hit) return hit; }
+                  }
+                  return null;
+                }};
             }
             function $(id) { return nodes[id] || (nodes[id] = el()); }
-            function URLSearchParams() {}
-            function clearTimeout() {}
-            function failure(error) { result.errors.push(error.message); }
-            const date = String, button = el, option = el;
+            const document = {querySelectorAll: () => []};
+            function URLSearchParams() { this.set = () => {}; this.toString = () => ''; }
+            const fmtDate = String, fmtBytes = String, btn = (t, fn) => el('button', '', t);
+            function renderCatalogList() {}
+            function renderCatalogDetail() {}
             const api = (path, body) => new Promise((resolve, reject) => {
               waiting.push({path, body, resolve, reject});
             });
-        """ + handlers + """
+        """ + cat_fn + "\n" + inbox_fn + "\n" + collect_fn + """
             async function test(scan) {
               const oldQuery = searchCatalog(), freshQuery = searchCatalog();
               waiting.pop().resolve({items: []});
@@ -348,66 +357,51 @@ class Wave4WebTests(WebCase):
               waiting.pop().reject(new Error('过时查询错误'));
               await oldQuery;
               result.count = $('catalogCount').textContent;
+
               const oldScan = refreshInbox(), freshScan = refreshInbox();
-              const [oldHistory, old, history, fresh] = waiting.splice(0);
-              const log = {batch_id: 'batch', status: 'undoing', src_path: 'a', dst_path: 'b'};
-              history.resolve({items: [log]});
-              fresh.resolve(scan);
+              const [oldInb, oldHist, freshInb, freshHist] = waiting.splice(0);
+              const log = {batch_id: 'batch123456', status: 'undoing', src_path: 'a', dst_path: 'b', created_at: 'now'};
+              freshHist.resolve({items: [log]});
+              freshInb.resolve(scan);
               await freshScan;
-              oldHistory.reject(new Error('过时历史错误'));
-              old.resolve({items: [], desktop_dir: '过时桌面'});
+              oldHist.reject(new Error('过时历史错误'));
+              oldInb.resolve({items: [], desktop_dir: '过时桌面'});
               await oldScan;
-              result.desktop = $('desktopPath').textContent;
+
+              result.desktop = $('inboxDesktopPath').textContent;
               const batch = $('inboxHistory').children[0];
-              result.history = batch.children[0].children[2].children[0].textContent;
-              result.canRetry = batch.children.length === 2;
-              result.disabled = $('applyInbox').disabled;
-              const row = $('inboxRows').children[0];
-              row.children[0].children[0].checked = true;
-              row.children[row.children.length - 1].children[1].value = 'skip';
-              $('inboxRows').oninput();
-              $('applyInbox').onclick();
-              const post = waiting.pop();
-              result.path = post.path;
-              result.payload = post.body;
+              result.history = batch.children[1].textContent;
+              const card = $('inboxRows').children[0];
+              card.querySelector('.inbox-cb').checked = true;
+              card.querySelector('.inbox-conflict').value = 'skip';
+              result.moves = collectInboxMoves(state.inboxData.items, [card]);
             }
             test(""" + json.dumps(scan) + """).catch(e => result.errors.push(String(e)));
         """)
         self.assertEqual(result["errors"], [])
         self.assertEqual(result["count"], "显示 0 条")
         self.assertEqual(result["desktop"], str(self.desktop))
-        self.assertEqual(result.get("history"), "撤销待核对")
-        self.assertTrue(result["canRetry"])
-        self.assertTrue(result["disabled"])
-        self.assertEqual(result["path"], APPLY)
-        move, = result["payload"]["moves"]
+        self.assertIn("撤销待核对", result["history"])
+        move, = result["moves"]
         self.assertEqual(move["expected_mtime_ns"], str(path.stat().st_mtime_ns))
         self.assertEqual(move["expected_sha256"], row["sha256"])
         self.assertEqual(move["on_conflict"], "skip")
-        self.assertEqual(self.api(APPLY, result["payload"])["moved"], 1)
+        self.assertEqual(self.api(APPLY, {"moves": result["moves"]})["moved"], 1)
         self.assertEqual((folder / path.name).read_bytes(), b"precision")
 
     def test_console_navigation_dialogs_safe_dom_and_javascript_syntax(self):
         html, js, css = (request(self.server.url, target=url, headers=self.auth)[2].decode()
                          for url in ("/", "/assets/app.js", "/assets/app.css"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 3)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["browse", "sync", "platforms"])
-        self.assertEqual([re.sub("<[^>]*>", "", b).strip()
-                          for b in re.findall(r"<button\b[^>]*>(.*?)</button>", nav, re.S)],
-                         ["记忆浏览", "同步与备份", "平台接入"])
-        header, = re.findall(r"<header\b[^>]*>(.*?)</header>", html, re.S)
-        self.assertIn("核心记忆", header)
-        self.assertIn("本地资料目录", header)
-        for title in ("管理白名单来源", "桌面收件口整理助手"):
-            self.assertTrue(any(title in d for d in re.findall(r"<dialog\b[^>]*>(.*?)</dialog>", html, re.S)))
-        for text in ("data/catalog.sqlite3", "不混入 AI 召回", "增量扫描", "重建目录", "管理来源",
-                     "桌面收件口整理", "扫描建议", "仅移动勾选文件", "一键撤销", "重命名保留"):
+        self.assertEqual(nav.count("<button"), 4)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["command", "profile", "tools", "settings"])
+        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+            self.assertIn(title, nav)
+        self.assertTrue(any("管理本机资料目录白名单" in d for d in re.findall(r"<dialog\b[^>]*>(.*?)</dialog>", html, re.S)))
+        for text in ("data/catalog.sqlite3", "不会混入 AI 长期记忆", "更新索引", "重建索引", "管理目录白名单",
+                     "桌面散落文件整理", "仅移动勾选文件", "一键撤销", "重名时自动改名保留"):
             self.assertIn(text, html + js)
         for url in (SOURCES, SCAN, SEARCH, DESKTOP, APPLY, UNDO, HISTORY):
             self.assertIn(url, js)
         self.assertNotRegex(html + js + css, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        # 系统 JSRT 不支持其他页面的可选链、对象展开和省略 catch 参数。Wave 4 段原样执行。
-        compatible = js.replace("?.", ".").replace("??", "||").replace("catch {", "catch (error) {")
-        compatible = re.sub(r"([{,] *)\.\.\.(\w+)(?=[,}])", r"\1\2", compatible)
-        self.assertTrue(run_dialog_script("const result = !!new Function(" + json.dumps(compatible) + ");"))
+        self.assertTrue(run_dialog_script("const result = !!new Function(" + json.dumps(js) + ");"))

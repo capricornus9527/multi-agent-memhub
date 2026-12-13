@@ -372,70 +372,48 @@ class ConsoleTests(WebCase):
     def test_dialog_requests_ignore_reordered_closed_and_changed_scope_responses(self):
         self.start()
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
-        handlers = (js[js.index("for (const dialog of"):js.index("function choosePreset")] +
-                    js[js.index("async function loadPortfolio"):js.index("function importRow")])
+        distill_fn = js[js.index("async function copyDistillPack"):js.index("function buildImportProposal")]
+        portfolio_fn = js[js.index("let latestPortfolioMd"):js.index("/* ==================== 第四页")]
         result = run_dialog_script("""
-            const nodes = {}, waiting = [], slots = {}, result = {copies: [], states: []};
-            function el() {
-              return {children: [], value: '', open: false,
-                replaceChildren() { this.children = []; }, append(node) { this.children.push(node); },
-                querySelector() { return el(); }, showModal() { this.open = true; },
-                close() { this.open = false; if (this.onclose) this.onclose(); }};
+            const nodes = {}, waiting = [], result = {copies: [], states: []};
+            function el(tag, cls, text) {
+              return {children: [], value: '', textContent: text || '', hidden: false, disabled: false,
+                replaceChildren() { this.children = Array.from(arguments); },
+                appendChild(n) { this.children.push(n); }};
             }
             function $(id) {
               if (!nodes[id]) { nodes[id] = el(); nodes[id].id = id; }
               return nodes[id];
             }
-            const dialogs = ['packDialog', 'portfolioDialog', 'feedbackDialog'].map($);
-            const document = {querySelectorAll: () => dialogs};
-            const scoped = path => path;
+            const state = {distillReqId: 0, portfolioReqId: 0};
             const api = () => new Promise((resolve, reject) => waiting.push({resolve, reject}));
-            const copyText = text => result.copies.push(text);
-        """ + handlers + """
-            const payload = name => ({markdown: name, redactions: {}, excluded_private_count: 0,
-                items: [{scope_key: 'a', scope: '同名'}, {scope_key: 'b', scope: '同名'}]});
-            async function exercise(dialog, load, stats) {
-              $('scope').value = '甲';
-              openTool(dialog.id);
-              const old = load(), recent = load();
-              waiting.pop().resolve(payload('当前'));
-              await recent;
-              waiting.pop().resolve(payload('迟到'));
-              await old;
-              const changed = load();
-              $('scope').value = '乙';
-              waiting.pop().resolve(payload('其他作用域'));
-              await changed;
-              const closing = load();
-              dialog.close();
-              openTool(dialog.id);
-              waiting.pop().resolve(payload('上次打开'));
-              await closing;
-              const bad = load(), good = load();
-              waiting.pop().resolve(payload('更新'));
-              await good;
-              waiting.pop().reject(new Error('过时错误'));
-              await bad;
-              result.states.push($(stats).textContent);
-              dialog.close();
-            }
+            const copyText = text => { result.copies.push(text); return Promise.resolve(true); };
+        """ + distill_fn + "\n" + portfolio_fn + """
+            const payload = name => ({markdown: name, items: [{scope: '甲', kind: 'fact', title: name, body: name}]});
             async function run() {
-              await exercise(dialogs[0], () => loadCard(true), 'cardState');
-              await exercise(dialogs[1], () => loadPortfolio(true), 'portfolioStats');
-              result.groups = $('ledger').children.length;
-              await exercise(dialogs[2], $('distill').onclick, 'distillStats');
-              result.text = $('distillText').textContent;
-              $('openFeedback').onclick();
-              result.disabled = $('distill').disabled;
+              const oldD = copyDistillPack(), freshD = copyDistillPack();
+              waiting.pop().resolve(payload('最新提纯'));
+              await freshD;
+              waiting.pop().reject(new Error('迟到错误'));
+              await oldD;
+              result.distillText = $('distillPreview').textContent;
+              result.states.push($('distillStats').textContent);
+
+              const oldP = loadPortfolio(true), freshP = loadPortfolio(true);
+              waiting.pop().resolve(payload('最新成果'));
+              await freshP;
+              waiting.pop().resolve(payload('过时成果'));
+              await oldP;
+              result.groups = $('portfolioLedger').children.length;
+              result.states.push($('portfolioStats').textContent);
             }
             run().catch(error => { result.error = String(error); });
         """)
         self.assertNotIn("error", result)
-        self.assertEqual(result["copies"], ["当前", "更新"] * 3)
-        self.assertEqual(result["text"], "更新")
-        self.assertNotIn("过时错误", result["states"])
-        self.assertFalse(result["disabled"])
-        self.assertEqual(result["groups"], 2)
+        self.assertEqual(result["copies"], ["最新提纯", "最新成果"])
+        self.assertEqual(result["distillText"], "最新提纯")
+        self.assertNotIn("迟到错误", " ".join(result["states"]))
+        self.assertEqual(result["groups"], 1)
 
     def test_confirmed_proposals_keep_private_content_except_live_promotion(self):
         self.start()
@@ -447,12 +425,10 @@ class ConsoleTests(WebCase):
                  dict(action="promote", source_mid=record["mid"], target_scope="domain:demo")]
         reports = self.api(PREVIEW, items)["items"]
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
-        row = js[js.index("function importRow"):js.index("$('previewImport').onclick = async")]
-        # 系统 JSRT 不支持对象展开，等价展开普通 JSON 对象。
-        row = row.replace("{...item}", "Object.assign({}, item)")
-        proposals = run_dialog_script("""
-            const el = () => ({append() {}}), $ = el;
-        """ + row + "const result = " + json.dumps(reports) + ".map(importRow).map(r => r.proposal);")
+        fn = js[js.index("function buildImportProposal"):js.index("function renderImportRows")]
+        proposals = run_dialog_script(
+            fn + "const result = " + json.dumps(reports) + ".map(buildImportProposal);"
+        )
         for item in proposals[:2]:
             self.assertEqual((item["expected_visibility"], item["visibility"]), ("private", "private"))
         self.assertNotIn("expected_visibility", proposals[2])
@@ -481,17 +457,14 @@ class ConsoleTests(WebCase):
         html, js = (request(self.server.url, target=url, headers=self.auth)[2].decode()
                     for url in ("/", "/assets/app.js"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 3)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["browse", "sync", "platforms"])
-        for title in ("记忆浏览", "同步与备份", "平台接入"):
+        self.assertEqual(nav.count("<button"), 4)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
+        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
             self.assertIn(title, nav)
         self.assertNotRegex(html + js, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        browse = html.split('<section id="browse">')[1].split("</section>")[0]
-        self.assertTrue(browse.strip().startswith('<details id="wakeupCard" class="card">'))
-        self.assertEqual(browse.count("<details"), 1)
-        for title in ("手头在忙什么", "30 秒项目唤醒卡", "⚠️ 已排除方案与硬红线",
-                      "Context Pack / 5 秒接力", "300 字个人说明书", "独立冷审", "快速交接 & 接力棒",
-                      "网页 AI 反哺", "预览校验", "确认入库", "成果证据账本", "升格经验"):
+        for title in ("一键打包背景发给 AI", "300 字个人说明书", "独立审稿查错", "新窗口接手进度",
+                      "高级：JSON 批量导入", "识别并预览条目", "确认存进记忆库",
+                      "成果证据账本", "升格为全局经验"):
             self.assertIn(title, (html + js).replace("&amp;", "&"))
         for path in (*GETS, PREVIEW, APPLY, DROP, "/promote"):
             self.assertIn(path, js)

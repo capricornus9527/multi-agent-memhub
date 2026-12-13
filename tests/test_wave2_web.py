@@ -20,16 +20,15 @@ class BrowseTests(WebCase):
         html, script = (request(self.server.url, target=path, headers=self.auth)[2].decode()
                         for path in ("/", "/assets/app.js"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 3)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["browse", "sync", "platforms"])
-        for title in ("记忆浏览", "同步与备份", "平台接入"):
+        self.assertEqual(nav.count("<button"), 4)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
+        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
             self.assertIn(title, nav)
         self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        self.assertRegex(script, r"items\[0\]\.vid !== item\.vid \|\| items\[0\]\.vuid !== item\.vuid")
-        for name in ("actor", "status", "mergeScope"):
+        for name in ("memActor", "memStatus", "mergeScopeBtn"):
             self.assertIn(f'id="{name}"', html)
             self.assertIn(f"$('{name}')", script)
-        for term in ("打开 Markdown", "置顶硬红线", "仅自用", "已归档", "vuid", "/api/scopes/merge",
+        for term in ("打开本机 Markdown 文件", "设为必守规矩", "仅本机", "已归档", "vuid", "/api/scopes/merge",
                      "协作规则模板", "rules_template"):
             self.assertIn(term, script)
 

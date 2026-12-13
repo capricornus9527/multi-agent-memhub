@@ -283,18 +283,17 @@ class CloudWebTests(WebCase):
             self.assertEqual(status, 200)
             return raw.decode()
         html, script, css = map(asset, ("/", "/assets/app.js", "/assets/app.css"))
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["browse", "sync", "platforms"])
-        self.assertIn("同步与备份", html)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["command", "profile", "tools", "settings"])
+        self.assertIn("设置与同步", html)
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|(?:href|src)="https?://')
         self.assertNotRegex(css, r"@import|https?://")
         self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        self.assertNotIn("同步与冲突", script)
-        for feature in ("expected_vuid", "db_advanced", "保留了合并草稿", "disabled = cloudBusy"):
+        for feature in ("expected_vuid", "db_advanced", "保留你的合并草稿", "setCloudBusy"):
             self.assertTrue(feature in script, feature)
-        for name in ("cloudPush", "cloudPull", "cloudConflicts", "backupAge", "copyWarning", "configureCloud"):
+        for name in ("cloudPushBtn", "cloudPullBtn", "cloudConflicts", "cloudBackupAge", "cloudCopyWarn", "cloudConfigBtn"):
             self.assertIn(f'id="{name}"', html)
             self.assertIn(f"$('{name}')", script)
-        for name in (*RESOLUTIONS, "距上次成功备份", "逐行差异", "刷新状态", "/api/cloud/status", "/api/cloud/conflicts"):
+        for name in (*RESOLUTIONS, "距上次成功备份", "逐行差异", "/api/cloud/status", "/api/cloud/conflicts"):
             self.assertIn(name, script)
 
 

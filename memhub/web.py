@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl
 from . import launcher, platforms
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors
-from .db import SCHEMA_VERSION
+from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .markdown import relative_path
 from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
@@ -55,6 +55,84 @@ _LOCAL_PARAMS = {
     "inbox_scan": set(),
     "inbox_history": {"limit"},
 }
+_UI_THEMES = ("auto", "light", "dark")
+
+
+def _ui_prefs_defaults():
+    return dict(theme="auto", custom_prompts=[], prompt_usage={}, hidden_prompts=[])
+
+
+def _validate_ui_prefs(data):
+    if not isinstance(data, dict) or data.keys() - {"theme", "custom_prompts", "prompt_usage", "hidden_prompts"}:
+        invalid("界面偏好格式无效")
+    theme = data.get("theme", "auto")
+    if theme not in _UI_THEMES:
+        invalid("theme 必须为 auto、light 或 dark")
+    prompts = data.get("custom_prompts", [])
+    if not isinstance(prompts, list) or len(prompts) > 30:
+        invalid("custom_prompts 最多 30 条")
+    cleaned_prompts = []
+    seen_ids = set()
+    for item in prompts:
+        if not isinstance(item, dict) or item.keys() - {"id", "title", "desc", "template", "category"}:
+            invalid("自定义口令字段无效")
+        pid = line(item.get("id"), "id", 64)
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", pid) or pid in seen_ids:
+            invalid("自定义口令 ID 格式无效或重复")
+        seen_ids.add(pid)
+        title = line(item.get("title"), "title", 80)
+        desc = item.get("desc", "")
+        if not isinstance(desc, str) or len(desc) > 200 or "\0" in desc:
+            invalid("口令说明不能超过 200 字")
+        template = item.get("template")
+        if not isinstance(template, str) or not 1 <= len(template.strip()) <= 4000 or "\0" in template:
+            invalid("口令正文须为 1..4000 字")
+        cat = item.get("category", "常用")
+        if not isinstance(cat, str) or len(cat) > 40 or "\0" in cat:
+            invalid("口令分类不能超过 40 字")
+        cleaned_prompts.append(dict(id=pid, title=title, desc=desc.strip(), template=template, category=cat.strip() or "常用"))
+    usage = data.get("prompt_usage", {})
+    if not isinstance(usage, dict) or len(usage) > 100:
+        invalid("prompt_usage 格式无效")
+    cleaned_usage = {}
+    for pid, meta in usage.items():
+        if not isinstance(pid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", pid) or not isinstance(meta, dict):
+            invalid("prompt_usage 条目无效")
+        if meta.keys() - {"count", "last_used_at"}:
+            invalid("prompt_usage 字段无效")
+        cnt = meta.get("count", 0)
+        last = meta.get("last_used_at", "")
+        if type(cnt) is not int or not 0 <= cnt <= 1_000_000 or not isinstance(last, str) or len(last) > 64:
+            invalid("prompt_usage 计数或时间无效")
+        cleaned_usage[pid] = dict(count=cnt, last_used_at=last)
+    hidden = data.get("hidden_prompts", [])
+    if not isinstance(hidden, list) or len(hidden) > 50 or not all(
+            isinstance(x, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", x) for x in hidden):
+        invalid("hidden_prompts 格式无效")
+    return dict(theme=theme, custom_prompts=cleaned_prompts, prompt_usage=cleaned_usage,
+                hidden_prompts=list(dict.fromkeys(hidden)))
+
+
+def _read_ui_prefs(root):
+    path = root / "data" / "ui_prefs.json"
+    if not path.is_file():
+        return _ui_prefs_defaults()
+    try:
+        saved = json.loads(path.read_text("utf-8"))
+        return _validate_ui_prefs(saved)
+    except (OSError, ValueError, HubError):
+        return _ui_prefs_defaults()
+
+
+def _save_ui_prefs(root, body):
+    cleaned = _validate_ui_prefs(body)
+    data_dir = root / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = data_dir / "ui_prefs.lock"
+    target = data_dir / "ui_prefs.json"
+    with file_lock(lock_path):
+        platforms._atomic_write(target, compact(cleaned) + "\n", "utf-8")
+    return cleaned
 
 
 def _paths(hub, item):
@@ -346,6 +424,15 @@ def _write(server, route, key, body):
         if body.keys() - {"source_id", "rebuild"}:
             invalid("扫描仅接受 source_id 与 rebuild")
         return catalog.scan(**body)
+    if route == "catalog_open":
+        if body.keys() - {"id", "mode"} or "id" not in body:
+            invalid("须指定资料 id，可选 mode（file 或 folder）")
+        mode = body.get("mode", "file")
+        target = Catalog(hub.root).resolve_open_target(body["id"], mode=mode)
+        server.md_opener(target)
+        return dict(id=body["id"], mode=mode, opened=True, path=str(target))
+    if route == "ui_prefs":
+        return _save_ui_prefs(hub.root, body)
     if route == "inbox_apply":
         if set(body) != {"moves"} or not isinstance(body["moves"], list):
             invalid("须提供 moves 移动确认列表")
@@ -521,6 +608,8 @@ _ROUTES = {
     "/api/catalog/sources": ("catalog_sources", "GET, POST"),
     "/api/catalog/search": ("catalog_search", "GET"),
     "/api/catalog/scan": ("catalog_scan", "POST"),
+    "/api/catalog/open": ("catalog_open", "POST"),
+    "/api/ui-prefs": ("ui_prefs", "GET, POST"),
     "/api/inbox/scan": ("inbox_scan", "GET"),
     "/api/inbox/history": ("inbox_history", "GET"),
     "/api/inbox/apply": ("inbox_apply", "POST"),
@@ -720,6 +809,8 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _cloud_request(hub, route)
             elif route == "platforms":
                 data = {"items": platforms.list_platforms(hub.root)}
+            elif route == "ui_prefs":
+                data = _read_ui_prefs(hub.root)
             else:
                 raise HubError("NOT_FOUND", "路径不存在")
             self._json({"ok": True, "data": data})
