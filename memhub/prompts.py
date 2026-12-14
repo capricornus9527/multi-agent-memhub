@@ -6,7 +6,7 @@ import hashlib
 from itertools import combinations
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 from types import MappingProxyType
@@ -32,6 +32,7 @@ HOST_LAYOUTS = MappingProxyType({
     "antigravity": HostLayout("antigravity", "AGENTS.md", "rules/*.md", "skills"),
     "codex": HostLayout("codex", "AGENTS.md", None, "skills"),
 })
+HOST_ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,47}"
 NORMALIZATION_VERSION = 1
 BASELINE_SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 1_048_576
@@ -39,11 +40,21 @@ GLOBAL_RULES_CHAR_WARN_THRESHOLD = 12_000
 SHARED_RULE_PLACEMENT_NOTE = "新增共享规则须插在 `## 宿主专属` 之上"
 
 
-def validate_host_id(host_id, *, layouts=HOST_LAYOUTS):
-    if (not isinstance(host_id, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", host_id)
-            or host_id not in layouts or layouts[host_id].host_id != host_id):
-        invalid("宿主标识未注册或格式错误")
+def validate_host_id(host_id):
+    if (not isinstance(host_id, str) or not re.fullmatch(HOST_ID_PATTERN, host_id)
+            or host_id == "baseline" or PureWindowsPath(host_id).is_reserved()):
+        invalid("宿主标识格式错误或使用了保留名")
     return host_id
+
+
+def resolve_host_layout(host_id, *, layouts=HOST_LAYOUTS):
+    validate_host_id(host_id)
+    if host_id not in layouts:
+        return HostLayout(host_id, "AGENTS.md", None, "skills")
+    layout = layouts[host_id]
+    if not isinstance(layout, HostLayout) or layout.host_id != host_id:
+        invalid("宿主布局与宿主标识不匹配")
+    return layout
 
 
 def _single_line(value, name):
@@ -64,11 +75,17 @@ def normalize_override_asset_id(asset_id):
     return asset_id
 
 
-def validate_host_roots_shape(value, *, layouts=HOST_LAYOUTS):
+def validate_host_roots_shape(value, *, layouts=None):
     if not isinstance(value, dict):
         invalid("host_roots 必须为对象")
-    return {validate_host_id(host, layouts=layouts): _single_line(path, "宿主目录")
-            for host, path in value.items()}
+    roots = {}
+    for host, path in value.items():
+        if layouts is not None and host in layouts:
+            resolve_host_layout(host, layouts=layouts)
+        else:
+            validate_host_id(host)
+        roots[host] = _single_line(path, "宿主目录")
+    return roots
 
 
 def validate_overrides_shape(value):
@@ -207,7 +224,7 @@ def get_prompt_roots(root, *, layouts=HOST_LAYOUTS):
 
 
 def set_host_root(root, host_id, path, *, layouts=HOST_LAYOUTS):
-    host = validate_host_id(host_id, layouts=layouts)
+    host = resolve_host_layout(host_id, layouts=layouts).host_id
     path = resolve_host_root_dir(path, hub_root=root)
     with _pinned_dir(root):
         state = _local_state(root, layouts)
@@ -215,7 +232,7 @@ def set_host_root(root, host_id, path, *, layouts=HOST_LAYOUTS):
 
 
 def remove_host_root(root, host_id, *, layouts=HOST_LAYOUTS):
-    host = validate_host_id(host_id, layouts=layouts)
+    host = validate_host_id(host_id)
     with _pinned_dir(root):
         state = _local_state(root, layouts)
         return dict(host_roots=state.edit_host_roots(
@@ -598,7 +615,7 @@ def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
     for host in hosts:
         try:
             directory = resolve_host_root_dir(roots[host], hub_root=root)
-            scan = _HostScan(directory, layouts[host], excluded, cache)
+            scan = _HostScan(directory, resolve_host_layout(host, layouts=layouts), excluded, cache)
             inventory[host] = scan.scan(char_warn_threshold, _aux_paths)
         except (OSError, HubError):
             unavailable.append(host)

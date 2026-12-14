@@ -1,17 +1,24 @@
 """真实回环 HTTP 和逐帧 stdio 共用同一隔离根。"""
 import json
+import os
 from pathlib import Path
 import re
 import threading
+import unittest
 from unittest.mock import patch
-from xml.etree import ElementTree
 
 from memhub.models import compact
+from memhub.prompts import evaluate_prompts, set_host_root
 from memhub.roundtable import web_api
 from memhub.roundtable.adapters import AdapterResult
+from memhub.roundtable.clipboard_relay import ClipboardRelay
 from memhub.roundtable.store import RoundtableStore
+from memhub.service import Service
+from tests.common import isolated
 from tests.test_interfaces import request
-from tests.test_mcp import PipePeer, frame
+from tests.test_mcp import PipePeer, arguments, frame
+from tests.test_roundtable_clipboard import FakeClipboard, wait_until
+from tests.test_roundtable_store import use_mcp_seats
 from tests.test_wave3_web import run_dialog_script
 from tests.test_web_and_platforms import WebCase
 
@@ -22,10 +29,91 @@ ACT = "roundtable_act"
 READ = "roundtable_read"
 
 
-class RoundtableHttpTests(WebCase):
+class ClipboardWebCase(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.clipboard = FakeClipboard()
+        self.enterContext(patch("memhub.web.ClipboardRelay",
+                                lambda engine: ClipboardRelay(engine, backend=self.clipboard)))
+
+
+class RoundtableHttpTests(ClipboardWebCase):
     def setUp(self):
         super().setUp()
         self.start()
+
+    def test_seat_mode_clipboard_leader_csrf_and_unchanged_poll(self):
+        mode = BASE + "/seat-mode"
+        relay = BASE + "/clipboard"
+        for url in (mode, relay):
+            self.api(url, status=405)
+            status, _, _ = request(self.server.url, target=url, method="POST", body=b"{}",
+                                   headers=dict(self.write_headers, **{"X-MemHub-CSRF": "bad"}))
+            self.assertEqual(status, 403)
+        self.api(mode, dict(seat_id="claude", adapter_type="web_relay"), status=400)
+        seat = self.api(mode, dict(seat_id="web_chatgpt", adapter_type="web_relay"))
+        self.assertEqual(seat["adapter_type"], "web_relay")
+        mid = self.api(MEETINGS, dict(title="转发", topic="讨论", seat_ids=["web_chatgpt"],
+                                     request_id="meeting", enable_round_gate=False))["meeting_id"]
+        wait_until(lambda: self.server.roundtable.clipboard_relay)
+        poll = BASE + "/poll?meeting_id=" + mid
+        start = self.api(poll)
+        wait_until(lambda: self.clipboard.writes)
+        self.assertTrue(self.api(poll)["clipboard_relay"]["enabled"])
+        self.api(relay, dict(enabled=1, meeting_id=mid), status=400)
+        self.api(relay, dict(enabled=True, meeting_id=mid, raw_text="不允许"), status=400)
+        state = self.api(relay, dict(enabled=True, meeting_id=mid))
+        self.assertEqual(state["active_task_id"], start["active_tasks"][0]["task_id"])
+        self.assertEqual(len(self.clipboard.writes), 1)
+        current = self.api(poll)
+        self.clipboard.user_copy("<<<RT_REPLY>>>\n缺失回执")
+        wait_until(lambda: self.server.roundtable.clipboard_relay.status()["warning"])
+        same = self.api(poll + "&state_version=" + str(current["state_version"]))
+        self.assertNotIn("active_tasks", same)
+        self.assertTrue(same["clipboard_relay"]["warning"])
+        self.assertIn("mcp_health", same)
+        self.assertFalse(self.api(relay, dict(refill=True, meeting_id=mid))["warning"])
+        self.assertEqual(len(self.clipboard.writes), 2)
+        self.assertFalse(self.api(relay, dict(enabled=False, meeting_id=None))["enabled"])
+        self.assertFalse(self.clipboard.listening)
+        for suffix in ("", "&state_version=" + str(current["state_version"])):
+            self.assertFalse(self.api(poll + suffix)["clipboard_relay"]["enabled"])
+        self.assertEqual(len(self.clipboard.writes), 2)
+
+    def test_copied_and_creation_preconditions(self):
+        body = dict(title="讨论", topic="题", seat_ids=["web_chatgpt"], request_id="meeting",
+                    expected_seat_modes={"web_chatgpt": "web_relay"})
+        self.assertEqual(self.api(MEETINGS, body, status=409)["code"], "VERSION_CONFLICT")
+        self.api(BASE + "/seat-mode", dict(seat_id="web_chatgpt", adapter_type="web_relay"))
+        mid = self.api(MEETINGS, body)["meeting_id"]
+        poll = BASE + "/poll?meeting_id=" + mid
+        wait_until(lambda: self.clipboard.writes)
+        self.api(BASE + "/clipboard", dict(enabled=False, meeting_id=mid))
+        task, = self.api(poll)["active_tasks"]
+        self.api(MEETINGS + "/" + mid + "/interject", dict(text="新要求", request_id="note"))
+        path = BASE + "/tasks/" + task["task_id"] + "/action"
+        old = dict(action="copied", request_id="copy", expected_epoch=0, expected_attempt=1, expected_rev=1)
+        self.assertEqual(self.api(path, old, status=409)["code"], "VERSION_CONFLICT")
+        self.assertEqual(self.api(poll)["active_tasks"][0]["stale"], 1)
+        self.api(path, dict(old, expected_rev=2))
+        self.assertEqual(self.api(poll)["active_tasks"][0]["stale"], 0)
+
+    def test_follower_rejects_clipboard_even_with_online_leader(self):
+        mid = self.api(MEETINGS, dict(title="讨论", topic="主题", seat_ids=["web_chatgpt"],
+                                     request_id="meeting"))["meeting_id"]
+        wait_until(lambda: self.server.roundtable.is_leader)
+        poll = BASE + "/poll?meeting_id=" + mid + "&state_version=1"
+        self.assertEqual(self.api(poll)["mcp_health"]["status"], "offline")
+        self.server.roundtable.store.touch_mcp_heartbeat(mid)
+        self.assertEqual(self.api(poll)["mcp_health"]["status"], "online")
+        self.start()
+        state = self.api(poll)
+        self.assertTrue(state["leader_online"])
+        self.assertFalse(state["clipboard_relay"]["is_leader"])
+        error = self.api(BASE + "/clipboard", dict(enabled=True, meeting_id=mid), status=409)
+        self.assertEqual(error["code"], "INVALID_STATE")
+        self.assertIn("主管理台", error["message"])
+        self.assertFalse(self.clipboard.events)
 
     def test_appearance_cold_get_validation_and_persistence(self):
         folder = self.root / "data"
@@ -35,13 +123,14 @@ class RoundtableHttpTests(WebCase):
         self.assertEqual((defaults["avatar_style"], defaults["host_avatar"], defaults["host_name"]),
                          ("storybook", "host_raiden", "群主"))
         self.assertEqual(defaults["seat_skins"], {"claude": "claude"})
-        self.assertEqual(len(defaults["seat_names"]), 15)
+        self.assertEqual(len(defaults["seat_names"]), 14)
         self.assertEqual(defaults["seat_names"]["web_gemini"], "Gemini")
         self.assertEqual(request(self.server.url, target=APPEARANCE, headers={})[0], 403)
         self.assertEqual(request(self.server.url, target=APPEARANCE, method="POST", body=b"{}",
                                  headers=dict(self.write_headers, **{"X-MemHub-CSRF": "bad"}))[0], 403)
         self.api(APPEARANCE + "?x=1", status=400)
         bad = [dict(unknown=True), dict(avatar_style="other"), dict(avatar_style=[]),
+               dict(avatar_style="minimal"), dict(host_avatar="host_minimal"),
                dict(host_avatar="../codex"), dict(host_avatar=None), dict(seat_skins=[]),
                dict(seat_skins={"codex": "claude"}), dict(seat_skins={"claude": "other"}),
                dict(seat_names=[]), dict(seat_names={"other": "新席位"})]
@@ -81,7 +170,7 @@ class RoundtableHttpTests(WebCase):
         self.api(MEETINGS + "?limit=0", status=400)
         self.api(MEETINGS, dict(topic="x"), status=400)
         self.assertFalse((self.root / "data/roundtable.sqlite3").exists())
-        args = dict(title="会", topic="讨论", seat_ids=["web_gemini"], request_id="create")
+        args = dict(title="会", topic="讨论", seat_ids=["web_gemini"], request_id="create", enable_round_gate=False)
         meeting = self.api(MEETINGS, args)
         self.assertEqual(self.api(MEETINGS, args), meeting)
         self.api(MEETINGS, dict(args, title="改"), status=409)
@@ -108,7 +197,9 @@ class RoundtableHttpTests(WebCase):
         self.api(BASE + "/detail?meeting_id=" + mid + "&include_full=true&limit=1&after_msg_id=0")
 
     def test_attribution_and_controls(self):
-        m = self.api(MEETINGS, dict(title="会", topic="讨论", request_id="a", seat_ids=["web_chatgpt", "web_gemini"]))
+        self.server.roundtable.store.set_seat_mode("web_chatgpt", "web_relay")
+        m = self.api(MEETINGS, dict(title="会", topic="讨论", request_id="a", enable_round_gate=False,
+                                    seat_ids=["web_chatgpt", "web_gemini"]))
         mid = m["meeting_id"]
         base = MEETINGS + "/" + mid
         reply = dict(request_id="b", raw_text="原话")
@@ -123,12 +214,14 @@ class RoundtableHttpTests(WebCase):
         self.assertIn("更新题意", result["prompt_text"])
         self.api(task_url, dict(action="skip", request_id="skip"))
         self.api(base + "/ingest", dict(reply, request_id="old", forced_task_id=candidate["task_id"]), status=409)
+        self.api(base + "/action", dict(action="archive", request_id="early"), status=409)
         for action in ("pause", "resume", "cancel"):
             self.api(base + "/action", dict(action=action, request_id=action))
         self.api(base + "/action", dict(action="bogus", request_id="x"), status=400)
         self.api(base + "/action", dict(action="resume", request_id="x", count=1), status=400)
         self.api(base + "/action", dict(action="add_rounds", request_id="more", count=2))
-        self.api(base + "/action", dict(action="archive", request_id="early"), status=409)
+        result = self.api(base + "/action", dict(action="archive", request_id="archive"))
+        self.assertEqual((result["status"], result["pause_reason"]), ("archived", None))
 
     def test_destructive_actions_check_version_and_replay_first(self):
         m = self.api(MEETINGS, dict(title="会", topic="讨论", request_id="a", seat_ids=["web_chatgpt"]))
@@ -149,7 +242,7 @@ class RoundtableHttpTests(WebCase):
         self.api(task_url, dict(action="retry", request_id="retry", expected_state_version=3))
 
 
-class RoundtableAssetTests(WebCase):
+class RoundtableAssetTests(ClipboardWebCase):
     def setUp(self):
         super().setUp()
         self.start()
@@ -190,38 +283,34 @@ class RoundtableAssetTests(WebCase):
 
     def test_local_avatar_manifest_and_images(self):
         avatars = json.loads(self.asset("rt_avatars.json", "application/json"))
-        self.assertEqual([s["id"] for s in avatars["styles"]], ["storybook", "sticker", "minimal"])
+        self.assertEqual([s["id"] for s in avatars["styles"]], ["storybook", "sticker"])
         host, seats = avatars["host"], avatars["seats"]
         live = self.api(BASE + "/seats")["items"]
         self.assertEqual([s["seat_id"] for s in seats if s["stage"] == 1], [s["seat_id"] for s in live])
-        self.assertEqual(sum(s["stage"] == 2 for s in seats), 10)
+        self.assertCountEqual([s["seat_id"] for s in seats if s["stage"] == 2],
+                              ["deepseek", "qwen", "kimi", "grok", "glm", "doubao", "minimax", "hunyuan", "wenxin"])
         self.assertEqual({s["seat_id"]: s["default_name"] for s in seats}, self.api(APPEARANCE)["seat_names"])
-        keys = {a["id"] for a in host["avatars"] if a["id"] != "host_minimal"}
-        self.assertEqual(len(keys), 4)
-        vectors = {host["minimal_file"]} | {a["minimal_file"] for a in host["avatars"] if "minimal_file" in a}
+        self.assertEqual([a["id"] for a in host["avatars"]],
+                         ["host_raiden", "host_cyrene", "host_stelle", "host_march7th"])
+        keys = {a["id"] for a in host["avatars"]}
+        self.assertNotIn("minimal_file", host)
         for s in seats:
             self.assertTrue(s["color"] and s["default_name"])
             self.assertIn(s["fun_name"], s["alias_presets"])
             self.assertIn(s["default_name"], s["alias_presets"])
-            if s["minimal_file"]:
-                vectors.add(s["minimal_file"])
+            self.assertNotIn("minimal_file", s)
             if s["avatar_key"]:
                 keys.add(s["avatar_key"])
             keys.update(skin["id"] for skin in s["skins"])
-        self.assertEqual(vectors, {"rt_avatar_" + key + ".svg" for key in
-                                   ("antigravity", "codex", "claude", "chatgpt", "gemini", "host")})
-        for filename in vectors:
-            with self.subTest(filename=filename):
-                svg = self.asset(filename, "image/svg+xml")
-                self.assertNotRegex(svg, r"(?i)<(?:script|foreignObject|style)|\bon\w+\s*=|href\s*=|@import|<!DOCTYPE")
-                root = ElementTree.fromstring(svg)
-                self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
-                self.assertIn("viewBox", root.attrib)
         images = {f"rt_avatars/{theme}_{key}.webp" for theme in ("storybook", "sticker") for key in keys}
-        self.assertEqual(len(images), 34)
+        self.assertEqual(len(images), 38)
         self.assertEqual(set(web_api.STATIC_TYPES),
-                         vectors | images | {"rt_avatars.json", "roundtable.js", "roundtable.css"})
+                         images | {"rt_avatars.json", "roundtable.js", "roundtable.css"})
         assets = Path(web_api.__file__).parents[1] / "web_assets"
+        for key in ("antigravity", "codex", "claude", "chatgpt", "gemini", "host"):
+            filename = f"rt_avatar_{key}.svg"
+            self.assertFalse((assets / filename).exists(), filename)
+            self.assertEqual(request(self.server.url, target="/assets/" + filename, headers=self.auth)[0], 404, filename)
         for filename in images:
             with self.subTest(filename=filename):
                 self.assertEqual(web_api.STATIC_TYPES[filename], "image/webp")
@@ -243,7 +332,7 @@ class RoundtableAssetTests(WebCase):
         # 用隔离服务的真实返回值驱动整个脚本，只模拟浏览器节点、网络和时钟。
         result = run_dialog_script("const replies = " + compact(replies) + ", polls = " + compact(polls) +
                                    ", fixture = " + compact(fixtures) + r""";
-            const result = {reads: [], writes: [], copies: [], notices: [], delays: []};
+            const result = {reads: [], writes: [], paths: [], copies: [], notices: [], delays: []};
             function node(tag) {
               return {tag, children: [], dataset: {}, scrollHeight: 900, clientHeight: 250,
                 classList: {add() {}, toggle() {}}, attrs: {}, setAttribute(k,v) { this.attrs[k] = v; },
@@ -264,7 +353,7 @@ class RoundtableAssetTests(WebCase):
             let serial = 0, pending, synced, post;
             const crypto = {randomUUID: () => 'test-' + (++serial)};
             const root = node(), window = {confirm: () => true, MemHubBridge: {
-              getScopes: () => [], getCsrf: () => 'test', showToast: msg => result.notices.push(msg),
+              getScopes: () => fixture.scopes || [], getCsrf: () => 'test', showToast: msg => result.notices.push(msg),
               copyText: async text => { result.copies.push(text); return true; }
             }};
             const document = {visibilityState: 'hidden', createElement: node, getElementById: () => root,
@@ -287,6 +376,7 @@ class RoundtableAssetTests(WebCase):
               if (opts.body) {
                 const body = JSON.parse(opts.body);
                 result.writes.push(body);
+                result.paths.push(url);
                 const data = await post(body);
                 return {ok: !data.error, json: async () => data.error ? data : {ok: true, data}};
               }
@@ -317,6 +407,249 @@ class RoundtableAssetTests(WebCase):
         self.assertTrue(result.get("stopped"), result)
         return result
 
+    def test_live_overlays_update_before_poll_early_return(self):
+        mid, initial, same = self.start_discussion(["web_chatgpt"])
+        task, = initial["active_tasks"]
+        health = initial["mcp_health"]
+        updated = dict(same, mcp_health=dict(health, status="thinking_timeout", message="ChatGPT Work 思考超时"),
+                       clipboard_relay=dict(is_leader=True, enabled=True, meeting_id=mid,
+                           active_task_id="T1", seat_id="web_gemini", message="<b>请人工确认</b>", warning=True))
+        result = self.run_roundtable(mid, [initial, updated], """
+            result.offline = !!label('ChatGPT Work 暂未连线') && !!label('继续等待') && !!label('本轮跳过');
+            const flow = find(root, n => n.onscroll);
+            flow.scrollTop = 37;
+            await afterSync(pending);
+            result.live = !!label('ChatGPT Work 思考超时') && !!label('<b>请人工确认</b>') &&
+              !!label('重填剪贴板') && !label('ChatGPT Work 暂未连线') && flow.scrollTop === 37;
+            post = () => ({});
+            await click('重填剪贴板');
+            await click('本轮改网页搬运');
+            label('继续等待').onclick();
+            result.waiting = !label('本轮改网页搬运');
+        """, unchanged=updated)
+        self.assertTrue(result["offline"] and result["live"] and result["waiting"])
+        self.assertEqual(result["paths"], [BASE + "/clipboard", BASE + "/tasks/" + task["task_id"] + "/action"])
+        refill, fallback = result["writes"]
+        self.assertTrue(refill["refill"])
+        self.assertEqual((fallback["action"], fallback["expected_state_version"]), ("fallback_web", 1))
+
+    def test_answer_identity_tracks_text_question_round_and_version(self):
+        mid, initial, same = self.start_discussion(["web_gemini"])
+        gate = dict(initial, active_tasks=[], status="paused", pause_reason="need_host",
+                    gate_questions_json='["选项甲"]')
+        changed = dict(gate, state_version=2, gate_questions_json='["选项乙"]')
+        later = dict(changed, state_version=3, current_round=2)
+        result = self.run_roundtable(mid, [gate, same, same, changed, later], """
+            const input = find(root, n => n.tag === 'textarea');
+            const type = text => { input.value = text; input.oninput(); };
+            const answer = () => click('提交拍板并进下一轮');
+            post = () => { throw new Error('offline'); };
+            type('确认');
+            await answer();
+            await answer();
+            type('修改'); type('确认');
+            await answer();
+            await answer();
+            await answer();
+            await click('跳过提问，直接下一轮');
+        """, unchanged=dict(same, state_version=3))
+        a, b, edited, changed_question, new_round, skip = result["writes"]
+        self.assertEqual(a, b)
+        self.assertEqual(len({v["request_id"] for v in (a, edited, changed_question, new_round)}), 4)
+        self.assertEqual([v["expected_state_version"] for v in (a, edited, changed_question, new_round)], [1, 1, 2, 3])
+        self.assertEqual((a["action"], a["text"]), ("answer_gate", "确认"))
+        self.assertEqual((skip["action"], skip["expected_state_version"]), ("skip_gate", 3))
+
+    def test_work_wake_is_quiet_after_first_turn_and_preserves_isolation(self):
+        mid, initial, _ = self.start_discussion(["web_chatgpt"])
+        task, = initial["active_tasks"]
+        store = self.server.roundtable.store
+        store.submit_mcp_reply(task["task_id"], request_id="post", generation_epoch=0, raw_text="首轮")
+        second = self.api(BASE + "/poll?meeting_id=" + mid)
+        result = self.run_roundtable(mid, [initial, second], """
+            result.first = label('🔗 复制唤醒口令').className.includes('primary') && !label('自动跟进中');
+            await afterSync(pending);
+            const link = label('重新复制唤醒口令');
+            result.quiet = !!label('自动跟进中') && !label('🔗 复制唤醒口令') && link.className.includes('link');
+            link.onclick();
+        """)
+        self.assertTrue(result["first"] and result["quiet"])
+        wake, = result["copies"]
+        self.assertIn("for_task_id=" + second["active_tasks"][0]["task_id"], wake)
+        self.assertIn("for_seat_id=web_chatgpt", wake)
+        self.assertNotIn("请确认桌面端当前为个人账号", wake)
+
+    def test_gate_failure_empty_round_and_work_mode(self):
+        mid, initial, same = self.start_discussion(["web_chatgpt"])
+        gate = dict(initial["active_tasks"][0], kind="round_gate", status="interrupted", seat_id="antigravity")
+        failed = dict(initial, state_version=2, status="paused", pause_reason="gate_failed", active_tasks=[gate])
+        empty = dict(failed, state_version=3, pause_reason="empty_round", active_tasks=[])
+        result = self.run_roundtable(mid, [initial, failed, empty], """
+            const personal = '⚠️ 请确认桌面端当前为个人账号（避免团队/共享账号泄露讨论）';
+            label('🔗 复制唤醒口令').onclick();
+            result.work = !!label(personal) && !result.copies[0].includes(personal) &&
+              result.copies[0].includes('for_seat_id=web_chatgpt');
+            await afterSync(pending);
+            result.gate = !!label('重试统筹') && !!label('跳过进下一轮') && !label('跳过');
+            await afterSync(pending);
+            result.empty = !!label('本轮无人发言') && !label('继续').disabled;
+            label('＋ 发起新圆桌').onclick();
+            const form = find(root, n => n.tag === 'form');
+            const mode = find(form, n => n.name === 'seat_mode');
+            const gate = find(form, n => n.name === 'enable_round_gate');
+            result.defaults = gate.checked && mode.value === 'mcp_agent';
+            mode.value = 'web_relay';
+            post = body => body;
+            await mode.onchange();
+            gate.checked = false;
+            find(form, n => n.tag === 'input').value = '新场';
+            find(form, n => n.tag === 'textarea').value = '问题';
+            post = () => { throw new Error('offline'); };
+            await afterSync(() => form.onsubmit({preventDefault() {}}));
+        """, unchanged=dict(same, state_version=3))
+        self.assertTrue(all(result[k] for k in ("work", "gate", "empty", "defaults")))
+        self.assertEqual(result["paths"], [BASE + "/seat-mode", MEETINGS])
+        self.assertEqual(result["writes"][0], dict(seat_id="web_chatgpt", adapter_type="web_relay"))
+        self.assertFalse(result["writes"][1]["enable_round_gate"])
+
+    def test_uncertain_mode_reloads_seats_and_binds_new_meeting(self):
+        mid, initial, same = self.start_discussion(["web_gemini"])
+        result = self.run_roundtable(mid, [initial], """
+            label('＋ 发起新圆桌').onclick();
+            const form = find(root, n => n.tag === 'form');
+            const mode = find(form, n => n.name === 'seat_mode');
+            find(form, n => n.value === 'web_chatgpt').checked = true;
+            mode.value = 'web_relay';
+            post = () => {
+              replies['/api/roundtable/seats'].items = replies['/api/roundtable/seats'].items.map(s =>
+                s.seat_id === 'web_chatgpt' ? Object.assign({}, s, {adapter_type: 'web_relay'}) : s);
+              throw new Error('offline');
+            };
+            await mode.onchange();
+            result.mode = mode.value;
+            find(form, n => n.tag === 'input').value = '会';
+            find(form, n => n.tag === 'textarea').value = '题';
+            await afterSync(() => form.onsubmit({preventDefault() {}}));
+        """, unchanged=same)
+        self.assertEqual(result["reads"].count(BASE + "/seats"), 2)
+        self.assertEqual(result["mode"], "web_relay")
+        self.assertEqual(result["writes"][-1]["expected_seat_modes"], {"web_chatgpt": "web_relay"})
+
+    def test_task_and_action_replay_expires_with_semantic_progress(self):
+        mid, initial, same = self.start_discussion(["web_gemini"])
+        task, = initial["active_tasks"]
+        changed = dict(initial, state_version=2, max_rounds=7)
+        retry = dict(changed, state_version=3, active_tasks=[dict(task, attempt_no=2)])
+        result = self.run_roundtable(mid, [initial, same, changed, changed, retry], """
+            post = () => { throw new Error('offline'); };
+            await click('加 2 轮');
+            await click('加 2 轮');
+            await click('加 1 轮');
+            await click('跳过');
+            await click('跳过');
+        """, unchanged=dict(same, state_version=3))
+        a, b, c, first, second = result["writes"]
+        self.assertEqual(a, b)
+        self.assertEqual((c["count"], c["expected_state_version"]), (1, 2))
+        self.assertNotEqual(a["request_id"], c["request_id"])
+        self.assertNotEqual(first["request_id"], second["request_id"])
+        self.assertEqual(second["expected_state_version"], 3)
+
+    def test_actual_work_alert_target_and_dynamic_reserve_count(self):
+        mid, initial, same = self.start_discussion(["web_chatgpt"])
+        second = dict(initial["active_tasks"][0], task_id="Tsecond", seat_id="other")
+        initial["active_tasks"].append(second)
+        initial["mcp_health"] = dict(status="thinking_timeout", task_id="Tsecond", message="第二席 思考超时")
+        result = self.run_roundtable(mid, [initial], """
+            result.other = !!label('第二席 思考超时');
+            post = () => ({});
+            await click('本轮跳过');
+            const seats = replies['/assets/rt_avatars.json'].seats;
+            seats.splice(seats.findIndex(s => s.stage === 2), 1);
+            label('🎨 外观与昵称').onclick();
+            result.count = !!label('预备模型昵称（' + seats.filter(s => s.stage === 2).length + ' 位）');
+        """, unchanged=same)
+        self.assertTrue(result["count"] and result["other"])
+        self.assertEqual(result["paths"], [BASE + "/tasks/Tsecond/action"])
+
+    def test_copy_posts_token_and_surfaces_conflict(self):
+        mid, initial, same = self.start_discussion(["web_gemini"])
+        result = self.run_roundtable(mid, [initial], """
+            post = () => ({error: {code: 'VERSION_CONFLICT'}});
+            await click('📋 一键复制转发给 Gemini');
+        """, unchanged=same)
+        copied, = result["writes"]
+        self.assertEqual([copied[k] for k in ("expected_epoch", "expected_attempt", "expected_rev")], [0, 1, 1])
+        self.assertIn("重新复制", result["notices"][-1])
+        self.assertEqual(len(result["copies"]), 1)
+
+    def test_workspace_switch_requires_opt_in_and_allows_manual_override(self):
+        folder = self.root / "示例 工程"
+        folder.mkdir()
+        self.hub.record("demo", "fact", "信息", "资料", sync=False)
+        self.hub.local_state.record_scope_binding(str(folder), "demo")
+        scopes = self.api("/api/overview")["scopes"]
+        mid, initial, unchanged = self.start_discussion(["web_gemini"])
+        result = self.run_roundtable(mid, [initial], """
+            result.noBadge = !label('📂 只读工作区');
+            label('＋ 发起新圆桌').onclick();
+            const form = find(root, n => n.tag === 'form');
+            find(form, n => n.tag === 'input').value = '新会议';
+            find(form, n => n.tag === 'textarea').value = '交流';
+            const project = label('关联项目').children[0];
+            const allow = find(form, n => n.type === 'checkbox' && n.name === 'allow_workspace');
+            const path = find(form, n => n.name === 'workspace_path');
+            const panel = find(form, n => n.className === 'rt-workspace');
+            const toggle = on => { allow.checked = on; allow.onchange(); };
+            const submit = () => form.onsubmit({preventDefault() {}});
+            post = () => { throw new Error('offline'); };
+            project.value = 'demo';
+            project.onchange();
+            result.off = !allow.checked && panel.hidden && path.disabled && !path.required;
+            await afterSync(submit);
+            toggle(true);
+            result.on = !panel.hidden && !path.disabled && path.required
+              && !!label('允许本机席位只读查阅工作区') && !!label('仅本机自动席位可只读查阅源码；涉密目录勿与外部网页席位混跑');
+            result.suggested = path.value;
+            project.value = '';
+            project.onchange();
+            result.cleared = !path.value;
+            path.value = '  ';
+            await submit();
+            result.blocked = result.writes.length === 1 && !!find(form, n => n.className === 'rt-error').textContent;
+            path.value = fixture.manual;
+            await afterSync(submit);
+            toggle(false);
+            await afterSync(submit);
+        """, scopes=scopes, manual=str(self.root / "手工路径"), unchanged=unchanged)
+        for key in ("noBadge", "off", "on", "cleared", "blocked"):
+            self.assertTrue(result[key], key)
+        self.assertEqual(result["suggested"], os.path.normcase(str(folder)))
+        off, manual, disabled = result["writes"]
+        self.assertEqual(off["scope"], "demo")
+        self.assertNotIn("workspace_path", off)
+        self.assertIsNone(manual["scope"])
+        self.assertEqual(manual["workspace_path"], str(self.root / "手工路径"))
+        self.assertNotIn("workspace_path", disabled)
+        self.hub.local_state.record_scope_binding(str(self.root), "demo")
+        self.assertNotIn("workspace_path", self.api("/api/overview")["scopes"][0])
+
+    def test_workspace_header_uses_local_detail_and_web_prompt_stays_fenced(self):
+        folder = self.root / "示例 & 工程"
+        folder.mkdir()
+        args = dict(title="读源码", topic="边界", seat_ids=["web_gemini"], request_id="create")
+        self.api(MEETINGS, dict(args, workspace_path="relative"), status=400)
+        mid = self.api(MEETINGS, dict(args, workspace_path=str(folder)))["meeting_id"]
+        initial = self.api(BASE + "/poll?meeting_id=" + mid)
+        self.assertIn("不要使用工具", initial["active_tasks"][0]["prompt_text"])
+        self.assertNotIn(os.path.normcase(str(folder)), initial["active_tasks"][0]["prompt_text"])
+        result = self.run_roundtable(mid, [initial], """
+            const head = find(root, n => n.className === 'rt-head');
+            const badge = find(head, n => n.textContent === '📂 只读工作区');
+            result.path = badge && badge.title;
+        """)
+        self.assertEqual(result["path"], os.path.normcase(str(folder)))
+
     def test_preview_skin_presets_and_save_without_losing_draft(self):
         mid, _, unchanged = self.start_discussion(["web_gemini"])
         self.api(MEETINGS + "/" + mid + "/ingest", dict(raw_text="TARGET: 全员\nSUMMARY: 你好", request_id="hi"))
@@ -335,14 +668,15 @@ class RoundtableAssetTests(WebCase):
             const choose = text => find(form, n => n.onclick && n.children.some(c => c.textContent === text)).onclick();
             const nick = who => find(form, n => n.attrs['aria-label'] === who + ' 的昵称');
             const submit = () => form.onsubmit({preventDefault() {}});
-            choose('极简矢量');
-            result.minimal = image(form, 'rt_avatar_host.svg') && !image(details, 'storybook_kimi.webp');
+            result.themes = find(form, n => n.className === 'rt-themes').children.map(n => n.attrs['aria-label']);
+            result.hosts = find(form, n => n.className === 'rt-hosts').children.map(n => n.attrs['aria-label']);
             choose('趴桌萌贴 Q 版');
             choose('三月七');
             label('饲养员').onclick();
             label('圣女').onclick();
             result.preview = image(details, 'sticker_kimi.webp') && image(form, 'sticker_claude_saint.webp')
-              && !!find(details, n => n.className === 'rt-monogram' && n.textContent === '混')
+              && image(details, 'sticker_hunyuan.webp')
+              && image(details, 'sticker_wenxin.webp')
               && !image(log, 'sticker_web_gemini.webp');
             label('一键填入社区热梗名').onclick();
             result.fun = [nick('Codex').value, nick('Gemini').value, nick('Claude').value];
@@ -367,7 +701,9 @@ class RoundtableAssetTests(WebCase):
             const choices = find(root, n => n.className === 'rt-choices');
             result.newRoom = image(choices, 'sticker_claude_saint.webp') && !!find(choices, n => n.textContent === '防御龙');
         """, unchanged=unchanged)
-        for key in ("initial", "mention", "minimal", "preview", "invalid", "saved", "newRoom"):
+        self.assertEqual(result["themes"], ["绘本柔光 Q 版", "趴桌萌贴 Q 版"])
+        self.assertEqual(result["hosts"], ["雷电将军", "昔涟", "星", "三月七"])
+        for key in ("initial", "mention", "preview", "invalid", "saved", "newRoom"):
             self.assertTrue(result[key], key)
         self.assertEqual(result["fun"], ["防御龙", "哈基咪", "克劳德大小姐"])
         self.assertEqual((result["reset"], result["pressed"], result["draft"]), ("Codex", "true", "保留我的草稿"))
@@ -377,6 +713,7 @@ class RoundtableAssetTests(WebCase):
         self.assertEqual(self.api(APPEARANCE, body)["appearance"], body)
 
     def test_cancel_preview_keeps_live_avatars_and_names(self):
+        self.server.roundtable.stop()
         mid, initial, _ = self.start_discussion(["claude"])
         initial["leader_online"] = True
         initial["running_seat_ids"] = ["claude"]
@@ -430,7 +767,8 @@ class RoundtableAssetTests(WebCase):
                          [poll + "&after_id=0&state_version=" + str(v) for v in (-1, 1, 2)])
 
     def start_discussion(self, seats):
-        mid = self.api(MEETINGS, dict(title="讨论", topic="读书", seat_ids=seats, request_id="create"))["meeting_id"]
+        mid = self.api(MEETINGS, dict(title="讨论", topic="读书", seat_ids=seats, request_id="create",
+                                      enable_round_gate=False))["meeting_id"]
         poll = BASE + "/poll?meeting_id=" + mid
         return mid, self.api(poll), self.api(poll + "&state_version=1")
 
@@ -488,6 +826,7 @@ class RoundtableAssetTests(WebCase):
         self.assertEqual(len({w["request_id"] for w in writes}), 5)
 
     def test_attribution_preserves_task_and_guest_alias_on_retry(self):
+        self.server.roundtable.store.set_seat_mode("web_chatgpt", "web_relay")
         self.api(APPEARANCE, dict(seat_names={"web_gemini": "小星"}))
         mid, initial, unchanged = self.start_discussion(["web_chatgpt", "web_gemini"])
         pick = self.api(MEETINGS + "/" + mid + "/ingest", dict(raw_text="观点", request_id="pick"))
@@ -512,6 +851,7 @@ class RoundtableAssetTests(WebCase):
         self.assertEqual(result["alias"], "小星")
 
     def test_wake_commands_are_bound_to_each_task_and_outgoing_prompt_is_blocked(self):
+        use_mcp_seats(RoundtableStore(self.root), "antigravity", "claude")
         self.api(APPEARANCE, dict(seat_names={"claude": "小橙"}))
         mid, initial, _ = self.start_discussion(["antigravity"])
         review = self.api(MEETINGS + "/" + mid + "/action", dict(action="claude_review", request_id="review"))
@@ -534,6 +874,38 @@ class RoundtableAssetTests(WebCase):
         for text, task in zip(result["copies"], [initial["active_tasks"][0], review]):
             self.assertIn("for_task_id=" + task["task_id"], text)
             self.assertIn("CONSENSUS: YES/NO", text)
+
+    def test_auto_review_thinking_and_paused_archive_without_conclusion(self):
+        self.server.roundtable.stop()
+        mid, initial, _ = self.start_discussion(["antigravity"])
+        store = RoundtableStore(self.root)
+        store.request_claude_review(mid, request_id="review")
+        poll = BASE + "/poll?meeting_id=" + mid
+        queued = self.api(poll)
+        store.claim_next_pending_auto_task()
+        running = self.api(poll)
+        for state in (initial, queued, running):
+            state["leader_online"] = True
+        result = self.run_roundtable(mid, [initial, queued, running], """
+            const archive = () => find(root, n => n.textContent === '归档' && n.className !== 'rt-filter');
+            result.early = archive().disabled && archive().title;
+            result.states = [];
+            for (let i = 0; i < 2; i++) {
+              await afterSync(pending);
+              const card = find(root, n => n.className === 'rt-task rt-thinking');
+              result.states.push(!!card && !!find(card, n => (n.textContent || '').includes('冷审')) &&
+                !!find(card, n => n.textContent === '跳过') && !label('🔗 复制唤醒口令') &&
+                label('继续').disabled && !archive().disabled);
+            }
+            post = () => ({});
+            await afterSync(archive().onclick);
+            result.noConclusion = !!label('讨论记录已归档，未定案。') && !label('已归档 · 查看会议结论');
+        """, unchanged=dict(running, state_version=running["state_version"] + 1, status="archived",
+                          pause_reason=None, active_tasks=[], running_seat_ids=[]))
+        self.assertEqual(result["early"], "暂停或定案后就能归档")
+        self.assertEqual(result["states"], [True, True])
+        self.assertTrue(result["noConclusion"])
+        self.assertEqual([w["action"] for w in result["writes"]], ["archive"])
 
     def test_retry_uses_cancelled_meeting_version(self):
         mid, _, _ = self.start_discussion(["web_chatgpt"])
@@ -569,8 +941,71 @@ class RoundtableAssetTests(WebCase):
         self.assertIn("会议", result["notices"][-1])
 
 
-class RoundtableStdioTests(WebCase):
+class ReadOnlyStdioTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(isolated()))
+
+    def readonly_peer(self):
+        with patch("tests.test_mcp.arguments", return_value=[*arguments(self.root), "--readonly"]):
+            peer = PipePeer(self, "readonly", agent="codex")
+        peer.send(frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
+                        clientInfo=dict(name="readonly-test", version="1")))
+        peer.receive(1)
+        peer.send(frame("notifications/initialized") + frame("tools/list", 2))
+        self.assertCountEqual([t["name"] for t in peer.receive(2)["tools"]],
+                              ["memory_recall", "memory_meta", "memory_timeline", READ])
+        return peer
+
+    def snapshot(self):
+        return {p.relative_to(self.root): (p.stat().st_mtime_ns, p.read_bytes()) if p.is_file() else None
+                for p in self.root.rglob("*") if p.name != "readonly.stderr"}
+
+    def test_cold_readonly_denies_writes_without_creating_database(self):
+        peer = self.readonly_peer()
+        self.assertEqual(peer.call(3, READ, action="list"), {"items": []})
+        for i, name in enumerate(("memory_record", "memory_supersede", "memory_handoff", "memory_sync_md", ACT), 4):
+            peer.rejected(i, name, {}, code="UNKNOWN_TOOL")
+        peer.rejected(9, "memory_meta", {}, code="IO_ERROR")
+        peer.close()
+        self.assertEqual(peer.proc.returncode, 0)
+        self.assertEqual(self.snapshot(), {})
+
+    def test_readonly_task_and_wait_do_not_claim_or_renew(self):
+        rt = RoundtableStore(self.root)
+        mid = rt.create_meeting(title="只读", topic="题", seat_ids=["web_chatgpt"], request_id="m")["meeting_id"]
+        task, = rt.read_detail(mid)["active_tasks"]
+        peer = self.readonly_peer()
+        view = peer.call(3, READ, action="detail", meeting_id=mid, for_task_id=task["task_id"], wait_s=1)
+        self.assertIn(task["task_id"], view["turn_prompt"])
+        self.assertFalse((self.root / "data/rt_mcp_hb").exists())
+
+    def test_existing_pending_view_and_drift_state_untouched(self):
+        hub = Service(self.root)
+        for host in ("codex", "antigravity"):
+            folder = self.root / host
+            folder.mkdir()
+            (folder / "AGENTS.md").write_text(f"{host} 端的规则\n## 宿主专属\n本机", "utf-8")
+            set_host_root(self.root, host, folder)
+        self.assertTrue(evaluate_prompts(self.root)["drift_fp"])
+        hub.record("demo", "fact", "已同步", "已落盘")
+        rec = hub.record("demo", "fact", "待读", "待同步记录", sync=False)
+        before = self.snapshot()
+        peer = self.readonly_peer()
+        self.assertNotIn("prompt_drift", peer.call(3, "memory_meta", scope="demo"))
+        self.assertIn("待同步记录", compact(peer.call(4, "memory_recall", scope="demo")))
+        self.assertIn("待同步记录", compact(peer.call(5, "memory_timeline", mid=rec["mid"])))
+        peer.rejected(6, "memory_sync_md", dict(check=True), code="UNKNOWN_TOOL")
+        peer.rejected(7, ACT, dict(action="create", request_id="no", title="不创建", topic="讨论",
+                                   seat_ids=["web_gemini"]), code="UNKNOWN_TOOL")
+        peer.close()
+        self.assertEqual(peer.proc.returncode, 0)
+        self.assertFalse((self.root / "data/drift_seen").exists())
+        self.assertEqual(self.snapshot(), before)
+
+
+class RoundtableStdioTests(ClipboardWebCase):
     def test_saved_names_in_codex_and_stdio_post(self):
+        use_mcp_seats(RoundtableStore(self.root), "claude")
         entered, release = threading.Event(), threading.Event()
         prompts = []
 
@@ -615,14 +1050,22 @@ class RoundtableStdioTests(WebCase):
                         clientInfo=dict(name="rt-peer", version="1")))
         peer.receive(1)
         peer.send(frame("notifications/initialized") + frame("tools/list", 2))
-        tools = {t["name"]: t["inputSchema"] for t in peer.receive(2)["tools"]}
+        definitions = {t["name"]: t for t in peer.receive(2)["tools"]}
+        tools = {name: t["inputSchema"] for name, t in definitions.items()}
+        self.assertIn("外部网页", definitions[ACT]["description"])
+        self.assertIn("for_seat_id", tools[READ]["properties"])
+        self.assertTrue(tools[ACT]["properties"]["enable_round_gate"]["default"])
+        self.assertNotIn("workspace_path", tools[READ]["properties"])
+        self.assertNotIn("workspace_path", tools[ACT]["required"])
+        self.assertEqual(tools[ACT]["properties"]["workspace_path"], tools["memory_meta"]["properties"]["workspace_path"])
         for name in (ACT, READ):
-            self.assertNotIn("workspace_path", tools[name]["properties"])
             self.assertTrue(all(p["type"] in ("string", "integer", "boolean", "array")
                                 for p in tools[name]["properties"].values()))
         return peer
 
     def test_stdio_create_post_wait_review_replay_and_finalize(self):
+        use_mcp_seats(RoundtableStore(self.root), "antigravity", "claude")
+        RoundtableStore(self.root).set_seat_mode("web_chatgpt", "web_relay")
         self.start()
         peer = self.peer("antigravity")
         peer.rejected(3, ACT, dict(action="create"))
@@ -677,9 +1120,11 @@ class RoundtableStdioTests(WebCase):
         self.assertEqual(peer.call(25, READ, **detail)["meeting"]["status"], "archived")
 
     def test_pure_mcp_first_round_privacy_and_ready_finalize(self):
+        use_mcp_seats(RoundtableStore(self.root), "antigravity", "claude")
         peer = self.peer("window")
-        m = peer.call(3, ACT, action="create", title="独立破题", topic="议题",
+        m = peer.call(3, ACT, action="create", title="独立破题", topic="议题", enable_round_gate=False,
                       seat_ids=["antigravity", "claude"], request_id="meeting")
+        self.assertEqual(m["enable_round_gate"], 0)
         mid = m["meeting_id"]
         detail = dict(action="detail", meeting_id=mid)
         a, b = peer.call(4, READ, **detail)["active_tasks"]
@@ -688,6 +1133,14 @@ class RoundtableStdioTests(WebCase):
         peer.call(6, ACT, **post, raw_text="SUMMARY: 隐藏摘要\n<<<RT_BODY>>>\n隐藏正文")
         view = peer.call(7, READ, **detail, for_task_id=b["task_id"], include_full=True)
         self.assertNotIn("隐藏", compact(view))
+        hb_path = self.root / "data/rt_mcp_hb" / (mid + ".json")
+        claim = json.loads(hb_path.read_text("utf-8"))
+        waiting = peer.call(14, READ, **detail, for_seat_id=b["seat_id"], wait_s=1,
+                            after_state_version=view["meeting"]["state_version"])
+        self.assertNotIn("隐藏", compact(waiting))
+        heartbeat = json.loads(hb_path.read_text("utf-8"))
+        self.assertGreater(heartbeat["last_seen_at"], claim["last_seen_at"])
+        self.assertEqual(heartbeat["claimed_at"], claim["claimed_at"])
         self.assertIn("TASK: " + b["task_id"], view["turn_prompt"])
         self.assertIn("<<<RT_BODY>>>", view["turn_prompt"])
         peer.rejected(8, READ, dict(detail, for_task_id=a["task_id"]), code="INVALID_STATE")
@@ -702,7 +1155,15 @@ class RoundtableStdioTests(WebCase):
 
     def test_mcp_does_not_claim_auto_or_accept_its_post(self):
         peer = self.peer("agent")
-        m = peer.call(3, ACT, action="create", title="独立", topic="不运行", seat_ids=["codex"], request_id="one")
+        folder = self.root / "Workspace"
+        folder.mkdir()
+        peer.rejected(30, ACT, dict(action="create", title="独立", topic="不运行", seat_ids=["codex"],
+                                    request_id="bad", workspace_path="."))
+        m = peer.call(3, ACT, action="create", title="独立", topic="不运行", seat_ids=["codex"], request_id="one",
+                      workspace_path=str(folder))
+        detail = peer.call(31, READ, action="detail", meeting_id=m["meeting_id"])
+        self.assertIsNone(detail["meeting"]["scope"])
+        self.assertEqual(detail["meeting"]["workspace_path"], os.path.normcase(str(folder)))
         task, = RoundtableStore(self.root).read_detail(m["meeting_id"])["active_tasks"]
         self.assertEqual(task["status"], "pending")
         peer.rejected(4, ACT, dict(action="post", task_id=task["task_id"], generation_epoch=0, raw_text="伪造",
@@ -710,12 +1171,12 @@ class RoundtableStdioTests(WebCase):
         self.assertFalse((self.root / "data/roundtable_engine.lock").exists())
 
     def test_web_discovers_first_database_created_by_stdio(self):
-        entered = threading.Event()
+        entered = threading.Barrier(3)
         release = threading.Event()
 
         class LocalSeat:
             def run_turn(self, **kwargs):
-                entered.set()
+                entered.wait(5)
                 if not release.wait(8):
                     raise RuntimeError("本地席位未放行")
                 return AdapterResult("新观点")
@@ -726,12 +1187,13 @@ class RoundtableStdioTests(WebCase):
         peer = self.peer("window")
         m = peer.call(3, ACT, action="create", title="冷启动", topic="隔离", seat_ids=["codex", "antigravity"],
                       request_id="first")
-        self.assertTrue(entered.wait(5))
+        entered.wait(5)
         mid = m["meeting_id"]
         poll = self.api(BASE + "/poll?meeting_id=" + mid)
         self.assertTrue(poll["leader_online"])
-        self.assertEqual(poll["running_seat_ids"], ["codex"])
+        self.assertCountEqual(poll["running_seat_ids"], ["codex", "antigravity"])
+        self.api(MEETINGS + "/" + mid + "/action", dict(action="pause", request_id="hold"))
         release.set()
-        detail = peer.call(4, READ, action="detail", meeting_id=mid, after_state_version=poll["state_version"],
+        detail = peer.call(4, READ, action="detail", meeting_id=mid, after_state_version=poll["state_version"] + 1,
                            wait_s=5)
         self.assertEqual(detail["messages"][0]["full_text"], "新观点")

@@ -1,6 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 from types import SimpleNamespace
@@ -8,9 +11,12 @@ import uuid
 from unittest.mock import patch
 
 from memhub.budget import estimated_tokens
+from memhub.db import file_lock
 from memhub.local_state import LocalState
 from memhub.models import HubError, compact, now
+from memhub.scope import normalize_workspace_path, validate_project_path
 from memhub.service import Service
+from memhub.sync import Sync
 from tests.common import ENTRY, FLAGS, PYTHON, HubCase, environment
 
 
@@ -36,6 +42,331 @@ class CoreTests(HubCase):
         with self.hub.db.read() as conn:
             return {table: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                     for table in ("memory", "version", "request_log", "md_outbox")}
+
+    def test_project_path_and_scope_allocation(self):
+        sub = self.workspace / "sub"
+        sub.mkdir()
+        back = str(sub / "..")
+        self.assertEqual(normalize_workspace_path(back), os.path.normcase(self.path))
+        for raw in ("sub", back, self.workspace.anchor, str(sub / "missing")):
+            self.assert_error("INVALID_ARGUMENT", validate_project_path, raw)
+        self.hub.record("demo", "fact", "记忆", "正文", sync=False)
+        self.assertEqual(self.hub.create_project("demo")["scope"], "demo-2")
+        self.state.record_scope_binding(self.path, "demo-3")
+        self.assert_error("CONFLICT", self.hub.create_project, "demo", str(sub))
+        self.hub.merge_scope("demo-2", "demo-4")
+        self.assertEqual(self.hub.create_project("demo")["scope"], "demo-5")
+        self.assertEqual(self.hub.create_project("demo")["scope"], "demo-6")
+        self.assertEqual([r["display_name"] for r in self.hub.meta()["scopes"]
+                          if r["scope"] in ("demo-5", "demo-6")], ["demo", "demo"])
+        for reserved in ("global", "domain:test"):
+            self.assert_error("INVALID_ARGUMENT", self.hub.create_project, reserved)
+
+    def test_project_config_and_precise_rebinding(self):
+        target = self.root / "新位置"
+        target.mkdir()
+        config = self.config("他人", target)
+        before = config.read_bytes()
+        self.assert_error("CONFLICT", self.hub.create_project, "demo", str(target))
+        self.assertEqual(self.hub.create_project("demo", self.path)["scope"], "demo")
+        move = self.hub.rebind_project
+        self.assert_error("CONFLICT", move, "demo", self.path, str(target))
+        self.assertEqual(config.read_bytes(), before)
+        self.hub.create_project("他人")
+        self.hub.merge_scope("他人", "demo")
+        self.assertEqual(move("demo", None, str(target))["status"], "ok")
+        item, = self.hub.meta()["scopes"]
+        self.assertIsNone(item["workspace_path"])
+        self.assertCountEqual(item["paths"], map(os.path.normcase, (self.path, target)))
+        self.workspace.rmdir()
+        new = self.root / "搬家"
+        new.mkdir()
+        self.assertEqual(move("demo", self.path, str(new))["status"], "ok")
+        self.assert_error("CONFLICT", move, "demo", self.path, str(new))
+        self.assertCountEqual(self.hub.meta()["scopes"][0]["paths"], map(os.path.normcase, (new, target)))
+        self.hub.create_project("占用")
+        self.assert_error("CONFLICT", move, "占用", None, str(new))
+        move("demo", str(target), None)
+        self.assertEqual(self.hub.meta()["scopes"][0]["workspace_path"], os.path.normcase(new))
+        self.hub.unbind_project("demo")
+        self.assertEqual(self.state.project_snapshot()["path_to_scope"], {})
+        self.assertEqual(self.state.project_snapshot()["dir_hints"], {})
+
+    def test_archive_project_history_receipt_and_conditional_undo(self):
+        self.hub.create_project("demo")
+        scope = self.hub.create_project("demo", self.path)["scope"]
+        task = self.hub.handoff(scope, "build", "构建", "开始", actor="codex", sync=False)
+        for actor in ("human", "user"):
+            task = self.hub.supersede(task["mid"], expected_vuid=task["vuid"], actor=actor,
+                                      body=actor, sync=False)
+        before = self.hub.timeline(mid=task["mid"])
+        with patch("memhub.local_state.now", return_value=now()):
+            receipt = self.hub.archive_project(scope)
+            self.assertEqual(receipt["former_name"], "demo")
+            self.assertEqual(receipt["old_paths"], [os.path.normcase(self.path)])
+            self.assertEqual({r["actor"]: r["kind"] for r in receipt["actors"]},
+                             {"codex": "agent", "user": "human", "human": "human"})
+            self.assertEqual(self.hub.timeline(mid=task["mid"]), before)
+            stamp = receipt["archived_at"]
+            undo = self.hub.undo_project_archive
+            self.assertEqual(undo(scope, expected_archived_at=stamp)["status"], "ok")
+            self.assertEqual(self.hub.active_handoffs(scope)[0]["vuid"], task["vuid"])
+            newer = self.hub.archive_project(scope)["archived_at"]
+            self.assertGreater(newer, stamp)
+            self.assertEqual(undo(scope, expected_archived_at=stamp)["status"], "skipped")
+            self.assertEqual(self.state.project_snapshot()["project_prefs"][scope]["archived_at"], newer)
+        self.assert_error("INVALID_ARGUMENT", self.hub.browse, include_archived_scopes=1)
+
+    def test_active_handoffs_complete_for_archived_scope(self):
+        tasks = [self.hub.handoff("demo", str(i), str(i), "进展", sync=False) for i in range(101)]
+        self.hub.handoff("demo", "expired", "到期", "旧", expires_at="2000-01-01T00:00:00Z", sync=False)
+        self.hub.handoff("other", "x", "其他项目", "进展", sync=False)
+        self.hub.archive_project("demo")
+        rows = self.hub.active_handoffs("demo")
+        self.assertCountEqual([r["mid"] for r in rows], [r["mid"] for r in tasks])
+        self.assertTrue(all(r["scope_archived"] and r["created_at"] for r in rows))
+        self.assertEqual({r["slot"]: (r["title"], r["vuid"]) for r in rows},
+                         {f"task:{i}": (str(i), t["vuid"]) for i, t in enumerate(tasks)})
+
+    def test_restore_project_current_slot_and_refresh_after_commit(self):
+        a, b, drift, closed = [self.hub.handoff("demo", task, task, "进展", sync=False)
+                               for task in ("a", "b", "drift", "closed")]
+        other = self.hub.handoff("other", "a", "其他", "进展", sync=False)
+        fact = self.hub.record("demo", "fact", "事实", "内容", sync=False)
+        stamp = self.hub.archive_project("demo")["archived_at"]
+        selected = [dict(mid=t["mid"], expected_vuid=t["vuid"]) for t in (a, b, drift, other, fact, closed)]
+        latest = self.hub.handoff("demo", "drift", "新进展", "更新", expected_vuid=drift["vuid"], sync=False)
+        self.hub.set_archived(closed["mid"], True)
+        replacement = self.hub.handoff("demo", "closed", "新任务", "开始", sync=False)
+        before = {t["mid"]: self.hub.timeline(mid=t["mid"]) for t in (drift, other, fact, closed, replacement)}
+        refresh = Sync.refresh_index
+
+        def check_refresh(sync):
+            with file_lock(self.hub.db.lock, timeout=0):
+                self.assertEqual({r["mid"] for r in self.hub.browse(scope="demo", status="archived")["items"]},
+                                 {a["mid"], b["mid"], closed["mid"]})
+            refresh(sync)
+
+        with patch.object(Sync, "refresh_index", autospec=True, side_effect=check_refresh) as observed:
+            result = Service(self.root, initialize=False).restore_project(
+                "demo", expected_archived_at=stamp, archive_handoffs=selected)
+            observed.assert_called_once()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["skipped_handoffs"], [t["mid"] for t in (drift, other, fact, closed)])
+        self.assertNotIn("demo", self.state.project_snapshot()["archived_scopes"])
+        self.assertCountEqual([r["vuid"] for r in self.hub.active_handoffs("demo")],
+                              [latest["vuid"], replacement["vuid"]])
+        for mid, original in before.items():
+            self.assertEqual(self.hub.timeline(mid=mid), original)
+        for hit in (a, b):
+            row, = self.hub.timeline(mid=hit["mid"])["items"]
+            self.assertEqual((row["vuid"], row["meta_device"]), (hit["vuid"], self.hub.device_id))
+            self.assertEqual(row["archived_at"], row["meta_updated_at"])
+
+    def test_restore_project_pending_local_retry_and_new_archive(self):
+        for scope in ("retry", "new"):
+            task = self.hub.handoff(scope, "x", "原任务", "继续")
+            stamp = self.hub.archive_project(scope)["archived_at"]
+            selected = [dict(mid=task["mid"], expected_vuid=task["vuid"])]
+            with patch.object(self.state, "update_project_prefs", side_effect=OSError):
+                result = self.hub.restore_project(scope, expected_archived_at=stamp, archive_handoffs=selected)
+            self.assertEqual((result["status"], result["archived_at"]), ("pending", stamp))
+            self.assertTrue(self.hub.timeline(mid=task["mid"])["items"][0]["archived_at"])
+            new = self.hub.handoff(scope, "x", "新任务", "开始")
+            if scope == "new":
+                self.hub.undo_project_archive(scope, expected_archived_at=stamp)
+                self.hub.archive_project(scope)
+                stale = [dict(mid=new["mid"], expected_vuid=new["vuid"])]
+                self.assertEqual(self.hub.restore_project(scope, expected_archived_at=stamp,
+                                                          archive_handoffs=stale)["status"], "skipped")
+            with (patch.object(self.hub.db, "write", side_effect=AssertionError),
+                  patch.object(Sync, "refresh_index", side_effect=AssertionError)):
+                retry = self.hub.restore_project(scope, expected_archived_at=result["archived_at"])
+            self.assertEqual(retry["status"], "ok" if scope == "retry" else "skipped")
+            self.assertEqual(scope in self.state.project_snapshot()["archived_scopes"], scope == "new")
+            self.assertEqual(self.hub.active_handoffs(scope)[0]["vuid"], new["vuid"])
+
+    def test_restore_project_rollback_and_post_commit_archive_race(self):
+        tasks = [self.hub.handoff("demo", name, name, "旧任务", sync=False) for name in ("one", "two")]
+        stamp = self.hub.archive_project("demo")["archived_at"]
+        selected = [dict(mid=t["mid"], expected_vuid=t["vuid"]) for t in tasks]
+        with self.hub.db.write() as conn:
+            conn.execute("""CREATE TRIGGER abort_second BEFORE UPDATE OF archived_at ON memory
+                            WHEN OLD.slot='task:two' BEGIN SELECT RAISE(ABORT,'second'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "second"):
+            self.hub.restore_project("demo", expected_archived_at=stamp, archive_handoffs=selected)
+        self.assertEqual(len(self.hub.active_handoffs("demo")), 2)
+        self.assertIn("demo", self.state.project_snapshot()["archived_scopes"])
+
+        def rearchive():
+            other = Service(self.root, initialize=False)
+            other.undo_project_archive("demo", expected_archived_at=stamp)
+            other.archive_project("demo")
+
+        with patch.object(Sync, "refresh_index", side_effect=rearchive):
+            result = self.hub.restore_project("demo", expected_archived_at=stamp, archive_handoffs=selected[:1])
+        self.assertEqual((result["status"], result["archived_at"]), ("pending", stamp))
+        self.assertEqual(self.hub.restore_project("demo", expected_archived_at=stamp)["status"], "skipped")
+        self.assertGreater(self.state.project_snapshot()["project_prefs"]["demo"]["archived_at"], stamp)
+        self.assertEqual([r["slot"] for r in self.hub.active_handoffs("demo")], ["task:two"])
+
+    def test_project_archive_receipt_and_recreation(self):
+        path = os.path.normcase(self.path)
+        self.state.update(ignored_dirs=[path], scan_roots=[str(self.root)])
+        with patch("memhub.local_state.now", return_value=now()):
+            first = self.hub.create_project("demo", self.path)["receipt"]
+            update = self.hub.update_project_prefs
+            self.assert_error("INVALID_ARGUMENT", update, "demo", pinned=1)
+            self.assert_error("INVALID_ARGUMENT", update, "demo", archived=0)
+            self.assert_error("INVALID_ARGUMENT", update, "demo", archived=True, pinned=None)
+            a = update("demo", archived=True, pinned=True)["archived_at"]
+            self.assertEqual(update("demo", archived=False, expected_archived_at=a)["status"], "ok")
+            b = Service(self.root).update_project_prefs("demo", archived=True)["archived_at"]
+            self.assertGreater(b, a)
+            self.assertEqual(update("demo", archived=False, expected_archived_at=a)["status"], "skipped")
+            self.assertEqual(self.state.project_snapshot()["archived_scopes"], {"demo"})
+            self.assertEqual(self.hub.remove_project("demo")["status"], "ok")
+            self.assertEqual(self.state.project_snapshot()["project_prefs"], {})
+            self.state.update(project_prefs={"demo": dict(archived_at=a, pinned=True, origin_dir_name="旧")})
+            second = self.hub.create_project("demo", self.path)["receipt"]
+            self.assertNotEqual(first["updated_at"], second["updated_at"])
+            self.assertEqual(self.hub.remove_project("demo", receipt=first)["status"], "skipped")
+            snap = self.state.project_snapshot()
+            self.assertEqual(snap["ignored_dirs"], (path,))
+            self.assertEqual(snap["project_prefs"]["demo"],
+                             dict(archived_at=None, pinned=False, origin_dir_name="工作区"))
+            self.assertEqual(snap["path_to_scope"][path], "demo")
+
+    def test_partial_path_indexes_and_ignored_ai_binding(self):
+        path = os.path.normcase(self.path)
+        self.state.update(ignored_dirs=[path], path_to_scope={path: "映射"}, dir_hints={"提示": [path]})
+        for item in self.hub.meta()["scopes"]:
+            self.assertEqual(item["paths"], [path])
+            self.assertIsNone(item["workspace_path"])
+        self.hub.unbind_project("提示")
+        self.assertEqual(self.state.project_snapshot()["path_to_scope"], {path: "映射"})
+        self.hub.unbind_project("映射")
+        self.config("自动")
+        self.hub.record(None, "fact", "记录", "正文", workspace_path=self.path, sync=False)
+        self.assertEqual(self.state.project_snapshot()["path_to_scope"], {path: "自动"})
+        self.assertEqual(self.state.project_snapshot()["ignored_dirs"], (path,))
+
+    def test_project_remove_guards_and_partial_undo(self):
+        names = ("空项", "有记录", "重绑", "多目录", "有别名", "冲突", "改名", "无效别名")
+        receipts = {s: self.hub.create_project(s)["receipt"] for s in names}
+        item = self.hub.handoff("有记录", "任务", "标题", "正文")
+        self.hub.set_archived(item["mid"], True)
+        self.hub.rebind_project("重绑", None, self.path)
+        for name in ("A", "B"):
+            path = self.root / name
+            path.mkdir()
+            self.hub.rebind_project("多目录", None, str(path))
+        self.hub.create_project("别名")
+        self.hub.merge_scope("别名", "有别名")
+        with self.hub.db.write() as conn:
+            conn.execute("UPDATE scope_meta SET updated_device='other' WHERE scope='改名'")
+            conn.execute("UPDATE scope_meta SET aliases_json=? WHERE scope='无效别名'",
+                         (compact(["global", "domain:x", "无效别名"]),))
+            conn.execute("""INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,
+                            local_json,remote_json,created_at) VALUES(?,?,?,?,?,?)""",
+                         ("f", "version_fork", "mid", "{}", compact({"memory": {"scope": "冲突"}}), now()))
+        available = {r["scope"] for r in self.hub.meta()["scopes"] if r["can_remove"]}
+        self.assertEqual(available, {"空项", "重绑", "多目录", "改名", "无效别名"})
+        for name in ("有记录", "有别名", "别名", "冲突", "global", "domain:ai"):
+            self.assert_error("CONFLICT", self.hub.remove_project, name)
+        statuses = {s: self.hub.remove_project(s, receipt=r)["status"] for s, r in receipts.items()}
+        self.assertEqual(statuses, {s: "ok" if s in ("空项", "无效别名") else "skipped" for s in names})
+        self.assertEqual({r["scope"] for r in self.hub.meta()["scopes"]}, set(names) - {"空项", "无效别名"})
+        with self.hub.db.write() as conn:
+            conn.execute("UPDATE sync_conflict SET resolved_at=?", (now(),))
+        self.assertEqual(self.hub.remove_project("冲突")["status"], "ok")
+
+    def test_project_local_cas_after_commit(self):
+        other = self.root / "other"
+        other.mkdir()
+        original = self.state.change_project_binding
+
+        def occupy(*args, **kwargs):
+            LocalState(self.root).record_scope_binding(str(other), "后来者")
+            return original(*args, **kwargs)
+
+        receipt = self.hub.create_project("先到", self.path)["receipt"]
+        with patch.object(self.state, "change_project_binding", occupy):
+            self.assert_error("CONFLICT", self.hub.rebind_project, "先到", self.path, str(other))
+        self.assertEqual(self.state.project_snapshot()["path_to_scope"],
+                         {os.path.normcase(other): "后来者", os.path.normcase(self.path): "先到"})
+
+        def race(*args, **kwargs):
+            LocalState(self.root).record_scope_binding(self.path, "后来者")
+            return original(*args, **kwargs)
+
+        with patch.object(self.state, "change_project_binding", race):
+            self.assertEqual(self.hub.remove_project("先到", receipt=receipt)["status"], "pending")
+        self.assertEqual(self.state.project_snapshot()["path_to_scope"][os.path.normcase(self.path)], "后来者")
+        with patch.object(self.state, "change_project_binding", side_effect=OSError):
+            self.assertEqual(self.hub.create_project("待处理")["status"], "pending")
+        self.assertIn("待处理", {r["scope"] for r in self.hub.meta()["scopes"]})
+
+    def test_project_pending_identity_and_local_retry(self):
+        with patch("memhub.local_state.now", return_value=now()):
+            with patch.object(self.state, "change_project_binding", side_effect=OSError):
+                first = self.hub.create_project("主题")
+            self.assertEqual(first["status"], "pending")
+            self.assertTrue(self.hub.can_remove("主题"))
+            self.assertEqual(self.hub.remove_project("主题")["status"], "ok")
+            self.assertFalse(self.hub.can_remove("主题"))
+            self.hub.create_project("主题")
+            self.assertEqual(self.hub.remove_project("主题", receipt=first["receipt"])["status"], "skipped")
+        self.hub.create_project("目录", self.path)
+        with patch.object(self.state, "change_project_binding", side_effect=OSError):
+            self.assertEqual(self.hub.remove_project("目录")["status"], "pending")
+        self.assertEqual(self.hub.remove_project("目录")["status"], "ok")
+        self.assertNotIn("目录", self.state.project_snapshot()["project_prefs"])
+
+    def test_project_merge_preferences_and_lock_order(self):
+        held = set()
+
+        @contextmanager
+        def checked(lock, *args, **kwargs):
+            name = lock.name
+            if name == "local_state.lock":
+                self.assertFalse(held & {"sync.lock", "write.lock"})
+            else:
+                self.assertNotIn("local_state.lock", held)
+            with file_lock(lock, *args, **kwargs):
+                held.add(name)
+                try:
+                    yield
+                finally:
+                    held.remove(name)
+
+        for module in ("local_state", "db", "service"):
+            self.enterContext(patch(f"memhub.{module}.file_lock", checked))
+        hub = Service(self.root, initialize=False)
+        hub.create_project("目标")
+        hub.update_project_prefs("目标", pinned=True)
+        target_pref = self.state.project_snapshot()["project_prefs"]["目标"]
+        for i, target in enumerate(("目标", "新目标", "global", "domain:ai")):
+            source = f"来源{i}"
+            path = self.root / source
+            path.mkdir()
+            hub.create_project(source, str(path))
+            hub.update_project_prefs(source, archived=True)
+            self.assertEqual(hub.merge_scope(source, target)["local_state_status"], "synced")
+            snap = self.state.project_snapshot()
+            self.assertNotIn(source, snap["project_prefs"])
+            self.assertEqual(snap["project_prefs"], {"目标": target_pref})
+            self.assertEqual(snap["path_to_scope"].get(os.path.normcase(path)), target if i < 2 else None)
+        hub.create_project("移出")
+        self.assertEqual(hub.remove_project("移出")["status"], "ok")
+
+    def test_concurrent_project_names_and_independent_edits(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            names = list(pool.map(lambda _: self.hub.create_project("demo")["scope"], range(4)))
+            self.assertEqual(set(names), {"demo", "demo-2", "demo-3", "demo-4"})
+            list(pool.map(lambda s: self.hub.update_project_prefs(s, pinned=True), names))
+        prefs = self.state.project_snapshot()["project_prefs"]
+        self.assertEqual({s for s in prefs if prefs[s]["pinned"]}, set(names))
 
     def test_near_duplicate_replay_and_force(self):
         self.config("建议")
@@ -561,6 +892,7 @@ class CoreTests(HubCase):
                 self.assertIsNone(normalize_workspace_path(path))
                 self.hub.record("配置", "fact", "短标题", "正文", workspace_path=path, sync=False)
         self.assertEqual(find_memhub_config(str(junction)), (None, None))
+        self.assert_error("INVALID_ARGUMENT", validate_project_path, str(junction / "sub"))
         original = Path.is_symlink
         with patch.object(Path, "is_symlink", lambda p: p == config or original(p)):
             self.assertEqual(find_memhub_config(self.path), (None, None))

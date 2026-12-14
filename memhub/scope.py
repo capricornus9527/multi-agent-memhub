@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import stat
 
-from .models import HubError, line
+from .models import HubError, invalid, line
 
 
 def is_reserved_scope(scope):
@@ -26,6 +26,19 @@ def _plain(path, mode):
             and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def display_workspace_path(path):
+    """仅用于按需展示。离线、重解析点或目标发生变化时保留原路径。"""
+    try:
+        directory = Path(_strip_prefix(os.fspath(path)))
+        if directory.is_absolute() and _plain(directory, stat.S_ISDIR):
+            real = _strip_prefix(os.path.realpath(directory, strict=True))
+            if os.path.normcase(real) == os.path.normcase(directory):
+                return real
+    except (OSError, TypeError, ValueError):
+        pass
+    return path
+
+
 def normalize_workspace_path(raw_path):
     if not isinstance(raw_path, str) or not raw_path.strip() or "\0" in raw_path:
         return None
@@ -44,6 +57,23 @@ def normalize_workspace_path(raw_path):
     except (OSError, ValueError):
         pass
     return None
+
+
+def project_path_key(raw_path):
+    """只做词法检查，已保存的失联路径不能要求磁盘在线。"""
+    if isinstance(raw_path, str) and "\0" not in raw_path:
+        path = Path(_strip_prefix(raw_path))
+        if path.is_absolute() and path.name and ".." not in path.parts and not str(path).startswith("\\\\.\\"):
+            return os.path.normcase(os.path.normpath(path))
+    invalid("项目路径须为绝对目录，不能是根目录或含 .. 分量")
+
+
+def validate_project_path(raw_path):
+    project_path_key(raw_path)
+    path = normalize_workspace_path(raw_path)
+    if not path:
+        invalid("项目路径须为已存在且不经过链接或重解析点的普通目录")
+    return path
 
 
 def _ancestors(workspace_dir, max_up=5):
@@ -85,7 +115,14 @@ def find_memhub_config(workspace_dir, *, max_up=5):
     return _config(_ancestors(path, max_up)) if path else (None, None)
 
 
-def resolve_scope(conn, local_state_data, *, explicit_scope, workspace_path):
+def binding_context(workspace, mapping):
+    directories = list(_ancestors(workspace)) if workspace else []
+    config_scope, _ = _config(directories)
+    local_scope = next((line(mapping[str(d)], "scope") for d in directories if str(d) in mapping), None)
+    return config_scope, local_scope
+
+
+def resolve_scope(conn, local_state_data, *, explicit_scope, workspace_path, binding_check=False):
     from .cloud import _aliases
 
     explicit = line(explicit_scope, "scope") if explicit_scope is not None else None
@@ -100,11 +137,11 @@ def resolve_scope(conn, local_state_data, *, explicit_scope, workspace_path):
     def canonical(name):
         return name if is_reserved_scope(name) else aliases.get(name, name)
 
-    directories = list(_ancestors(workspace)) if workspace else []
-    config_scope, _ = _config(directories)
     mapping = local_state_data.get("path_to_scope", {})
+    config_scope, local_scope = binding_context(workspace, mapping)
     result["binding_basis"] = (mapping.get(workspace), config_scope)
-    local_scope = next((line(mapping[str(d)], "scope") for d in directories if str(d) in mapping), None)
+    if binding_check:
+        result["binding_context"] = (config_scope, local_scope)
 
     original = explicit or config_scope or local_scope
     if not original:

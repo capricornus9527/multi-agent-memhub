@@ -21,6 +21,67 @@ GETS = ("/api/wakeup", "/api/context-pack", "/api/user-card", "/api/portfolio", 
 
 
 class ReadTests(WebCase):
+    def test_archived_projects_daily_views_and_direct_access(self):
+        self.hub.handoff("live", "next", "进行中", "继续", sync=False)
+        self.hub.handoff("old", "todo", "历史交接", "旧进度", pinned=True, sync=False)
+        self.hub.record("old", "decision", "原方案", "内部", slot="db", visibility="private", sync=False)
+        self.hub.update_project_prefs("old", archived=True)
+        self.start()
+        overview = self.api("/api/overview")
+        self.assertEqual(overview["memories"], 3)
+        self.assertEqual(overview["active_handoff_count"], 1)
+        self.assertEqual({s["scope"]: s["active_count"] for s in overview["scopes"]},
+                         {"live": 1, "old": 0})
+        daily = self.api("/api/memories?status=active&limit=100")
+        self.assertEqual([r["scope"] for r in daily["items"]], ["live"])
+        for suffix in ("", "?scope=live"):
+            wake = self.api("/api/wakeup" + suffix)
+            self.assertEqual([r["scope"] for r in wake["active_handoffs"]], ["live"])
+            self.assertFalse(wake["pinned_redlines"] or wake["recent_decisions"])
+        pack = self.api("/api/context-pack")
+        self.assertEqual([r["scope"] for r in pack["items"]], ["live"])
+        self.assertNotIn("旧进度", pack["markdown"])
+        self.assertEqual(pack["excluded_private_count"], 0)
+        wake = self.api("/api/wakeup?scope=old")
+        self.assertTrue(wake["scope_handoffs"][0]["scope_archived"])
+        self.assertIn(wake["scope_handoffs"][0], wake["active_handoffs"])
+        pack = self.api("/api/context-pack?scope=old")
+        self.assertTrue(pack["items"][0]["scope_archived"])
+        self.assertEqual(pack["excluded_private_count"], 1)
+        self.assertIn("旧进度", pack["markdown"])
+
+    def test_archive_filter_precedes_limit_count_and_fts_ranking(self):
+        for scope in ("live", "old"):
+            for task in ("one", "two"):
+                self.hub.handoff(scope, task, "needle", task, pinned=scope == "old", sync=False)
+            self.hub.handoff(scope, "expired", "expired", "x",
+                             expires_at="2000-01-01T00:00:00Z", sync=False)
+            closed = self.hub.record(scope, "fact", "closed", "x", sync=False)
+            self.hub.set_archived(closed["mid"], True)
+        self.hub.update_project_prefs("old", archived=True)
+        self.start()
+        for query, total, first in (
+                ("", 2, "live"), ("query=%20", 2, "live"), ("query=needle", 4, "old"),
+                ("query=needle&include_archived_scopes=false", 2, "live"),
+                ("scope=old", 2, "old"), ("scope=old&include_archived_scopes=0", 0, None),
+                ("include_archived_scopes=true&status=active", 4, "old"),
+                ("status=archived", 1, "live"), ("status=archived&include_archived_scopes=1", 2, "old"),
+                ("include_expired=1", 3, "live"), ("include_expired=1&include_archived_scopes=1", 6, "old")):
+            with self.subTest(query=query):
+                page = self.api("/api/memories?limit=1" + ("&" + query if query else ""))
+                self.assertEqual(page["total_matched"], total)
+                self.assertEqual([r["scope"] for r in page["items"]], [first] if first else [])
+                if first:
+                    self.assertIs(page["items"][0]["scope_archived"], first == "old")
+        self.api("/api/memories?include_archived_scopes=yes", status=400)
+        self.assertEqual(self.hub.browse(include_archived=True)["total_matched"], 3)
+        state = self.hub.local_state
+        with patch.object(state, "project_snapshot", wraps=state.project_snapshot) as snapshot:
+            page = self.hub.browse(include_archived=True, include_archived_scopes=True, limit=1)
+            self.assertEqual(page["total_matched"], 6)
+            self.assertTrue(page["items"][0]["scope_archived"])
+            snapshot.assert_called_once()
+
     def test_cold_reads_and_preview_leave_no_files_or_writes(self):
         entry = self.hub.handoff("demo", "review", "冷审", "下一步", pinned=1, sync=False)
         self.hub.local_state.path.unlink()

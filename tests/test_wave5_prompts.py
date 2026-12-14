@@ -54,7 +54,8 @@ class StateTests(IsolatedCase):
 
     def test_invalid_on_disk_and_in_edits_preserves_state(self):
         valid = self.state.read()
-        cases = [dict(host_roots=v) for v in (None, [], {"bad": "x"}, {"CODEX": "x"},
+        cases = [dict(host_roots=v) for v in (None, [], {"baseline": "x"}, {"CODEX": "x"},
+                 {"com1": "x"}, {"a" * 49: "x"},
                  *({"codex": p} for p in (42, "", " ", "a\nb", "x\0", "a\u2028")))]
         cases += [dict(host_only_overrides=v) for v in (None, {}, "global_rules",
                   *([p] for p in (3, "", "rules", "skills/", "skills/a/b", "skills/.sys",
@@ -84,7 +85,7 @@ class StateTests(IsolatedCase):
         saved = self.state.read_readonly()
         self.assertCountEqual(saved["host_roots"], ["antigravity", "codex"])
         self.assertCountEqual(saved["host_only_overrides"], [f"skills/{i}" for i in range(2, 12)])
-        self.error("INVALID_ARGUMENT", self.state.edit_host_roots, lambda _: {"bad": "x"})
+        self.error("INVALID_ARGUMENT", self.state.edit_host_roots, lambda _: {"-bad": "x"})
         self.error("INVALID_ARGUMENT", self.state.edit_host_only_overrides, lambda _: ["skills/.."])
         self.assertEqual(self.state.read_readonly(), saved)
 
@@ -168,6 +169,19 @@ class PromptCase(IsolatedCase):
 
 
 class RootTests(IsolatedCase):
+    def test_host_id_boundaries_and_injected_layout(self):
+        for key in ("0", "2nd_agent", "a-" * 24, "com10", "baseline-2"):
+            self.assertEqual(p.validate_host_id(key), key)
+            self.assertEqual(p.resolve_host_layout(key), p.HostLayout(key, "AGENTS.md", None, "skills"))
+        for key in (None, 2, "", "_x", "-x", "A", "a.b", "a\n", "x" * 49, "baseline",
+                    "con", "prn", "aux", "nul", *(f"{prefix}{i}" for prefix in ("com", "lpt")
+                                                   for i in range(1, 10))):
+            with self.subTest(key=key):
+                self.error("INVALID_ARGUMENT", p.validate_host_id, key)
+        custom = p.HostLayout("2nd_agent", "MAIN.md", None, "tools")
+        self.assertEqual(p.resolve_host_layout("2nd_agent", layouts={"2nd_agent": custom}), custom)
+        self.error("INVALID_ARGUMENT", p.resolve_host_layout, "other", layouts={"other": custom})
+
     def test_set_remove_and_reject_overlaps_and_real_junction(self):
         host = self.root / "宿主"
         host.mkdir()
@@ -179,7 +193,7 @@ class RootTests(IsolatedCase):
         for path in (link, self.root, self.root / "不存在", "相对目录", self.root / "data",
                      self.root / "views", self.root / "integrations", link / ".." / "宿主"):
             self.error("INVALID_ARGUMENT", p.set_host_root, self.root, "codex", path)
-        self.error("INVALID_ARGUMENT", p.set_host_root, self.root, "unknown", host)
+        self.error("INVALID_ARGUMENT", p.set_host_root, self.root, "baseline", host)
         self.assertFalse(self.state.path.exists())
         p.set_host_root(self.root, "codex", host)
         self.assertEqual(p.get_prompt_roots(self.root)["host_roots"], {"codex": str(host)})
@@ -1247,6 +1261,57 @@ class RestoreTests(PortableCase):
         p.set_host_root(self.new, "antigravity", self.new / "甲")
         p.set_host_root(self.new, "codex", self.new / "乙")
 
+    def test_dynamic_host_scan_drift_and_portable_round_trip(self):
+        key = "2nd_agent"
+        third = self.root / "丙"
+        source = write(third / "AGENTS.md", rules("基线"))
+        skill = write(third / "skills/demo/SKILL.md", rules("工具"))
+        write(third / "rules/private.md", "未授权入口")
+        self.pair()
+        p.set_host_root(self.root, key, third)
+        self.assertEqual(self.state.read_readonly()["host_roots"][key], str(third))
+        report = p.check_prompts(self.root, export=False)
+        self.assertIn("global_rules", report["advanced"])
+        self.assertTrue(report["assets"]["skills/demo"]["hosts"][key]["has_main"])
+        write(source, rules("丙改动"))
+        watcher = PromptDriftWatcher()
+        self.assertIsNone(watcher.check_for_meta(self.root, agent="unbound"))
+        alert = watcher.check_for_meta(self.root, agent=key)
+        self.assertEqual(alert["host"], key)
+        self.assertIsNone(watcher.check_for_meta(self.root, agent=key))
+        self.assertEqual(p.evaluate_prompts(self.root)["assets"]["global_rules"]["source_host"], key)
+        bundle = portable.export_portable(self.root)["bundle_id"]
+        with zipfile.ZipFile(self.portable / f"{bundle}.zip") as archive:
+            self.assertEqual({n for n in archive.namelist() if n.startswith(key + "/")},
+                             {f"{key}/AGENTS.md", f"{key}/skills/demo/SKILL.md"})
+        self.configure()
+        brief = portable.build_restore_brief(self.new, bundle_id=bundle)
+        self.assertEqual(brief["unconfigured_hosts"], [key])
+        stage = Path(brief["staging_dir"]) / key
+        for path in (source, skill):
+            self.assertEqual((stage / path.relative_to(third)).read_bytes(), path.read_bytes())
+        write(source, rules("基线"))
+        self.assertEqual(p.check_prompts(self.root, export=False)["cleaned_seen"], 1)
+        p.remove_host_root(self.root, key)
+        self.assertNotIn(key, self.state.read_readonly()["host_roots"])
+
+    def test_portable_injected_layout_replaces_generic_entries(self):
+        third = self.root / "丙"
+        write(third / "AGENTS.md", "通用规则")
+        write(third / "MAIN.md", "自定义规则")
+        write(third / "tools/demo/SKILL.md", "自定义工具")
+        layouts = {"other": p.HostLayout("other", "MAIN.md", None, "tools")}
+        p.set_host_root(self.root, "other", third, layouts=layouts)
+        bundle = portable.export_portable(self.root, layouts=layouts)["bundle_id"]
+        self.configure()
+        self.error("INVALID_ARGUMENT", portable.build_restore_brief, self.new, bundle_id=bundle)
+        self.assertFalse(self.staging.exists())
+        brief = portable.build_restore_brief(self.new, bundle_id=bundle, layouts=layouts)
+        stage = Path(brief["staging_dir"]) / "other"
+        self.assertFalse((stage / "AGENTS.md").exists())
+        self.assertEqual((stage / "MAIN.md").read_text("utf-8"), "自定义规则")
+        self.assertEqual((stage / "tools/demo/SKILL.md").read_text("utf-8"), "自定义工具")
+
     def test_new_machine_explicit_opt_in_paths_conflicts_and_guardrails(self):
         before = snapshot(self.new)
         for fn in (portable.build_restore_brief, portable.list_portable_bundles):
@@ -1338,7 +1403,8 @@ class RestoreTests(PortableCase):
                "codex\\skills\\x\\good", "codex/skills/x/D:/file", "codex/skills/x/asset:stream",
                "codex/skills/x/NUL.txt", "codex/skills/x/dir. /out", "codex/skills/x/.env",
                "baseline/meta", "codex/skills/x/baseline/old", "codex/skills/x/LOCAL_STATE.JSON",
-               "other/AGENTS.md", "codex/config.toml", "codex/skills/x/file.key", link, "codex/agents.MD")
+               "baseline/AGENTS.md", "com9/AGENTS.md", "2nd_agent/rules/extra.md", "-other/AGENTS.md",
+               "other/config.toml", "codex/config.toml", "codex/skills/x/file.key", link, "codex/agents.MD")
         for name in bad:
             with self.subTest(member=name):
                 self.forge([("codex/AGENTS.md", b"ok"), (name, b"bad")])

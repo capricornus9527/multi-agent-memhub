@@ -47,13 +47,6 @@ function todayLabel() {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') + '（周' + wk + '）';
 }
 
-function daysSince(iso) {
-  if (!iso) return null;
-  const t = Date.parse(iso);
-  if (Number.isNaN(t)) return null;
-  return Math.max(0, Math.floor((Date.now() - t) / 86400000));
-}
-
 function fmtBytes(n) {
   if (typeof n !== 'number' || Number.isNaN(n)) return '—';
   if (n < 1024) return n + ' B';
@@ -139,6 +132,7 @@ const state = {
   allActive: [],
   globalItems: [],
   cmdScope: '',
+  topIds: [],
   preset: 'coding',
   packData: null,
   userCardData: null,
@@ -251,7 +245,7 @@ function builtinPrompts() {
       id: 'web_chat_harvest',
       category: '网页协同',
       title: '📥 把网页聊天结论转交桌面 AI 核实',
-      desc: '在 ChatGPT / Gemini 网页端聊完后，复制这段把关口令连同网页要点发给桌面 AI，核实去重后再沉淀，避免脏记忆入库。',
+      desc: '在网页端聊完后，复制这段把关口令连同网页要点发给桌面 AI，核实去重后再沉淀，避免脏记忆入库。',
       template:
         '今天是 {日期}。下面是我刚在网页端 AI 围绕「{项目}」聊出的一些要点或回复，请你作为本机把关人帮我处理（目录：{目录}）：\n' +
         '1. 先结合本机项目文档与 MemHub 已有记忆做交叉核实与去重，不要盲信网页端未核实的推论；\n' +
@@ -349,12 +343,8 @@ function getEffectivePrompts() {
 }
 
 function scopeHintsMap() {
-  const hints = {};
-  if (state.wakeupData && state.wakeupData.dir_hints) {
-    Object.keys(state.wakeupData.dir_hints).forEach(function (k) {
-      hints[k] = state.wakeupData.dir_hints[k];
-    });
-  }
+  const hints = Object.create(null);
+  state.overview.scopes.forEach(function (s) { hints[s.scope] = s.paths || []; });
   return hints;
 }
 
@@ -379,7 +369,13 @@ function buildProfileSummaryText() {
 
 async function resolvePromptText(promptObj) {
   const scopeName = state.cmdScope || 'global';
-  const dirs = scopeHintsMap()[scopeName] || [];
+  const dirs = scopeHintsMap()[state.cmdScope] || [];
+  const directory = dirs.length > 1 ? $('cmdPath').querySelector('select').value : dirs[0];
+  if (dirs.length > 1 && !directory && promptObj.template.includes('{目录}')) {
+    $('cmdPath').querySelector('select').focus();
+    showToast('请先在项目栏选择本次使用的目录');
+    return null;
+  }
   let desktopText = '（请先检查桌面目录）';
   if (promptObj.dynamicDesktop || promptObj.template.indexOf('{桌面清单}') !== -1) {
     try {
@@ -399,8 +395,8 @@ async function resolvePromptText(promptObj) {
   }
   return promptObj.template
     .replace(/\{日期\}/g, todayLabel())
-    .replace(/\{项目\}/g, scopeName)
-    .replace(/\{目录\}/g, dirs.length ? dirs.join(' / ') : '当前工作区目录')
+    .replace(/\{项目\}/g, () => scopeName)
+    .replace(/\{目录\}/g, () => directory || '当前工作区目录')
     .replace(/\{记忆摘要\}/g, buildMemorySummaryText(state.cmdScope))
     .replace(/\{画像摘要\}/g, buildProfileSummaryText())
     .replace(/\{桌面清单\}/g, desktopText);
@@ -408,7 +404,7 @@ async function resolvePromptText(promptObj) {
 
 function showPromptResult(title, text, tip) {
   openModal(title, function (box) {
-    box.appendChild(el('div', 'alert ok', tip || '✓ 已自动复制到剪贴板！请切到 Antigravity / Codex / ChatGPT 对话框直接 Ctrl+V 发送，AI 会按要求帮你完成。'));
+    box.appendChild(el('div', 'alert ok', tip || '✓ 已复制到剪贴板，切到任意 AI 对话框按 Ctrl+V 即可发送。'));
     box.appendChild(el('pre', 'code-box', text));
     $('modalSubmit').textContent = '再次复制并关闭';
     return async function () {
@@ -421,6 +417,7 @@ async function usePrompt(promptObj, options) {
   const opts = options || {};
   const trackUsage = opts.trackUsage !== false;
   const text = await resolvePromptText(promptObj);
+  if (text === null) return;
   const ok = await copyText(text, '✓ 已复制提示词，切到 AI 对话框 Ctrl+V 发送即可');
   showPromptResult('提示词已就绪 · ' + promptObj.title, text);
   if (ok && trackUsage) {
@@ -436,7 +433,7 @@ async function usePrompt(promptObj, options) {
 /* ==================== 导航与路由 ==================== */
 window.MemHubBridge = {
   getCsrf: () => state.overview.csrf_token,
-  getScopes: projectScopes,
+  getScopes: () => activeProjectScopes().map(s => Object.assign({}, s, {display_name: projectLabel(s)})),
   copyText,
   showToast
 };
@@ -510,6 +507,7 @@ async function refreshAll() {
     ]);
     if (id !== state.refreshId) return;
     state.overview = results[0];
+    state.topIds = projectOrder(activeProjectScopes(), state.topIds);
     state.uiPrefs = results[1];
     state.allActive = results[2].items || [];
     state.globalItems = state.allActive.filter(function (m) { return m.scope === 'global'; });
@@ -549,54 +547,159 @@ async function refreshAll() {
   }
 }
 
-function projectScopes() {
-  return (state.overview.scopes || []).filter(function (s) {
-    return s.scope !== 'global' && !s.scope.startsWith('domain:') && s.active_count > 0;
+function allProjectScopes() {
+  return state.overview.scopes.filter(s => s.scope !== 'global' && !s.scope.startsWith('domain:'));
+}
+
+function activeProjectScopes() {
+  return allProjectScopes().filter(s => !s.archived_at);
+}
+
+// 只在 overview 更新时根据真实版本活动排位，等时沿用原顺序。点击和翻阅均不写入顺序。
+function projectOrder(projects, previous) {
+  const ranks = new Map(previous.map((id, index) => [id, index + 1]));
+  const rank = s => ranks.get(s.scope) || Infinity;
+  const recent = s => s.actors && s.actors.length ? s.actors[0].last_active_at : '';
+  return projects.slice().sort(function (a, b) {
+    return Number(!!b.pinned) - Number(!!a.pinned) ||
+      (!a.pinned && recent(b).localeCompare(recent(a))) ||
+      rank(a) - rank(b) || a.scope.localeCompare(b.scope);
+  }).map(s => s.scope);
+}
+
+function topProjectScopes() {
+  const byId = new Map(activeProjectScopes().map(s => [s.scope, s]));
+  const ordered = state.topIds.map(id => byId.get(id)).filter(Boolean);
+  return ordered.filter(s => s.pinned).concat(ordered.filter(s => !s.pinned).slice(0, 6));
+}
+
+function projectDetail(s) {
+  const name = s.display_name || s.scope;
+  const same = state.overview.scopes.filter(p => (p.display_name || p.scope) === name);
+  if (same.length < 2) return '';
+  const suffix = p => p.paths && p.paths.length ? readablePath(p.paths[0]).split(/[\\/]/).slice(-2).join('/') :
+    (p.actors && p.actors.length ? fmtDate(p.actors[0].last_active_at) : '');
+  const detail = suffix(s);
+  return same.some(p => p.scope !== s.scope && suffix(p) === detail) ? s.scope : detail || '纯主题';
+}
+
+// 纯文本选项需独立可辨，项目行和顶栏则把消歧信息放进单独的标签。
+function projectLabel(s) {
+  return [s.display_name || s.scope, projectDetail(s)].filter(Boolean).join(' · ');
+}
+
+function appendProjectDetail(container, project) {
+  const detail = projectDetail(project);
+  if (detail) container.appendChild(el('span', 'project-detail', detail));
+}
+
+function scopeLabel(id) {
+  const item = state.overview.scopes.find(s => s.scope === id);
+  return item ? projectLabel(item) : id;
+}
+
+function selectCommandScope(id) {
+  state.cmdScope = id;
+  populateScopeControls();
+  renderDynamicBanner();
+  renderCommandStats();
+  renderPromptGrid();
+  loadContextPack();
+}
+
+function pathControl(scope, onSelect) {
+  const project = state.overview.scopes.find(s => s.scope === scope);
+  const paths = project && project.paths;
+  const control = el('div', 'row wrap gap-xs path-control');
+  if (!paths || !paths.length) return control;
+  control.onclick = e => e.stopPropagation();
+  const select = el('select', 'select-sm');
+  select.setAttribute('aria-label', '选择关联路径');
+  if (paths.length > 1) {
+    const empty = el('option', '', '选择关联目录');
+    empty.value = '';
+    select.appendChild(empty);
+    paths.forEach(function (path) {
+      const option = el('option', '', readablePath(path));
+      option.value = path;
+      select.appendChild(option);
+    });
+    control.appendChild(select);
+  }
+  const copy = btn('复制当前路径', async function () {
+    const path = paths.length === 1 ? paths[0] : select.value;
+    if (await copyText(readablePath(path), '路径已复制')) copy.textContent = '已复制路径';
+    else copy.textContent = '复制失败，请手动复制';
+    setTimeout(function () { copy.textContent = '复制当前路径'; }, 1800);
   });
+  copy.title = paths.map(readablePath).join('\n');
+  copy.disabled = paths.length > 1;
+  select.onchange = function () {
+    copy.disabled = !select.value;
+    if (onSelect) onSelect(select.value);
+  };
+  control.appendChild(copy);
+  return control;
+}
+
+function renderCommandPath() {
+  const scope = state.cmdScope;
+  const paths = (scopeHintsMap()[scope] || []).map(readablePath);
+  const box = $('cmdPath');
+  const target = $('airdropTargetDir');
+  const signature = JSON.stringify([scope, paths]);
+  if (box.dataset.binding === signature) return;
+  box.dataset.binding = signature;
+  const control = pathControl(scope, function (path) {
+    target.value = readablePath(path);
+    $('airdropSubmit').disabled = !path;
+    $('airdropResult').textContent = '';
+  });
+  box.replaceChildren(control);
+  const options = paths.map(p => el('option', '', p));
+  $('airdropPaths').replaceChildren.apply($('airdropPaths'), options);
+  target.value = paths.length === 1 ? paths[0] : '';
+  $('airdropSubmit').disabled = !target.value;
+  $('airdropResult').textContent = '';
 }
 
 function populateScopeControls() {
-  const allScopes = state.overview.scopes || [];
-  const scopes = allScopes.filter(function (s) { return s.active_count > 0 || s.scope === 'global'; });
-  const projects = projectScopes();
-
-  // 若当前选中作用域已无活跃记忆或已不存在则重置
-  const names = scopes.map(function (s) { return s.scope; });
+  const allScopes = state.overview.scopes;
+  const scopes = allScopes.filter(s => !s.archived_at);
+  const projects = activeProjectScopes();
+  const names = scopes.map(s => s.scope);
   if (state.cmdScope && names.indexOf(state.cmdScope) === -1) state.cmdScope = '';
-  // 默认若有活跃项目且未选过，自动聚焦到第一个有活跃交接的项目（否则全部）
-  if (!state.cmdScope && projects.length === 1) state.cmdScope = projects[0].scope;
 
-  // 首页项目胶囊
   const pills = $('cmdScopePills');
-  const nodes = [];
-  const allBtn = el('button', 'pill-btn', '全部项目');
-  allBtn.type = 'button';
-  allBtn.setAttribute('aria-pressed', state.cmdScope === '' ? 'true' : 'false');
-  allBtn.onclick = function () { state.cmdScope = ''; populateScopeControls(); renderDynamicBanner(); renderCommandStats(); renderPromptGrid(); loadContextPack(); };
-  nodes.push(allBtn);
-
-  projects.forEach(function (s) {
-    const b = el('button', 'pill-btn', (s.display_name || s.scope) + ' (' + s.active_count + ')');
-    b.type = 'button';
-    b.setAttribute('aria-pressed', state.cmdScope === s.scope ? 'true' : 'false');
-    b.onclick = function () { state.cmdScope = s.scope; populateScopeControls(); renderDynamicBanner(); renderCommandStats(); renderPromptGrid(); loadContextPack(); };
-    nodes.push(b);
+  const pill = function (id, label) {
+    const b = btn(label, function () { selectCommandScope(id); }, 'pill-btn');
+    b.setAttribute('aria-pressed', String(state.cmdScope === id));
+    return b;
+  };
+  const nodes = [pill('', '全部项目')];
+  topProjectScopes().forEach(function (s) {
+    const button = pill(s.scope, (s.pinned ? '★ ' : '') + (s.display_name || s.scope) + ' (' + s.active_count + ')');
+    appendProjectDetail(button, s);
+    nodes.push(button);
   });
   pills.replaceChildren.apply(pills, nodes);
+  renderCommandPath();
 
-  // 下拉选择框同步：memScope, feedbackScope, portfolioScope, qaScopeOptions
+  // 记忆浏览可进入历史项目，独立保留当前筛选。
   ['memScope', 'feedbackScope', 'portfolioScope'].forEach(function (selId) {
     const sel = $(selId);
     const prev = sel.value;
     const opts = [el('option', '', '全部项目')];
     opts[0].value = '';
-    scopes.forEach(function (s) {
-      const o = el('option', '', (s.scope === 'global' ? '全局习惯 (global)' : (s.display_name || s.scope)) + ' · ' + s.active_count);
+    const choices = selId === 'memScope' ? allScopes : scopes;
+    choices.forEach(function (s) {
+      const name = s.scope === 'global' ? '全局习惯 (global)' : projectLabel(s);
+      const o = el('option', '', name + (s.archived_at ? ' · 已归档' : ' · ' + s.active_count));
       o.value = s.scope;
       opts.push(o);
     });
     sel.replaceChildren.apply(sel, opts);
-    if (names.indexOf(prev) !== -1) sel.value = prev;
+    if (choices.some(s => s.scope === prev)) sel.value = prev;
   });
 
   // domain:* 领域工作流下拉
@@ -619,6 +722,7 @@ function populateScopeControls() {
   const dlOpts = ['global'].concat(names.filter(function (n) { return n !== 'global'; })).map(function (n) {
     const o = el('option');
     o.value = n;
+    o.label = scopeLabel(n);
     return o;
   });
   dl.replaceChildren.apply(dl, dlOpts);
@@ -652,7 +756,7 @@ function renderDynamicBanner() {
     box.className = 'banner welcome';
     const copy = el('div', 'banner-copy');
     copy.appendChild(el('strong', '', '🌱 欢迎使用 MemHub · 5 分钟让所有 AI 都认识你'));
-    copy.appendChild(el('span', '', '现在库里还是空的，不需要手写表单——点右侧按钮复制一段访谈提示词，发给 Antigravity、Codex 或 ChatGPT，让 AI 帮你自动整理第一批个人画像和项目记忆。'));
+    copy.appendChild(el('span', '', '现在库里还是空的，不需要手写表单——点右侧按钮复制一段访谈提示词，发给已接入的 AI，让 AI 帮你自动整理第一批个人画像和项目记忆。'));
     const actions = el('div', 'row wrap gap-xs');
     actions.appendChild(btn('📋 复制新手初始化提示词', function () { usePrompt(findP('init_interview'), { trackUsage: false }); }, 'btn primary'));
     actions.appendChild(btn('手动记一条', function () { openQuickAdd(); }, 'btn ghost'));
@@ -690,36 +794,20 @@ function renderDynamicBanner() {
     return;
   }
 
-  // 4. 选中项目超过 3 天未更新时提醒同步进展
-  const scopedItems = state.allActive.filter(function (m) { return !state.cmdScope || m.scope === state.cmdScope; });
-  let latestIso = null;
-  scopedItems.forEach(function (m) {
-    if (!latestIso || m.created_at > latestIso) latestIso = m.created_at;
-  });
-  const staleDays = daysSince(latestIso);
-  if (state.cmdScope && staleDays !== null && staleDays >= 3) {
-    const copy = el('div', 'banner-copy');
-    copy.appendChild(el('strong', '', '🕒 「' + state.cmdScope + '」已有 ' + staleDays + ' 天未更新进展'));
-    copy.appendChild(el('span', '', '点一下复制口令发给 AI，让它自动核对最新进度并同步回 MemHub。'));
-    box.replaceChildren(copy, btn('🔄 生成同步进展提示词', function () { usePrompt(findP('sync_project_progress'), { trackUsage: false }); }, 'btn primary sm'));
-    box.hidden = false;
-    return;
-  }
-
-  // 5. 默认温和展示今天状态与活跃交接快捷入口
+  // 4. 默认温和展示今天状态与活跃交接快捷入口
   const handoffs = (state.wakeupData && state.wakeupData.active_handoffs) || [];
   if (handoffs.length) {
     const h = handoffs[0];
     const copy = el('div', 'banner-copy');
-    copy.appendChild(el('strong', '', '📌 今天是 ' + todayLabel() + ' · 手头正在推进：[' + h.scope + '] ' + h.title));
+    copy.appendChild(el('strong', '', '📌 今天是 ' + todayLabel() + ' · 手头正在推进：[' + scopeLabel(h.scope) + '] ' + h.title));
     copy.appendChild(el('span', '', '点右侧一键切到该项目并进入「新窗口接手进度」模式，随时交给任意 AI 接着干。'));
-    box.replaceChildren(copy, btn('一键接力这个任务', function () {
+    box.replaceChildren(copy, pathControl(h.scope), btn('一键接力这个任务', function () {
       state.cmdScope = h.scope;
       selectPreset('quick_handoff');
       populateScopeControls();
       renderCommandStats();
       loadContextPack();
-      showToast('已切换到「' + h.scope + '」的接手模式，点下方按钮直接复制');
+      showToast('已切换到「' + scopeLabel(h.scope) + '」的接手模式，点下方按钮直接复制');
     }, 'btn primary sm'));
     box.hidden = false;
     return;
@@ -730,9 +818,10 @@ function renderDynamicBanner() {
 
 function renderCommandStats() {
   const scopeName = state.cmdScope;
-  $('statScopeName').textContent = scopeName || '全部项目';
-  const matching = state.allActive.filter(function (m) { return !scopeName || m.scope === scopeName; });
-  $('statScopeHint').textContent = matching.length + ' 条有效记忆' + (scopeName ? '' : '（共 ' + projectScopes().length + ' 个项目）');
+  $('statScopeName').textContent = scopeLabel(scopeName) || '全部项目';
+  const matching = state.overview.scopes.filter(s => !s.archived_at && (!scopeName || s.scope === scopeName));
+  const count = matching.reduce((sum, s) => sum + s.active_count, 0);
+  $('statScopeHint').textContent = count + ' 条有效记忆' + (scopeName ? '' : '（共 ' + activeProjectScopes().length + ' 个项目）');
 
   const rules = state.allActive.filter(function (m) {
     return m.pinned && (!scopeName || m.scope === scopeName || m.scope === 'global');
@@ -745,14 +834,15 @@ function renderCommandStats() {
     navigate('profile');
   };
 
-  const handoffs = state.allActive.filter(function (m) {
-    return m.kind === 'handoff' && (!scopeName || m.scope === scopeName);
-  });
-  $('statHandoffTitle').textContent = handoffs.length ? handoffs[0].title : '暂无进行中进度';
-  $('statHandoffHint').textContent = handoffs.length ? ('共 ' + handoffs.length + ' 项 · 点此用接手模式打包') : '干完阶段任务可让 AI 用 memory_handoff 记下断点';
-  $('statCardHandoff').classList.toggle('clickable', handoffs.length > 0);
-  $('statCardHandoff').onclick = handoffs.length ? function () {
-    if (!state.cmdScope) {
+  const handoffs = ((state.wakeupData && state.wakeupData.active_handoffs) || [])
+    .filter(m => !scopeName || m.scope === scopeName);
+  const handoffCount = matching.reduce((sum, s) => sum + s.active_handoff_count, 0);
+  $('handoffPath').replaceChildren(pathControl(handoffs.length ? handoffs[0].scope : scopeName));
+  $('statHandoffTitle').textContent = handoffs.length ? handoffs[0].title : handoffCount ? '未完交接' : '暂无进行中进度';
+  $('statHandoffHint').textContent = handoffCount ? ('共 ' + handoffCount + ' 项 · 点此用接手模式打包') : '干完阶段任务可让 AI 用 memory_handoff 记下断点';
+  $('statCardHandoff').classList.toggle('clickable', handoffCount > 0);
+  $('statCardHandoff').onclick = handoffCount ? function () {
+    if (!state.cmdScope && handoffs.length) {
       state.cmdScope = handoffs[0].scope;
       populateScopeControls();
       renderCommandStats();
@@ -1004,7 +1094,7 @@ function renderProfileCards() {
     },
     {
       icon: '🤖', title: '常用 AI 工具与分工', slot: 'profile.ai_stack', kind: 'fact', visibility: 'shareable',
-      hint: '记录你用过哪些 AI（Antigravity / Codex / ChatGPT 等）以及各自的协作分工。',
+      hint: '记录你用过哪些 AI以及各自的协作分工。',
       promptAsk: '请帮我更新 MemHub 中 global / profile.ai_stack（我常用的 AI 工具清单与各自的分工习惯）。'
     },
     {
@@ -1024,7 +1114,7 @@ function renderProfileCards() {
     },
     {
       icon: '💻', title: '本机环境与私有备注', slot: 'profile.environment', kind: 'fact', visibility: 'private', wide: true,
-      hint: '仅存本机（🔒 private），本机 Antigravity / Codex 可读，发给网页 AI 时会自动屏蔽。',
+      hint: '仅存本机（🔒 private），已接入的本机 AI 可读，发给网页 AI 时会自动屏蔽。',
       promptAsk: '请把对我本机环境有帮助的常用路径、解释器或本机工具习惯，以 visibility="private" 写入或更新到 MemHub 的 global / profile.environment。'
     }
   ];
@@ -1072,8 +1162,9 @@ function renderProfileCards() {
 
     if (d.showProjects) {
       const chipRow = el('div', 'row wrap gap-xs');
-      projectScopes().forEach(function (s) {
+      activeProjectScopes().forEach(function (s) {
         const b = el('button', 'pill-btn', (s.display_name || s.scope) + ' · ' + s.active_count + ' 条');
+        appendProjectDetail(b, s);
         b.type = 'button';
         b.onclick = function () {
           $('memScope').value = s.scope;
@@ -1130,7 +1221,7 @@ async function loadMemories() {
     const data = await api('/api/memories?' + params.toString());
     if (id !== state.memReqId) return;
     state.memItems = data.items || [];
-    $('memCount').textContent = '共找到 ' + data.total + ' 条记忆' + (data.items.length < data.total ? ('（当前显示前 ' + data.items.length + ' 条）') : '');
+    $('memCount').textContent = '共找到 ' + data.total_matched + ' 条记忆' + (data.items.length < data.total_matched ? ('（当前显示前 ' + data.items.length + ' 条）') : '');
     if (!state.memItems.length) {
       $('memSplit').hidden = true;
       $('memEmpty').hidden = false;
@@ -1163,7 +1254,7 @@ function renderMemoryList() {
     item.type = 'button';
     const meta = el('div', 'row wrap gap-xs');
     meta.appendChild(el('span', 'tag ' + (KIND_COLOR[m.kind] || ''), KIND_LABEL[m.kind] || m.kind));
-    meta.appendChild(el('span', 'tag', m.scope === 'global' ? '全局' : m.scope));
+    meta.appendChild(el('span', 'tag', m.scope === 'global' ? '全局' : scopeLabel(m.scope) + (m.scope_archived ? ' · 已归档项目' : '')));
     if (m.pinned) meta.appendChild(el('span', 'tag amber', '📌 置顶'));
     if (m.visibility === 'private') meta.appendChild(el('span', 'tag red', '🔒 仅本机'));
     if (m.archived_at) meta.appendChild(el('span', 'tag', '已归档'));
@@ -1257,7 +1348,8 @@ function renderMemoryDetail() {
   // 阅读模式
   const badges = el('div', 'row wrap gap-xs');
   badges.appendChild(el('span', 'tag ' + (KIND_COLOR[m.kind] || ''), KIND_LABEL[m.kind] || m.kind));
-  badges.appendChild(el('span', 'tag', m.scope === 'global' ? '全局' : m.scope));
+  badges.appendChild(el('span', 'tag', m.scope === 'global' ? '全局' : scopeLabel(m.scope) + (m.scope_archived ? ' · 已归档项目' : '')));
+  if (m.kind === 'handoff') badges.appendChild(pathControl(m.scope));
   if (m.pinned) badges.appendChild(el('span', 'tag amber', '📌 必守规矩'));
   badges.appendChild(el('span', 'tag ' + (m.visibility === 'private' ? 'red' : 'green'), m.visibility === 'private' ? '🔒 仅本机可见' : '🌐 可发给网页 AI'));
   if (m.archived_at) badges.appendChild(el('span', 'tag', '已归档'));
@@ -1374,6 +1466,7 @@ function openQuickAdd(preset) {
 
 function updateQaSlotHint() {
   const k = $('qaKind').value;
+  $('qaPath').replaceChildren(pathControl(k === 'handoff' ? $('qaScope').value.trim() : ''));
   const needSlot = k === 'decision' || k === 'preference' || k === 'handoff';
   $('qaSlot').required = needSlot && !qaEditItem;
   if (k === 'handoff') $('qaSlot').placeholder = '填写简短任务代号（如：proposal-review）';
@@ -1381,6 +1474,7 @@ function updateQaSlotHint() {
   else $('qaSlot').placeholder = '选填（留空即可）';
 }
 
+$('qaScope').oninput = updateQaSlotHint;
 $('qaKind').onchange = updateQaSlotHint;
 
 $('quickAddForm').onsubmit = async function (e) {
@@ -1810,7 +1904,9 @@ function renderInboxRows(items) {
     const o2 = el('option', '', '重名时跳过'); o2.value = 'skip';
     conflictSel.appendChild(o1);
     conflictSel.appendChild(o2);
-    ctrl.appendChild(dst);
+    const picker = btn('选择文件夹…');
+    bindPicker(picker, dst, '选择整理目标目录');
+    ctrl.append(dst, picker);
     ctrl.appendChild(conflictSel);
     card.appendChild(ctrl);
     return card;
@@ -2154,6 +2250,715 @@ async function loadMdConflicts() {
   }
 }
 
+/* ==================== 项目管理 ==================== */
+const manager = {
+  statusId: 0, statuses: new Map(), busy: false, scan: null, paths: new Map(), tab: 'projectList'
+};
+
+function readablePath(path) {
+  return manager.paths.get(path) || path;
+}
+
+const projectTabs = [
+  ['activeTab', 'projectList', '点击项目即可选用。名称随记忆库同步，置顶、目录和归档仅在本机生效。'],
+  ['scanTab', 'organizer', '仅扫描第一层，每个目录最多 500 项。选择后自动保存常用目录。'],
+  ['archiveTab', 'archivedList', '点击项目翻阅历史记忆。恢复使用时可选择收起旧交接。']
+];
+
+function switchProjectTab(panel) {
+  manager.tab = panel;
+  projectTabs.forEach(function (entry) {
+    const active = panel === entry[1];
+    const tab = $(entry[0]);
+    tab.setAttribute('aria-selected', String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(entry[1]).hidden = !active;
+    if (active) $('projectHint').textContent = entry[2];
+  });
+  $('projectSearch').disabled = panel === 'organizer';
+  $('projectsDialog').scrollTop = 0;
+  if (panel === 'organizer' && !manager.scan) return projectTask(() => scanProjects());
+}
+
+projectTabs.forEach(function (entry, index) {
+  const tab = $(entry[0]);
+  tab.onclick = () => switchProjectTab(entry[1]);
+  tab.onkeydown = function (event) {
+    const count = projectTabs.length;
+    const next = {ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count,
+      Home: 0, End: count - 1}[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    $(projectTabs[next][0]).focus();
+    switchProjectTab(projectTabs[next][1]);
+  };
+});
+
+function actorLine(actors) {
+  return (actors || []).map(function (a) {
+    return (a.kind === 'human' ? '人工记录' : a.actor) + ' · ' + fmtDate(a.last_active_at);
+  }).join('　');
+}
+
+function matchingStatus(project, row) {
+  return row && row.scope === project.scope && row.paths.length === project.paths.length &&
+    row.paths.every(p => project.paths.indexOf(p.path) !== -1);
+}
+
+async function probeProjects() {
+  const id = ++manager.statusId;
+  manager.statuses.clear();
+  renderProjects();
+  try {
+    const data = await api('/api/projects/status', {});
+    if (id !== manager.statusId || !$('projectsDialog').open) return;
+    const projects = new Map(allProjectScopes().map(s => [s.scope, s]));
+    data.scopes.forEach(function (row) {
+      const s = projects.get(row.scope);
+      if (s && matchingStatus(s, row)) {
+        manager.statuses.set(row.scope, row);
+        row.paths.forEach(p => manager.paths.set(p.path, p.display_path || p.path));
+      }
+    });
+    renderProjects();
+  } catch (err) {
+    if (id === manager.statusId && $('projectsDialog').open) {
+      $('projectList').prepend(el('p', 'hint', '暂时无法核对目录，仍可翻阅记忆。'));
+    }
+  }
+}
+
+function renderProjects() {
+  const query = $('projectSearch').value.trim().toLowerCase();
+  const groups = [[], []];
+  const projects = allProjectScopes();
+  const active = projects.filter(s => !s.archived_at);
+  $('activeCount').textContent = active.length;
+  $('archiveCount').textContent = projects.length - active.length;
+  const byScope = new Map(projects.map(s => [s.scope, s]));
+  projectOrder(projects, state.topIds).map(scope => byScope.get(scope)).forEach(function (s) {
+    const names = [s.display_name, s.scope, s.origin_dir_name].concat(s.paths.map(p => p.split(/[\\/]/).pop()));
+    if (!names.some(n => n && n.toLowerCase().includes(query))) return;
+    const row = manager.statuses.get(s.scope);
+    groups[s.archived_at ? 1 : 0].push(projectCard(s, matchingStatus(s, row) ? row : null));
+  });
+  ['projectList', 'archivedList'].forEach(function (id, index) {
+    const list = $(id);
+    list.replaceChildren.apply(list, groups[index]);
+    if (!groups[index].length) list.appendChild(el('p', 'project-empty hint',
+      query ? '没有匹配的项目' : index ? '暂无归档项目' : '暂无项目，点击「添加项目」或从本机扫描。'));
+  });
+}
+
+function browseProject(scope) {
+  $('projectsDialog').close();
+  $('memScope').value = scope;
+  ['memQuery', 'memKind', 'memActor'].forEach(id => { $(id).value = ''; });
+  $('memStatus').value = 'with_expired';
+  state.editingMid = null;
+  navigate('profile');
+  $('memScope').scrollIntoView({block: 'center'});
+}
+
+function confirmProjectAction(title, message, submit) {
+  openModal(title, function (box) {
+    box.appendChild(el('p', 'project-location', message));
+    $('modalSubmit').textContent = title;
+    return submit;
+  });
+}
+
+function projectCard(s, status) {
+  const card = el('article', 'project-row');
+  const head = el('div', 'project-head');
+  const label = s.display_name || s.scope;
+  const select = function () {
+    if (manager.busy) return;
+    if (s.archived_at) return browseProject(s.scope);
+    $('projectsDialog').close();
+    selectCommandScope(s.scope);
+  };
+  card.onclick = function (event) {
+    if (!event.target.closest('button, details') && !window.getSelection().toString()) select();
+  };
+  if (!s.archived_at) {
+    const pin = btn(s.pinned ? '★' : '☆',
+      () => changeProject(s, {pinned: !s.pinned}, s.pinned ? '已取消置顶' : '已置顶'), 'project-pin');
+    pin.title = s.pinned ? '取消置顶' : '置顶';
+    pin.setAttribute('aria-label', pin.title);
+    pin.setAttribute('aria-pressed', String(!!s.pinned));
+    head.appendChild(pin);
+  }
+  const title = btn(label, select, 'project-name');
+  title.title = s.archived_at ? '翻阅历史记忆' : '切换到此项目';
+  head.appendChild(title);
+  appendProjectDetail(head, s);
+  const actors = (status ? status.actors : s.actors) || [];
+  const stats = el('small', 'project-stats', (s.count || 0) + ' 条记忆 · ' +
+    (s.active_handoff_count || 0) + ' 项交接');
+  if (actors.length) {
+    const recent = actors.slice(0, 2).map(a =>
+      (a.kind === 'human' ? '人工记录' : a.actor) + ' · ' + fmtDate(a.last_active_at).slice(5));
+    stats.appendChild(el('span', '', recent.join('　') + (actors.length > 2 ? ' +' + (actors.length - 2) : '')));
+    stats.title = actorLine(actors);
+  }
+  head.appendChild(stats);
+  const menu = el('details', 'project-menu');
+  const more = el('summary', '', '⋯');
+  more.setAttribute('aria-label', label + ' 的更多操作');
+  const actions = el('div', 'project-actions');
+  menu.append(more, actions);
+  menu.ontoggle = function () {
+    if (menu.open) actions.scrollIntoView({block: 'nearest'});
+  };
+  const archive = () => changeProject(s, {archive: true}, '已归档，未完交接原样保留');
+  const bind = () => editProject(s, '');
+  const copy = path => btn('复制路径', async function () {
+    const ok = await copyText(readablePath(path), '路径已复制');
+    this.textContent = ok ? '已复制' : '复制失败';
+    setTimeout(() => { this.textContent = '复制路径'; }, 1600);
+  }, 'project-link');
+  if (s.archived_at) head.appendChild(btn('恢复使用', () => chooseHandoffs(s), 'project-link'));
+  else if (s.paths.length === 1) head.appendChild(copy(s.paths[0]));
+  head.appendChild(menu);
+  card.appendChild(head);
+  actions.append(btn('翻阅历史', () => browseProject(s.scope)), btn('改显示名', () => editProject(s)),
+    btn('关联文件夹', bind));
+  if (!s.paths.length) {
+    const line = el('div', 'project-path');
+    line.append(el('span', '', '纯主题项目'), btn('关联文件夹', bind, 'project-link'));
+    card.appendChild(line);
+  }
+  s.paths.forEach(function (path) {
+    const info = status && status.paths.find(p => p.path === path);
+    const display = (info && info.display_path) || readablePath(path);
+    const line = el('div', 'project-path');
+    const name = el('span', 'path-text', display);
+    name.title = display;
+    line.appendChild(name);
+    if (s.paths.length > 1 || s.archived_at) line.appendChild(copy(path));
+    const relocate = () => editProject(s, path);
+    if (info && info.status === 'missing') {
+      line.append(el('span', '', '暂未连接（可能离线或已移动）'), btn('重新定位', relocate, 'project-link'));
+      if (!s.archived_at) line.appendChild(btn('直接归档', archive, 'project-link'));
+    }
+    card.appendChild(line);
+    const group = el('div', 'project-path-actions');
+    if (s.paths.length > 1) group.appendChild(el('small', 'hint', display));
+    group.append(btn('重新定位', relocate), btn('解绑', function () {
+      confirmProjectAction('解除关联', '仅解除此目录的关联，保留文件和记忆。' + display,
+        () => updateProject(s, {old_path: path, unbind: true}, '已解除关联'));
+    }));
+    actions.appendChild(group);
+  });
+  if (!s.archived_at) actions.appendChild(btn('归档', archive));
+  if (s.can_remove === true) actions.appendChild(btn('移出清单', function () {
+    confirmProjectAction('移出清单', '移出空项目「' + label + '」？保留硬盘文件、圆桌历史和目录推荐。', async function () {
+      const data = await api('/api/projects/remove', {scope: s.scope});
+      feedback(data.status === 'ok' ? '已移出清单' : data.status === 'skipped' ?
+        '项目状态已变化，已跳过' : '已移出记录，本机目录状态待核对');
+      await refreshProjects();
+    });
+  }));
+  return card;
+}
+
+$('projectsDialog').onclick = function (event) {
+  const keep = event.target.closest('.project-menu summary');
+  this.querySelectorAll('.project-menu[open]').forEach(function (menu) {
+    if (!keep || !menu.contains(keep)) menu.open = false;
+  });
+};
+$('projectsDialog').oncancel = function (event) {
+  const menu = this.querySelector('.project-menu[open]');
+  if (menu) {
+    event.preventDefault();
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  }
+};
+
+// 写操作串行执行。弹窗内显示一次结果，关闭后不再回放。
+function feedback(message) {
+  const box = $('projectFeedback');
+  box.replaceChildren(el('strong', '', message));
+  box.scrollIntoView({block: 'nearest'});
+  return box;
+}
+
+async function projectTask(task) {
+  if (manager.busy) return;
+  manager.busy = true;
+  const dialog = $('projectsDialog');
+  dialog.setAttribute('aria-busy', 'true');
+  try {
+    await task();
+  } catch (err) {
+    feedback(err.message);
+  } finally {
+    manager.busy = false;
+    dialog.removeAttribute('aria-busy');
+  }
+}
+
+async function refreshProjects() {
+  ++manager.statusId;
+  await refreshAll();
+  if (!$('projectsDialog').open) return;
+  probeProjects();
+  if (manager.scan) {
+    manager.scan = null;
+    $('scanCount').hidden = true;
+    if (manager.tab === 'organizer') {
+      try { await scanProjects(); }
+      catch (err) { $('scanResults').replaceChildren(el('p', 'hint', err.message)); }
+    }
+  }
+}
+
+async function pickDirectory(title, initial) {
+  const options = {title: title};
+  if (initial && !/^https?:/i.test(initial)) options.initial_dir = initial;
+  const result = await api('/api/pick-directory', options);
+  if (result.cancelled) return null;
+  manager.paths.set(result.normalized_path, result.path);
+  return result.path;
+}
+
+function bindPicker(button, input, title, selected, initial, errorBox) {
+  button.onclick = async function () {
+    if (button.disabled) return;
+    button.disabled = true;
+    if (errorBox === $('modalError')) errorBox.hidden = true;
+    else if (errorBox) errorBox.textContent = '';
+    try {
+      const path = await pickDirectory(title, input.value.trim() || initial);
+      if (!path || input.isConnected === false) return;
+      input.value = path;
+      if (selected) selected(path);
+    } catch (err) {
+      if (input.isConnected === false) return;
+      if (!errorBox) return showToast(err.message);
+      errorBox.textContent = err.message;
+      errorBox.hidden = false;
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+
+function modalDirectory(box, label, value, required, title, selected, initial) {
+  const row = el('div', 'directory-field');
+  const wrap = el('label', '', label);
+  const input = el('input', 'input');
+  input.value = value;
+  input.required = required;
+  wrap.appendChild(input);
+  const picker = btn('选择文件夹…');
+  bindPicker(picker, input, title, selected, initial, $('modalError'));
+  row.append(wrap, picker);
+  box.appendChild(row);
+  return input;
+}
+
+bindPicker($('sourcePick'), $('srcLocation'), '选择资料目录', null, '', $('srcStatus'));
+bindPicker($('airdropPick'), $('airdropTargetDir'), '选择项目目录', () => $('airdropTargetDir').oninput());
+
+function editProject(project, oldPath) {
+  const binding = oldPath !== undefined;
+  const title = !project ? '添加项目' : binding ? (oldPath ? '重新定位' : '关联文件夹') : '修改显示名称';
+  openModal(title, function (box) {
+    function field(label, value, required) {
+      const wrap = el('label', '', label);
+      const input = el('input', 'input');
+      input.required = required;
+      input.value = value;
+      wrap.appendChild(input);
+      box.appendChild(wrap);
+      return input;
+    }
+    if (project) {
+      const heading = el('strong', '', project.display_name || project.scope);
+      appendProjectDetail(heading, project);
+      box.appendChild(heading);
+    }
+    if (project && !binding) box.appendChild(el('p', 'hint', '仅修改在 MemHub 中的称呼，不动硬盘目录'));
+    if (oldPath) box.appendChild(el('p', 'hint project-location', '原位置 · ' + readablePath(oldPath)));
+    const name = !binding && field('显示名称', project ? project.display_name || project.scope : '', true);
+    const path = (!project || binding) && modalDirectory(box,
+      binding ? '新位置（绝对路径）' : '关联文件夹（选填绝对路径）', '', binding, title, function (value) {
+        if (!project && !name.value.trim()) name.value = value.split(/[\\/]/).pop();
+      }, readablePath(oldPath));
+    return async function () {
+      if (!project) {
+        const body = {display_name: name.value.trim()};
+        if (path.value.trim()) body.workspace_path = path.value.trim();
+        const data = await api('/api/projects', body);
+        feedback(data.status === 'pending' ? '项目已创建，文件夹待重新关联' : '已添加项目');
+        $('projectSearch').value = '';
+        switchProjectTab('projectList');
+        await refreshProjects();
+      } else {
+        const body = binding ? {new_path: path.value.trim()} : {display_name: name.value.trim()};
+        if (oldPath) body.old_path = oldPath;
+        await updateProject(project, body, binding ? '已更新关联目录' : '已修改显示名称');
+      }
+    };
+  });
+}
+
+function changeProject(project, body, message) {
+  return projectTask(() => updateProject(project, body, message));
+}
+
+async function updateProject(project, body, message) {
+  const data = await api('/api/projects/update', Object.assign({scope: project.scope}, body));
+  const box = feedback(data.status === 'skipped' ? '项目状态已变化，已跳过' : message);
+  if (data.status === 'ok' && (body.archive || (body.old_path && body.new_path))) {
+    showReceipt(box, [data], body.archive ? [data] : []);
+  }
+  await refreshProjects();
+}
+
+function showReceipt(box, projects, archives) {
+  if (!projects.length) return;
+  const details = el('details');
+  details.appendChild(el('summary', '', '善后回执 · ' + projects.length + ' 个项目'));
+  projects.forEach(function (p) {
+    const row = el('div', 'stack-sm project-location mt-sm');
+    row.append(el('strong', '', '原名称 · ' + p.former_name),
+      el('div', '', '原位置 · ' + (p.old_paths.map(readablePath).join('、') || '未关联')),
+      el('div', '', '现位置 · ' + (p.new_paths.map(readablePath).join('、') || '未关联')));
+    if (p.actors.length) row.appendChild(el('small', '', actorLine(p.actors)));
+    details.appendChild(row);
+  });
+  box.appendChild(details);
+  if (archives.length) box.appendChild(btn('撤销归档', () => projectTask(async function () {
+    let restored = 0;
+    for (const item of archives) {
+      const data = await api('/api/projects/update', {
+        scope: item.scope, undo_archive: true, expected_archived_at: item.archived_at
+      });
+      if (data.status === 'ok') restored++;
+    }
+    feedback('已撤销归档 ' + restored + ' 项，跳过 ' + (archives.length - restored) + ' 项。目录位置保持不变。');
+    await refreshProjects();
+  })));
+}
+
+function chooseHandoffs(project) {
+  const scope = project.scope;
+  const id = manager.statusId;
+  return projectTask(async function () {
+    const data = await api('/api/projects/status', {scope: scope});
+    if (id !== manager.statusId || !$('projectsDialog').open) return;
+    const row = data.scopes.find(s => s.scope === scope);
+    const current = allProjectScopes().find(s => s.scope === scope);
+    if (!current || current.archived_at !== project.archived_at || !matchingStatus(current, row)) {
+      throw new Error('项目状态已变化，请刷新后重试');
+    }
+    openModal('恢复使用 · ' + projectLabel(project), function (box) {
+      box.appendChild(el('p', 'hint', '不勾选的交接将继续推进。勾选要收起的旧交接，收起结果会随记忆库同步。'));
+      const choices = data.active_handoffs.map(function (h) {
+        const label = el('label', 'project-check');
+        const check = el('input');
+        check.type = 'checkbox';
+        label.append(check, el('span', '', h.title + ' · ' + h.slot + ' · ' + fmtDate(h.created_at)));
+        box.appendChild(label);
+        return {check: check, handoff: h};
+      });
+      if (!choices.length) box.appendChild(el('span', '', '没有未完交接'));
+      $('modalSubmit').textContent = '恢复使用';
+      return function () {
+        const selected = choices.filter(c => c.check.checked).map(c => ({
+          mid: c.handoff.mid, expected_vuid: c.handoff.vuid
+        }));
+        return restoreProject(scope, project.archived_at, selected);
+      };
+    });
+  });
+}
+
+async function restoreProject(scope, stamp, selected) {
+  const body = {scope: scope, restore: true, expected_archived_at: stamp};
+  if (selected) body.archive_handoffs = selected;
+  const data = await api('/api/projects/update', body);
+  const pending = data.status === 'pending';
+  const message = pending ? '本机项目尚未解档' : data.status === 'skipped' ? '归档状态已变化，已跳过' : '已恢复使用';
+  const box = feedback(message + (selected ? ' · 收起 ' + data.archived_handoffs.length +
+    ' 项交接，跳过 ' + data.skipped_handoffs.length + ' 项' : ''));
+  if (data.sync_status === 'pending') box.appendChild(el('small', '', 'Markdown 目录待刷新'));
+  if (pending) box.appendChild(btn('仅重试本机解档', () => projectTask(() => restoreProject(scope, stamp))));
+  await refreshProjects();
+}
+
+/* ==================== 第一层目录整理 ==================== */
+function projectBatches(action, items) {
+  const removing = action === 'remove';
+  const make = list => removing ? {receipts: list} : {action: action, items: list};
+  const encoder = new TextEncoder();
+  const size = value => encoder.encode(JSON.stringify(value)).length;
+  const empty = size(make([]));
+  const limit = 48 * 1024;
+  const batches = [];
+  let batch = [], bytes = empty;
+  items.forEach(function (item) {
+    const length = size(item);
+    if (length + empty > limit) throw new Error('单项目路径或凭证过长，请缩短后重试');
+    if (batch.length && bytes + 1 + length > limit) {
+      batches.push(make(batch));
+      batch = [];
+      bytes = empty;
+    }
+    bytes += length + (batch.length ? 1 : 0);
+    batch.push(item);
+  });
+  if (batch.length) batches.push(make(batch));
+  return batches;
+}
+
+async function submitBatches(action, items) {
+  const url = action === 'remove' ? '/api/projects/remove' : '/api/projects/organize';
+  const projects = new Map();
+  const results = [];
+  let error = '';
+  for (const batch of projectBatches(action, items)) {
+    try {
+      const data = await api(url, batch);
+      data.results.forEach(r => results.push(r));
+      if (data.receipt) data.receipt.projects.forEach(function (p) {
+        // 同一项目可能跨批移动多个目录，保留首次旧位置与最终新位置。
+        const first = projects.get(p.scope);
+        if (first) first.new_paths = p.new_paths;
+        else projects.set(p.scope, p);
+      });
+    } catch (err) {
+      error = err.message;
+      break; // 不自动重放状态未知的写请求，保留前面各批的结果和凭证
+    }
+  }
+  return {results: results, projects: Array.from(projects.values()), error: error};
+}
+
+async function organizeProjects(action, items) {
+  if (!items.length) throw new Error('请先勾选要处理的目录');
+  const adding = action === 'batch_add';
+  const removing = action === 'remove';
+  const archived = new Set(allProjectScopes().filter(s => s.archived_at).map(s => s.scope));
+  const data = await submitBatches(action, items);
+  const completed = data.results.filter(r => r.status === 'ok' || r.status === 'removed').length;
+  const pending = data.results.filter(r => r.status === 'pending').length;
+  const skipped = data.results.length - completed - pending;
+  const title = removing ? '撤销添加' : adding ? '添加项目' : action === 'link_existing' ?
+    '关联已有项目' : action === 'rebind_only' ? '更新位置' : '更新位置并归档';
+  const box = feedback(title + ' · 完成 ' + completed + ' 项，跳过 ' + skipped + ' 项，待处理 ' + pending + ' 项');
+  if (data.error) box.appendChild(el('span', '', (items.length - data.results.length) + ' 项未确认，请重新核对。' + data.error));
+  if (pending || skipped) {
+    const details = el('details');
+    details.appendChild(el('summary', '', '查看未完成项'));
+    data.results.forEach(function (r) {
+      if (r.status === 'ok' || r.status === 'removed') return;
+      const reason = r.status === 'pending' ?
+        (adding ? '已创建，请重新关联目录' : removing ? '已移出记录，请核对本机目录' : '位置已更新，请单独归档') :
+        '已跳过，项目或目录可能已变化';
+      details.appendChild(el('p', 'hint', (readablePath(r.path) || r.scope) + ' · ' + reason + (r.message ? ' · ' + r.message : '')));
+    });
+    box.appendChild(details);
+  }
+  const receipts = adding ? data.results.filter(r => r.receipt).map(r => r.receipt) :
+    removing && data.error ? items.slice(data.results.length) : [];
+  if (receipts.length) box.appendChild(btn(removing ? '重试撤销未确认项' : '撤销本次添加',
+    () => projectTask(() => organizeProjects('remove', receipts))));
+  const undo = new Map();
+  data.results.forEach(function (r) {
+    if (r.status === 'ok' && r.archived_at && !archived.has(r.scope)) undo.set(r.scope, r);
+  });
+  showReceipt(box, data.projects, Array.from(undo.values()));
+  await refreshProjects();
+}
+
+function scanRoots() {
+  return manager.scan.roots.map(r => r.path);
+}
+
+async function scanProjects(roots) {
+  if (roots) {
+    await api('/api/projects/organize', {action: 'save_scan_roots', scan_roots: roots});
+  }
+  const data = await api('/api/projects/scan-dirs', {});
+  manager.scan = data;
+  data.roots.concat(data.link_candidates, data.moved_candidates, data.untracked_dirs).forEach(function (row) {
+    manager.paths.set(row.path, row.display_path || row.path);
+  });
+  data.ignored_dirs.forEach(path => manager.paths.set(path, (data.ignored_display_paths || {})[path] || path));
+  renderScan(data);
+}
+
+async function addScanRoot(path) {
+  if (!path || !$('projectsDialog').open) return;
+  if (!manager.scan) await scanProjects();
+  await scanProjects(scanRoots().concat(path));
+  $('scanRootInput').value = '';
+  $('manualRoot').hidden = true;
+  $('manualToggle').setAttribute('aria-expanded', 'false');
+}
+
+function toggleRecommendation(path, ignore) {
+  return projectTask(async function () {
+    await api('/api/projects/organize', {action: ignore ? 'ignore_dir' : 'unignore_dir', path: path});
+    await scanProjects();
+    feedback(ignore ? '已停止推荐该目录，仍可手动添加。' : '已恢复推荐');
+  });
+}
+
+function renderScan(data) {
+  const chips = $('scanRoots');
+  chips.replaceChildren();
+  const box = $('scanResults');
+  box.replaceChildren();
+  data.roots.forEach(function (root) {
+    const chip = el('span', 'scan-chip');
+    const remove = btn('×', () => projectTask(() => scanProjects(scanRoots().filter(p => p !== root.path))),
+      'project-link');
+    remove.setAttribute('aria-label', '移除扫描目录 ' + readablePath(root.path));
+    chip.append(el('span', '', readablePath(root.path)), remove);
+    chips.appendChild(chip);
+    if (root.truncated || root.status === 'missing') {
+      box.appendChild(el('p', 'hint', readablePath(root.path) +
+        (root.truncated ? ' · 仅扫描前 500 项' : ' · 暂不可访问，已跳过')));
+    }
+  });
+
+  const links = [], moves = [], adds = [];
+  const movePaths = new Set(data.moved_candidates.map(r => r.path));
+  const count = new Set(data.link_candidates.concat(data.moved_candidates, data.untracked_dirs).map(r => r.path)).size;
+  $('scanCount').textContent = count;
+  $('scanCount').hidden = false;
+  if (!count) box.appendChild(el('p', 'project-empty hint', data.roots.length ?
+    '本次没有发现待整理的目录。' : '选择常用根目录，查找可以关联、更新位置或添加的文件夹。'));
+
+  function section(title) {
+    const group = el('section', 'scan-group');
+    const head = el('div', 'row wrap between');
+    const actions = el('div', 'row wrap gap-xs');
+    head.append(el('h3', '', title), actions);
+    group.appendChild(head);
+    box.appendChild(group);
+    return {list: group, actions: actions};
+  }
+  function choice(group, list, item, title, path) {
+    const row = el('div', 'scan-item');
+    const label = el('label', 'project-check');
+    const check = el('input');
+    check.type = 'checkbox';
+    const text = el('span');
+    text.append(el('strong', '', title), el('small', 'hint', path));
+    label.append(check, text);
+    row.appendChild(label);
+    group.list.appendChild(row);
+    list.push({check: check, item: item});
+    check.onchange = function () {
+      if (check.checked && item.new_path) links.concat(moves).forEach(function (other) {
+        const sameOld = item.old_path && item.old_path === other.item.old_path && item.scope === other.item.scope;
+        if (check !== other.check && (item.new_path === other.item.new_path || sameOld)) other.check.checked = false;
+      });
+      syncButtons();
+    };
+    return {check: check, row: row};
+  }
+  const selected = list => list.filter(c => c.check.checked).map(c => c.item);
+  const apply = (action, list) => projectTask(() => organizeProjects(action, selected(list)));
+  const link = btn('关联所选项目', () => apply('link_existing', links), 'btn primary sm');
+  const move = btn('仅更新位置', () => apply('rebind_only', moves));
+  const archive = btn('更新位置并归档', () => apply('rebind_and_archive', moves));
+  const add = btn('', () => apply('batch_add', adds), 'btn primary sm');
+  function syncButtons() {
+    link.disabled = !selected(links).length;
+    move.disabled = archive.disabled = !selected(moves).length;
+    const total = selected(adds).length;
+    add.disabled = !total;
+    add.textContent = '添加所选（' + total + '）';
+  }
+  if (data.link_candidates.length) {
+    const group = section('直接关联到已有项目');
+    group.actions.appendChild(link);
+    data.link_candidates.forEach(function (row) {
+      row.matches.forEach(function (m) {
+        const label = m.display_name + (row.ambiguous ? ' · ' + m.scope : '');
+        const entry = choice(group, links, {scope: m.scope, new_path: row.path},
+          '关联到已有项目：' + label + '（' + m.memory_count + ' 条记忆，未关联文件夹）', row.display_path);
+        entry.check.checked = !row.ambiguous && !movePaths.has(row.path);
+      });
+    });
+  }
+  if (data.moved_candidates.length) {
+    const group = section('可能已搬家的项目');
+    group.actions.append(move, archive);
+    data.moved_candidates.forEach(function (row) {
+      row.candidates.forEach(function (c) {
+        choice(group, moves, {scope: c.scope, old_path: c.old_path, new_path: row.path},
+          scopeLabel(c.scope), readablePath(c.old_path) + ' → ' + row.display_path);
+      });
+    });
+  }
+  if (data.untracked_dirs.length) {
+    const group = section('尚未收录的新文件夹');
+    group.actions.appendChild(add);
+    data.untracked_dirs.forEach(function (row) {
+      const entry = choice(group, adds, {workspace_path: row.path, display_name: row.name}, row.name, row.display_path);
+      entry.row.appendChild(btn('不再推荐', () => toggleRecommendation(row.path, true), 'project-link'));
+    });
+  }
+  syncButtons();
+  if (data.ignored_dirs.length) {
+    const ignored = el('details');
+    ignored.appendChild(el('summary', '', '不再推荐的文件夹（' + data.ignored_dirs.length + '）'));
+    data.ignored_dirs.forEach(function (path) {
+      const row = el('div', 'scan-item');
+      row.append(el('span', 'hint', readablePath(path)), btn('恢复推荐', () => toggleRecommendation(path, false), 'project-link'));
+      ignored.appendChild(row);
+    });
+    box.appendChild(ignored);
+  }
+}
+
+$('manageProjects').onclick = function () {
+  if (manager.busy) return;
+  $('projectSearch').value = '';
+  $('projectFeedback').replaceChildren();
+  $('manualRoot').hidden = true;
+  $('manualToggle').setAttribute('aria-expanded', 'false');
+  $('scanRootInput').value = '';
+  $('scanResults').replaceChildren();
+  $('scanRoots').replaceChildren();
+  $('scanCount').hidden = true;
+  manager.scan = null;
+  switchProjectTab('projectList');
+  $('projectsDialog').showModal();
+  probeProjects();
+};
+$('projectsDialog').onclose = function () {
+  ++manager.statusId;
+  $('projectFeedback').replaceChildren();
+};
+$('projectSearch').oninput = renderProjects;
+$('projectAdd').onclick = () => editProject();
+$('scanProjects').onclick = () => projectTask(() => scanProjects());
+$('pickScanRoot').onclick = () => projectTask(async function () {
+  const path = await pickDirectory('选择扫描根目录');
+  if (path) await addScanRoot(path);
+});
+$('manualToggle').onclick = function () {
+  const form = $('manualRoot');
+  form.hidden = !form.hidden;
+  this.setAttribute('aria-expanded', String(!form.hidden));
+  if (!form.hidden) $('scanRootInput').focus();
+};
+$('manualRoot').onsubmit = function (event) {
+  event.preventDefault();
+  return projectTask(() => addScanRoot($('scanRootInput').value.trim()));
+};
+
 /* ==================== 通用模态框 ==================== */
 let modalSubmitFn = null;
 function openModal(title, builder) {
@@ -2206,8 +3011,9 @@ document.querySelectorAll('[data-close]').forEach(function (b) {
 
 $('refreshAll').onclick = refreshAll;
 $('openQuickAdd').onclick = function () { openQuickAdd(); };
-$('profileAddBtn').onclick = function () { openQuickAdd({ scope: $('memScope').value || state.cmdScope || 'global' }); };
-$('memEmptyAction').onclick = function () { openQuickAdd(); };
+$('profileAddBtn').onclick = $('memEmptyAction').onclick = function () {
+  openQuickAdd({ scope: $('memScope').value || 'global' });
+};
 $('memEmptyInitPrompt').onclick = function () {
   const p = getEffectivePrompts().find(function (x) { return x.id === 'init_interview'; });
   if (p) usePrompt(p, { trackUsage: false });
@@ -2240,10 +3046,6 @@ $('clearAttachedFiles').onclick = function () {
 $('toggleAirdrop').onclick = function () {
   const box = $('airdropBox');
   box.hidden = !box.hidden;
-  if (!box.hidden && state.cmdScope && !$('airdropTargetDir').value) {
-    const hints = scopeHintsMap()[state.cmdScope];
-    if (hints && hints.length) $('airdropTargetDir').value = hints[0];
-  }
   $('airdropSubmit').disabled = !$('airdropTargetDir').value.trim();
 };
 $('airdropTargetDir').oninput = function () {
@@ -2419,12 +3221,9 @@ $('addPlatformBtn').onclick = function () {
 $('cloudConfigBtn').onclick = function () {
   openModal('配置私有云盘同步目录', function (box) {
     box.appendChild(el('p', 'hint', '请填写已挂载云盘中的专用子目录（例如 G:\\我的云端硬盘\\MemHub），活跃数据库仍留在本机。'));
-    const dirIn = el('input', 'input');
-    dirIn.value = (state.cloudState && state.cloudState.cloud_dir) || '';
+    const dirIn = modalDirectory(box, '云盘目录绝对路径',
+      (state.cloudState && state.cloudState.cloud_dir) || '', true, '选择私有云盘同步目录');
     dirIn.placeholder = 'G:\\我的云端硬盘\\MemHub';
-    dirIn.required = true;
-    const L = el('label', '', '云盘目录绝对路径'); L.appendChild(dirIn);
-    box.appendChild(L);
     return async function () {
       await api('/api/cloud/config', { cloud_dir: dirIn.value.trim() });
       showToast('✓ 云盘目录已保存');
@@ -2483,12 +3282,12 @@ $('mdApplyBtn').onclick = async function () {
 
 $('mergeScopeBtn').onclick = function () {
   openModal('合并两个重复项目', function (box) {
-    const projects = projectScopes();
+    const projects = activeProjectScopes();
     const src = el('select', 'select-sm');
     const dst = el('select', 'select-sm');
     projects.forEach(function (s) {
-      const o1 = el('option', '', s.scope); o1.value = s.scope; src.appendChild(o1);
-      const o2 = el('option', '', s.scope); o2.value = s.scope; dst.appendChild(o2);
+      const o1 = el('option', '', projectLabel(s)); o1.value = s.scope; src.appendChild(o1);
+      const o2 = el('option', '', projectLabel(s)); o2.value = s.scope; dst.appendChild(o2);
     });
     if (projects.length > 1) dst.selectedIndex = 1;
     const L1 = el('label', '', '要迁出的旧项目名'); L1.appendChild(src);

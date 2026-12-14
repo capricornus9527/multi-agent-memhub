@@ -1,4 +1,5 @@
 """仅监听本机的 MemHub 管理台。启动令牌只用于换取端口独立的会话。"""
+from collections import Counter
 from contextlib import contextmanager
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,11 +21,15 @@ from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors
 from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
+from .local_state import project_binding, project_stamp
 from .markdown import relative_path
 from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
 from .roundtable import web_api as rt_api
+from .roundtable.clipboard_relay import ClipboardRelay
 from .roundtable.engine import RoundtableEngine
 from .roundtable.store import RoundtableStore
+from .scope import display_workspace_path, is_reserved_scope, project_path_key, validate_project_path
+from .service import _can_remove, _project_names, _removal_blockers, _require_project, project_actors
 from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
@@ -37,7 +42,7 @@ _STATUS = {
     "LENGTH_REQUIRED": 411, "PAYLOAD_TOO_LARGE": 413, "UNSUPPORTED_MEDIA_TYPE": 415,
     "INVALID_MD": 422, "LOCK_TIMEOUT": 503, "DB_BUSY": 503, "STOPPING": 503,
     "VERSION_CONFLICT": 409, "MD_CONFLICT": 409, "SLOT_CONFLICT": 409,
-    "NEAR_DUPLICATE": 409, "IO_ERROR": 503,
+    "NEAR_DUPLICATE": 409, "CONFLICT": 409, "IO_ERROR": 503,
     "IDEMPOTENCY_CONFLICT": 409, "SYNC_PENDING": 409, "CONFLICT_PENDING": 409,
     "DIRTY_VIEWS": 409, "OPEN_CONFLICTS": 409, "CLOUD_CONFLICT_COPY": 409,
     "NOT_CONFIGURED": 409, "PUSH_PENDING": 409, "SCHEMA_MISMATCH": 409,
@@ -153,16 +158,43 @@ def _diff(old, new, source, target):
     return "\n".join(difflib.unified_diff(lines(old), lines(new), source, target, lineterm=""))
 
 
+def _project_rows(conn, local):
+    counts = {r["scope"]: r for r in conn.execute("""
+        SELECT scope, count(*) AS count, sum(active) AS active_count,
+               sum(active AND kind='handoff') AS active_handoff_count
+        FROM (
+            SELECT m.scope, m.kind, m.archived_at IS NULL AND
+                   (v.expires_at IS NULL OR v.expires_at > ?) AS active
+            FROM memory m JOIN current_version v USING(mid)
+        ) GROUP BY scope
+    """, (now(),))}
+    metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
+    actors = project_actors(conn)
+    blockers = _removal_blockers(conn)
+    scopes = []
+    for name in sorted(counts.keys() | metadata.keys() | local["paths_by_scope"].keys()):
+        info = metadata.get(name)
+        prefs = local["project_prefs"].get(name, {})
+        item = dict(counts.get(name, dict(scope=name, count=0, active_count=0, active_handoff_count=0)),
+                    display_name=info["display_name"] if info else "",
+                    aliases=json.loads(info["aliases_json"]) if info else [],
+                    archived_at=prefs.get("archived_at"), pinned=prefs.get("pinned", False),
+                    origin_dir_name=prefs.get("origin_dir_name", ""), actors=actors.get(name, []),
+                    can_remove=_can_remove(name, name in counts, blockers), **project_binding(local, name))
+        if name in local["archived_scopes"]:
+            item["active_count"] = 0
+        if item["workspace_path"] is None:
+            del item["workspace_path"]  # 保持圆桌预填契约
+        scopes.append(item)
+    return scopes
+
+
 def _overview(server):
     hub = server.hub
+    local = hub.local_state.project_snapshot()
     with hub.db.read_strict() as conn:
         actors = [r[0] for r in conn.execute("SELECT DISTINCT actor FROM current_version ORDER BY actor")]
-        counts = {r["scope"]: r for r in conn.execute("""
-            SELECT m.scope, count(*) AS count,
-                   sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at > ?)) AS active_count
-            FROM memory m JOIN current_version v USING(mid) GROUP BY m.scope
-        """, (now(),))}
-        metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
+        scopes = _project_rows(conn, local)
         kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
         versions, conflicts, pending, sync_conflicts = conn.execute("""
             SELECT (SELECT count(*) FROM version),
@@ -170,29 +202,27 @@ def _overview(server):
                    (SELECT count(*) FROM md_outbox),
                    (SELECT count(*) FROM sync_conflict WHERE resolved_at IS NULL)
         """).fetchone()
-    # 与 memory_meta 一致，保留空作用域，浏览器不需要本机目录提示。
-    hints = hub.local_state.read_readonly()["dir_hints"]
-    scopes = []
-    for name in sorted(counts.keys() | metadata.keys() | hints.keys()):
-        info = metadata.get(name)
-        scopes.append(dict(counts.get(name, dict(scope=name, count=0, active_count=0)),
-                           display_name=info["display_name"] if info else "",
-                           aliases=json.loads(info["aliases_json"]) if info else []))
+    active_handoffs = sum(s["active_handoff_count"] for s in scopes if s["archived_at"] is None)
     return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds, actors=actors,
                 conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
-                open_sync_conflicts=sync_conflicts,
+                open_sync_conflicts=sync_conflicts, active_handoff_count=active_handoffs,
                 app_mode=server.auto_exit, csrf_token=server.csrf_token)
 
 
 def _memories(hub, args):
-    if args.keys() - {"scope", "kind", "query", "limit", "include_expired", "actor", "status"}:
+    if args.keys() - {"scope", "kind", "query", "limit", "include_expired", "include_archived_scopes",
+                      "actor", "status"}:
         invalid("未知筛选项")
     if "status" in args and "include_expired" in args:
         invalid("status 与 include_expired 不能同时使用")
     limit, expired = args.get("limit", "50"), args.get("include_expired", "0")
     if not re.fullmatch("[0-9]{1,3}", limit) or expired not in ("0", "1"):
         invalid("limit 须为 1..100，include_expired 须为 0 或 1")
+    archived = args.get("include_archived_scopes")
+    if archived not in (None, "0", "1", "false", "true"):
+        invalid("include_archived_scopes 必须为 0、1、false 或 true")
     data = hub.browse(strict=True, scope=args.get("scope"), query=args.get("query", ""),
+                      include_archived_scopes=None if archived is None else archived in ("1", "true"),
                       actor=args.get("actor"), status=args.get("status"),
                       kinds=[args["kind"]] if "kind" in args else None,
                       limit=int(limit), include_expired=expired == "1")
@@ -412,10 +442,362 @@ def _markdown_path(hub, mid):
         raise denied from exc
 
 
+def _project_status(hub, body):
+    if body.keys() - {"scope"}:
+        invalid("状态查询只接受 scope")
+    scope = line(body["scope"], "scope") if "scope" in body else None
+    state = hub.local_state.project_snapshot()
+    with hub.db.read_strict() as conn:
+        if scope is not None:
+            _require_project(conn, state, scope)
+            names = [scope]
+        else:
+            names = sorted(s for s in _project_names(conn, state) if not is_reserved_scope(s))
+        actors = project_actors(conn, scope)
+    scopes = []
+    for name in names:
+        paths = []
+        for path in state["paths_by_scope"].get(name, ()):
+            online = os.path.isdir(path)
+            paths.append(dict(path=path, status="ok" if online else "missing",
+                              display_path=display_workspace_path(path) if online else path))
+        status = "missing" if any(p["status"] == "missing" for p in paths) else "ok" if paths else "unbound"
+        scopes.append(dict(scope=name, status=status, paths=paths, actors=actors.get(name, [])))
+    result = dict(scopes=scopes)
+    if scope is not None:
+        result["active_handoffs"] = hub.active_handoffs(scope)
+    return result
+
+
+def _rename_project(hub, scope, display_name):
+    name = line(display_name, "display_name")
+    device = hub.device_id
+    state = hub.local_state.project_snapshot()
+    with hub.db.write() as conn:
+        _require_project(conn, state, scope)
+        row = conn.execute("SELECT updated_at FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+        stamp = project_stamp({"_project_clock": row[0] if row else None})
+        conn.execute("""
+            INSERT INTO scope_meta(scope, display_name, updated_at, updated_device) VALUES(?,?,?,?)
+            ON CONFLICT(scope) DO UPDATE SET display_name=excluded.display_name,
+                updated_at=excluded.updated_at, updated_device=excluded.updated_device
+        """, (scope, name, stamp, device))
+    return dict(status="ok", scope=scope, display_name=name)
+
+
+def _rebind_project(hub, scope, old_path, new_path):
+    before = hub.local_state.project_snapshot()
+    with hub.db.read_strict() as conn:
+        name = conn.execute("SELECT display_name FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+        actors = project_actors(conn, scope).get(scope, [])
+    result = hub.rebind_project(scope, old_path, new_path)
+    after = hub.local_state.project_snapshot()
+    return dict(result, former_name=(name and name[0]) or scope, actors=actors,
+                old_paths=project_binding(before, scope)["paths"], new_paths=project_binding(after, scope)["paths"])
+
+
+def _update_project(hub, body):
+    scope = line(body.get("scope"), "scope")
+    fields = body.keys() - {"scope"}
+    switches = fields & {"pinned", "unbind", "unbind_all", "archive", "undo_archive", "restore"}
+    if any(type(body[k]) is not bool for k in switches):
+        invalid("项目开关必须为布尔值")
+    if fields == {"display_name"}:
+        return _rename_project(hub, scope, body["display_name"])
+    if fields == {"pinned"}:
+        return hub.update_project_prefs(scope, pinned=body["pinned"])
+    if fields in ({"new_path"}, {"old_path", "new_path"}):
+        if any(not isinstance(body[k], str) for k in fields):
+            invalid("重绑路径必须是字符串")
+        return _rebind_project(hub, scope, body.get("old_path"), body["new_path"])
+    if fields == {"unbind", "old_path"} and body["unbind"]:
+        return hub.rebind_project(scope, body["old_path"], None)
+    if fields == {"unbind_all"} and body["unbind_all"]:
+        return hub.unbind_project(scope)
+    if fields == {"archive"} and body["archive"]:
+        return hub.archive_project(scope)
+    if fields == {"undo_archive", "expected_archived_at"} and body["undo_archive"]:
+        return hub.undo_project_archive(scope, expected_archived_at=body["expected_archived_at"])
+    if fields - {"archive_handoffs"} == {"restore", "expected_archived_at"} and body["restore"]:
+        if "archive_handoffs" in body and not isinstance(body["archive_handoffs"], list):
+            invalid("archive_handoffs 必须是列表")
+        return hub.restore_project(scope, expected_archived_at=body["expected_archived_at"],
+                                   archive_handoffs=body.get("archive_handoffs"))
+    invalid("请明确指定一项项目更新操作")
+
+
+def _remove_projects(hub, body):
+    if body.keys() == {"scope"}:
+        return hub.remove_project(body["scope"])
+    if body.keys() != {"receipts"} or not isinstance(body["receipts"], list):
+        invalid("移出须提供 scope 或批量创建凭证 receipts")
+    for item in body["receipts"]:
+        if not isinstance(item, dict) or item.keys() != {"scope", "workspace_path", "updated_at", "updated_device"}:
+            invalid("创建凭证字段无效")
+        for field in ("scope", "updated_at", "updated_device"):
+            line(item[field], field)
+        if item["workspace_path"] is not None:
+            project_path_key(item["workspace_path"])
+    results = []
+    for item in body["receipts"]:
+        try:
+            result = hub.remove_project(item["scope"], receipt=item)
+        except HubError as exc:
+            result = dict(scope=item["scope"], status="skipped", code=exc.code, message=exc.message)
+        except OSError:
+            result = dict(scope=item["scope"], status="skipped", code="IO_ERROR", message="无法核验移出凭证")
+        if result["status"] == "ok":
+            result["status"] = "removed"
+        results.append(result)
+    return dict(results=results)
+
+
+def _scan_roots(values):
+    if not isinstance(values, list):
+        invalid("scan_roots 必须为目录列表")
+    return list(dict.fromkeys(project_path_key(path) for path in values))
+
+
+def _scan_root(root, found):
+    count = 0
+    report = dict(path=root, display_path=root, status="ok", truncated=False)
+    try:
+        validate_project_path(root)
+        report["display_path"] = display_workspace_path(root)
+        with os.scandir(root) as entries:
+            for entry in entries:
+                try:
+                    if (entry.is_symlink() or os.path.isjunction(entry.path)
+                            or not entry.is_dir(follow_symlinks=False)):
+                        continue
+                    info = entry.stat(follow_symlinks=False)
+                    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    if count == 500:
+                        return dict(report, truncated=True)
+                    path = project_path_key(entry.path)
+                    found[path] = dict(path=path, display_path=os.path.join(report["display_path"], entry.name),
+                                       name=entry.name, folder_name=entry.name, mtime=info.st_mtime)
+                    count += 1
+                except (OSError, HubError):
+                    continue
+    except (OSError, HubError):
+        return dict(report, status="missing")
+    return report
+
+
+def _unbound_matches(hub, state):
+    matches = {}
+    with hub.db.read_strict() as conn:
+        projects = _project_rows(conn, state)
+    for p in projects:
+        if p["paths"] or p["archived_at"] or is_reserved_scope(p["scope"]):
+            continue
+        match = dict(scope=p["scope"], display_name=p["display_name"] or p["scope"],
+                     memory_count=p["count"], active_handoff_count=p["active_handoff_count"],
+                     reason="unbound_match")
+        for name in {p[k].casefold() for k in ("display_name", "scope", "origin_dir_name") if p[k]}:
+            matches.setdefault(name, []).append(match)
+    return matches
+
+
+def _scan_dirs(hub, body):
+    if body.keys() - {"scan_roots"}:
+        invalid("扫描只接受 scan_roots")
+    state = hub.local_state.project_snapshot()
+    roots = _scan_roots(body.get("scan_roots", list(state["scan_roots"])))
+    found = {}
+    reports = [_scan_root(root, found) for root in roots]
+    for path in state["ignored_dirs"]:
+        found.pop(path, None)
+    for paths in state["paths_by_scope"].values():
+        for path in paths:
+            found.pop(path, None)
+
+    # 先按失联的具体旧路径匹配，只有找不到末级同名目录才回退到原目录名。
+    names = {row["name"].casefold() for row in found.values()}
+    matches = {}
+    for scope, paths in state["paths_by_scope"].items():
+        if is_reserved_scope(scope):
+            continue
+        origin = state["project_prefs"].get(scope, {}).get("origin_dir_name", "").casefold()
+        for path in paths:
+            name = Path(path).name.casefold()
+            if name not in names:
+                name = origin
+            if name in names and not os.path.isdir(path):
+                matches.setdefault(name, []).append(dict(scope=scope, old_path=path))
+
+    unbound = _unbound_matches(hub, state)
+    links, moved, untracked = [], [], []
+    for row in sorted(found.values(), key=lambda r: (-r["mtime"], r["path"])):
+        name = row["name"].casefold()
+        candidates = matches.get(name)
+        if name in unbound:
+            links.append(dict(row, matches=unbound[name], ambiguous=len(unbound[name]) > 1))
+        if candidates:
+            moved.append(dict(row, candidates=candidates, ambiguous=len(candidates) > 1, selected=False))
+        elif name not in unbound:
+            untracked.append(row)
+    return dict(roots=reports, link_candidates=links, moved_candidates=moved, untracked_dirs=untracked,
+                ignored_display_paths={p: display_workspace_path(p) for p in state["ignored_dirs"]},
+                ignored_dirs=list(state["ignored_dirs"]))
+
+
+def _organize_batch(hub, action, items):
+    if not isinstance(items, list):
+        invalid("items 必须为列表")
+    adding = action == "batch_add"
+    linking = action == "link_existing"
+    # 先校验整批结构和规范路径，不能让同批第一个项目抢占重复目标。
+    targets = []
+    for item in items:
+        if not isinstance(item, dict):
+            invalid("目录项必须为对象")
+        if adding:
+            if item.keys() - {"display_name"} != {"workspace_path"}:
+                invalid("批量添加须指定 workspace_path，可选 display_name")
+            if "display_name" in item:
+                line(item["display_name"], "display_name")
+            target = item["workspace_path"]
+        elif linking:
+            if item.keys() != {"scope", "new_path"} or not isinstance(item["new_path"], str):
+                invalid("批量关联须指定 scope 和 new_path")
+            line(item["scope"], "scope")
+            target = item["new_path"]
+        else:
+            if item.keys() != {"scope", "old_path", "new_path"}:
+                invalid("批量重绑须指定 scope、old_path 和 new_path")
+            line(item["scope"], "scope")
+            project_path_key(item["old_path"])
+            target = item["new_path"]
+        try:
+            targets.append(project_path_key(target))
+        except HubError:
+            if not linking:
+                raise
+            targets.append(None)
+
+    counts = Counter(targets)
+    # 扫描结果可能已过时，旧客户端也不能从批量添加入口误建同名空项目。
+    unbound = _unbound_matches(hub, hub.local_state.project_snapshot()) if adding else {}
+    results, receipts = [], {}
+    for item, target in zip(items, targets):
+        result = dict(path=target, status="skipped")
+        results.append(result)
+        if not adding:
+            scope = item["scope"].strip()
+            result["scope"] = scope
+        if target is None:
+            result.update(code="INVALID_ARGUMENT", message="请选择有效的绝对目录，不能选择根目录")
+            continue
+        if counts[target] > 1:
+            result.update(code="CONFLICT", message="同批目标路径重复")
+            continue
+        try:
+            # 不信任上次扫描。先在锁外验证可访问性，服务层随后复核归属和落盘时的路径。
+            validate_project_path(target)
+            with os.scandir(target):
+                pass
+            if adding:
+                if Path(target).name.casefold() in unbound:
+                    raise HubError("CONFLICT", "已有同名项目未关联目录，请重新扫描后关联")
+                name = item.get("display_name", Path(item["workspace_path"]).name)
+                result.update(hub.create_project(name, target))
+                continue
+            if linking:
+                if scope in hub.local_state.project_snapshot()["archived_scopes"]:
+                    raise HubError("CONFLICT", "项目已归档，请先恢复使用")
+                result.update(hub.rebind_project(scope, None, target))
+                continue
+            move = _rebind_project(hub, scope, item["old_path"], target)
+            result["status"] = "ok"
+            if scope not in receipts:
+                receipts[scope] = {k: move[k] for k in ("scope", "former_name", "old_paths", "actors")}
+            receipts[scope]["new_paths"] = move["new_paths"]
+            if action == "rebind_and_archive":
+                result["status"] = "pending"  # 已完成重绑，失败时只需补归档
+                result.update(hub.update_project_prefs(scope, archived=True))
+        except HubError as exc:
+            result.update(code=exc.code, message=exc.message)
+        except OSError:
+            result.update(code="IO_ERROR", message="无法访问目录或更新本机状态")
+    totals = Counter(r["status"] for r in results)
+    data = dict(results=results, summary={k: totals[k] for k in ("ok", "skipped", "pending")})
+    if receipts:
+        data["receipt"] = dict(projects=list(receipts.values()))
+    return data
+
+
+def _organize(hub, body):
+    action = body.get("action")
+    if action == "save_scan_roots" and body.keys() == {"action", "scan_roots"}:
+        roots = _scan_roots(body["scan_roots"])
+        hub.local_state.edit_projects(lambda state: state.update(scan_roots=roots))
+        return dict(status="ok", scan_roots=roots)
+    if action in ("ignore_dir", "unignore_dir") and body.keys() == {"action", "path"}:
+        path = project_path_key(body["path"])
+
+        def edit(state):
+            ignored = state["ignored_dirs"]
+            if action == "ignore_dir" and path not in ignored:
+                ignored.append(path)
+            elif action == "unignore_dir" and path in ignored:
+                ignored.remove(path)
+
+        hub.local_state.edit_projects(edit)
+        return dict(status="ok", path=path)
+    if (action in ("batch_add", "link_existing", "rebind_only", "rebind_and_archive")
+            and body.keys() == {"action", "items"}):
+        return _organize_batch(hub, action, body["items"])
+    invalid("目录整理操作或参数无效")
+
+
+def _projects(hub, route, body):
+    if route == "project_create":
+        if body.keys() - {"workspace_path"} != {"display_name"}:
+            invalid("须提供 display_name，可选 workspace_path")
+        result = hub.create_project(**body)
+        state = hub.local_state.project_snapshot()
+        with hub.db.read_strict() as conn:
+            result["project"] = next((p for p in _project_rows(conn, state) if p["scope"] == result["scope"]), None)
+        return result
+    if route == "project_update":
+        return _update_project(hub, body)
+    if route == "project_remove":
+        return _remove_projects(hub, body)
+    if route == "project_status":
+        return _project_status(hub, body)
+    if route == "project_scan":
+        return _scan_dirs(hub, body)
+    if route == "project_organize":
+        return _organize(hub, body)
+    raise HubError("NOT_FOUND", "未知项目操作")
+
+
+def _pick_directory(server, body):
+    if body.keys() - {"initial_dir", "title"}:
+        invalid("选择文件夹只接受 initial_dir 和 title")
+    title = line(body.get("title", "选择文件夹"), "title")
+    initial = body.get("initial_dir", "")
+    if not isinstance(initial, str) or "\0" in initial:
+        invalid("initial_dir 必须为有效路径字符串")
+    path = server.directory_picker(initial_dir=initial or None, title=title)
+    if path is None:
+        return dict(cancelled=True, path=None)
+    key = validate_project_path(path)
+    display = display_workspace_path(path)
+    return dict(cancelled=False, path=display, display_path=display, normalized_path=key)
+
+
 def _write(server, route, key, body):
+    if route == "pick_directory":
+        return _pick_directory(server, body)
     if route.startswith("rt_"):
         return rt_api.write(server, "rt_create" if route == "rt_meetings" else route, key, body)
     hub = server.hub
+    if route.startswith("project_"):
+        return _projects(hub, route, body)
     if route == "catalog_sources":
         if body.keys() - {"path", "api_url", "label"} != {"source_type"}:
             invalid("须指定来源类型、路径或本机 API 地址，可选 label")
@@ -526,11 +908,12 @@ def _write(server, route, key, body):
 
 class _Server(ThreadingHTTPServer):
     def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None,
-                 desktop_dir=None, catalog_http_opener=None):
+                 desktop_dir=None, catalog_http_opener=None, directory_picker=None):
         super().__init__(("127.0.0.1", port), _Handler)
         self.hub = hub
         self.desktop_dir = desktop_dir
         self.catalog_http_opener = catalog_http_opener
+        self.directory_picker = launcher.pick_directory if directory_picker is None else directory_picker
         self.md_opener = md_opener if md_opener is not None else lambda path: os.startfile(str(path))
         self.origin = f"http://127.0.0.1:{self.server_port}"
         self.token = self.launch_token = secrets.token_urlsafe(32)
@@ -548,7 +931,8 @@ class _Server(ThreadingHTTPServer):
         self.idle_deadline = None
         self.startup_deadline = monotonic() + startup_timeout
         try:
-            self.roundtable = RoundtableEngine(hub, RoundtableStore(hub.root), stop_event=self.stop_event)
+            self.roundtable = RoundtableEngine(hub, RoundtableStore(hub.root), stop_event=self.stop_event,
+                                               clipboard_relay_factory=ClipboardRelay)
             self.roundtable.start(wait_for_database=True)
         except BaseException:
             super().server_close()
@@ -618,11 +1002,20 @@ class _Server(ThreadingHTTPServer):
 _ROUTES = {
     "/api/roundtable/appearance": ("rt_appearance", "GET, POST"),
     "/api/roundtable/seats": ("rt_seats", "GET"),
+    "/api/roundtable/seat-mode": ("rt_seat_mode", "POST"),
+    "/api/roundtable/clipboard": ("rt_clipboard", "POST"),
     "/api/roundtable/meetings": ("rt_meetings", "GET, POST"),
     "/api/roundtable/poll": ("rt_poll", "GET"),
     "/api/roundtable/detail": ("rt_detail", "GET"),
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
+    "/api/pick-directory": ("pick_directory", "POST"),
+    "/api/projects": ("project_create", "POST"),
+    "/api/projects/update": ("project_update", "POST"),
+    "/api/projects/remove": ("project_remove", "POST"),
+    "/api/projects/status": ("project_status", "POST"),
+    "/api/projects/scan-dirs": ("project_scan", "POST"),
+    "/api/projects/organize": ("project_organize", "POST"),
     "/api/memories": ("memories", "GET"),
     "/api/catalog/sources": ("catalog_sources", "GET, POST"),
     "/api/catalog/search": ("catalog_search", "GET"),
@@ -927,7 +1320,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None,
-                desktop_dir=None, catalog_http_opener=None):
+                desktop_dir=None, catalog_http_opener=None, directory_picker=None):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
@@ -939,7 +1332,7 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
     return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
-                   desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener)
+                   desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener, directory_picker=directory_picker)
 
 
 def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,

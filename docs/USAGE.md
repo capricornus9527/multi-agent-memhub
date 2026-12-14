@@ -5,7 +5,7 @@
 在项目根目录用 PowerShell 设置本页示例所用的解释器。
 
 ```powershell
-$py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
+$py = '.\.venv\Scripts\python.exe'
 & $py -B -u -X utf8 hub.py init
 & $py -B -u -X utf8 hub.py doctor --json
 & $py -B -u -X utf8 hub.py config generate
@@ -19,10 +19,10 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 ### 平台接入
 
-在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。展开「协作规则模板」可一键复制该平台的查阅、续写和隐私约定，按需粘贴到客户端规则中。
+在「平台接入」中可直接使用内置的 Antigravity、Codex 模板，或自由新增任意自定义 AI 平台（支持 MCP JSON、MCP TOML 或通用 CLI 预览）。复制配置到对应客户端，或导出到项目内 `integrations/` 目录；导出会替换同名片段，绝不修改客户端全局配置。展开「协作规则模板」可一键复制通用的查阅、续写和隐私约定，按需粘贴到客户端规则中。
 
 ```powershell
-& $py -B -u -X utf8 hub.py config generate --platform codex --platform dsh
+& $py -B -u -X utf8 hub.py config generate --platform codex
 & $py -B -u -X utf8 hub.py config generate --all
 ```
 
@@ -164,7 +164,7 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 移动和撤销始终使用服务端锁定的桌面。批次请求成功时仍需检查 `data.failed` 与 `data.items` 中每一项的 `status` 和 `error`。已成功的文件不会因后续项目失败而回滚。
 
-## MCP 7 个工具
+## MCP 核心记忆 7 个工具（另含圆桌 2 个工具）
 
 每次调用都返回一个 `TextContent`，其 `text` 可直接解析为 JSON。参数错误、未知工具及业务失败统一标记 `is_error=true`，例如 `{"error":{"code":"VERSION_CONFLICT","message":"当前 vid 为 2，请先重读"}}`。连接使用官方 SDK 的 stdio 协商。启动时限量处理 16 条待同步记忆，后续写入自动同步对应记忆。人工编辑完成后显式调用同步。
 

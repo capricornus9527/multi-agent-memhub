@@ -4,15 +4,15 @@ import logging
 import threading
 from time import monotonic
 
-from ..models import invalid
+from ..models import HubError, invalid
 from .adapters import get_adapter
-from .protocol import build_context_snapshot, parse_reply
+from .protocol import build_context_snapshot, local_workspace, parse_gate_reply, parse_reply
 from .store import EngineLease
 
 
 class RoundtableEngine:
     def __init__(self, hub, store, *, adapter_factory=None, poll_interval_s=1.0, shutdown_grace_s=2.0,
-                 stop_event=None):
+                 stop_event=None, clipboard_relay_factory=None):
         self.hub = hub
         self.store = store
         self.factory = adapter_factory or get_adapter
@@ -24,10 +24,70 @@ class RoundtableEngine:
         self._guard = threading.Lock()
         self._workers = {}
         self._scheduler = None
+        self.clipboard_relay = None
+        self._relay_factory = clipboard_relay_factory
+        self._relay_state = None
+        self._relay_lock = threading.Lock()
+        self._release_lock = threading.Lock()
 
     @property
     def is_leader(self):
         return self.lease.is_leader
+
+    def attach_clipboard_relay(self, relay):
+        """仅 Leader 挂载。relay.notify() 只唤醒监听线程，stop() 负责请求退出。"""
+        with self._relay_lock:
+            if not self.is_leader or self._stop.is_set():
+                raise HubError("INVALID_STATE", "请在主管理台开启剪贴板接力")
+            if self.clipboard_relay is not None and self.clipboard_relay is not relay:
+                raise HubError("INVALID_STATE", "已挂载剪贴板接力")
+            self.clipboard_relay = relay
+            self._relay_state = None
+
+    def _notify_relay(self, result=None, *, select=False):
+        """建会和巡检时选择默认会议，监听线程回调只发通知，不等待自身。"""
+        relay = self.clipboard_relay
+        if relay is None or self._stop.is_set():
+            return result
+        try:
+            if (select or result is None) and hasattr(relay, "enable_default"):
+                relay.enable_default()
+            mid = getattr(relay, "meeting_id", None)
+            if result is None:
+                if not mid:
+                    self._relay_state = None
+                    return
+                state = (mid, self.store.state_version(mid))
+            elif "meeting_id" in result and (not mid or mid == result["meeting_id"]):
+                state = (result["meeting_id"], result["state_version"])
+            else:
+                return result
+            with self._relay_lock:
+                if not self._stop.is_set() and relay is self.clipboard_relay and state != self._relay_state:
+                    relay.notify()
+                    self._relay_state = state
+        except Exception:
+            # 业务已经提交。接力异常不能改写结果，也不记录异常中可能包含的剪贴板内容。
+            logging.warning("剪贴板接力通知失败")
+        return result
+
+    def _release_lease(self):
+        # 监听线程可能正在完成入群并回调通知。等待它退出时不能占用通知锁。
+        with self._release_lock:
+            with self._relay_lock:
+                relay = self.clipboard_relay
+                if relay is None:
+                    self.lease.release()
+                    return
+                self._stop.set()
+            stopped = relay.stop()
+            if stopped is not False and hasattr(relay, "join"):
+                relay.join()
+            if stopped is False or (hasattr(relay, "is_alive") and relay.is_alive()):
+                raise HubError("INVALID_STATE", "剪贴板监听尚未退出，保留主管理台租约")
+            self.clipboard_relay = None
+            self._relay_state = None
+            self.lease.release()
 
     def start(self, *, wait_for_database=False):
         if self._scheduler and self._scheduler.is_alive():
@@ -43,7 +103,7 @@ class RoundtableEngine:
             self._scheduler.start()
         except BaseException:
             self._scheduler = None
-            self.lease.release()
+            self._release_lease()
             raise
         return self.is_leader
 
@@ -51,12 +111,14 @@ class RoundtableEngine:
         if not self.lease.try_acquire():
             return False
         if self._stop.is_set():
-            self.lease.release()
+            self._release_lease()
             return False
         try:
             self.store.mark_orphaned_running_interrupted()
+            if self._relay_factory is not None:
+                self.attach_clipboard_relay(self._relay_factory(self))
         except BaseException:
-            self.lease.release()
+            self._release_lease()
             raise
         return True
 
@@ -67,6 +129,7 @@ class RoundtableEngine:
                     return  # 已有 Leader，Follower 不扫描也不派单。
                 if self.is_leader:
                     self._dispatch()
+                    self._notify_relay()
             except Exception:
                 logging.exception("圆桌巡检失败，下个周期重试")
             self._stop.wait(self.interval)
@@ -108,20 +171,36 @@ class RoundtableEngine:
         task_id, epoch, attempt = key
         token = dict(generation_epoch=epoch, attempt_no=attempt)
         try:
-            if cancel.is_set():
-                return
             try:
+                # 领取后、登记线程前可能已归档或取消，此时取消信号还找不到本次尝试。
+                if cancel.is_set() or key not in self.store.scheduler_state()[0]:
+                    return
                 seat, meeting = task["seat"], task["meeting"]
-                adapter = self.factory(seat["adapter_type"], self.store.root, json.loads(seat["config_json"]))
-                response = adapter.run_turn(prompt=task["prompt_text"], effort=meeting["effort"], cancel_event=cancel)
-                seats = {s["seat_id"]: s for s in json.loads(meeting["participants_snapshot_json"])}
-                reply = parse_reply(response.raw_text, expected_task_id=task_id, known_seats=seats)
+                config = json.loads(seat["config_json"])
+                if task["kind"] == "round_gate" and seat["adapter_type"] == "agy_cli":
+                    config.pop("models", None)
+                    config["model"] = "gemini-4-neon-low"
+                adapter = self.factory(seat["adapter_type"], self.store.root, config)
+                if task["kind"] == "round_gate":
+                    response = adapter.run_turn(prompt=task["prompt_text"], effort="fast",
+                                                workspace_dir=None, cancel_event=cancel)
+                    reply = parse_gate_reply(response.raw_text)
+                    complete = self.store.complete_gate
+                else:
+                    options = dict(prompt=task["prompt_text"], effort=meeting["effort"], cancel_event=cancel,
+                                   scope=meeting.get("scope"))
+                    if workspace := local_workspace(meeting, seat):
+                        options["workspace_dir"] = workspace
+                    response = adapter.run_turn(**options)
+                    seats = {s["seat_id"]: s for s in json.loads(meeting["participants_snapshot_json"])}
+                    reply = parse_reply(response.raw_text, expected_task_id=task_id, known_seats=seats)
+                    complete = self.store.complete_task_with_message
             except Exception as exc:
                 if not cancel.is_set():
-                    self.store.fail_task(task_id, **token, error_text=str(exc))
+                    self._notify_relay(self.store.fail_task(task_id, **token, error_text=str(exc)))
             else:
                 if not cancel.is_set():
-                    self.store.complete_task_with_message(task_id, **token, reply=reply)
+                    self._notify_relay(complete(task_id, **token, reply=reply))
         finally:
             with self._guard:
                 self._workers.pop(key, None)
@@ -159,66 +238,79 @@ class RoundtableEngine:
                     cancel.set()
             self.store.mark_orphaned_running_interrupted()
         finally:
-            self.lease.release()
+            self._release_lease()
 
-    def wait_for_update(self, meeting_id, *, after_state_version, wait_s):
+    def wait_for_update(self, meeting_id, *, after_state_version, wait_s, heartbeat=True):
         if type(wait_s) not in (float, int) or not 0 <= wait_s <= 30:
             invalid("wait_s 应在 0..30 秒之间")
-        deadline = monotonic() + wait_s
+        started = monotonic()
+        deadline = started + wait_s
+        # MCP 入口在开始等待时已续租。引擎内只更新会议在线时间，不重新认领任务。
+        next_heartbeat = started + 5
         while True:
             version = self.store.state_version(meeting_id)
-            left = deadline - monotonic()
+            current = monotonic()
+            left = deadline - current
             if version != after_state_version or left <= 0 or self._stop.is_set():
                 return self.store.get_meeting(meeting_id)
+            if heartbeat and current >= next_heartbeat:
+                self.store.touch_mcp_heartbeat(meeting_id)
+                next_heartbeat = current + 5
             self._stop.wait(min(1, left))
 
-    def create_meeting(self, *, title, topic, seat_ids, request_id, scope=None, effort="balanced", max_rounds=5):
+    def create_meeting(self, *, title, topic, seat_ids, request_id, scope=None, effort="balanced", max_rounds=5,
+                       workspace_path=None, enable_round_gate=True):
         context, seq = build_context_snapshot(self.hub, scope)
-        return self.store.create_meeting(title=title, topic=topic, seat_ids=seat_ids, scope=scope, effort=effort,
-                                         max_rounds=max_rounds, context_snapshot=context, source_change_seq=seq,
-                                         request_id=request_id)
+        # 默认启用时保持既有建会请求的幂等摘要。
+        options = {} if enable_round_gate is True else {"enable_round_gate": enable_round_gate}
+        result = self.store.create_meeting(title=title, topic=topic, seat_ids=seat_ids, scope=scope, effort=effort,
+                                           max_rounds=max_rounds, context_snapshot=context, source_change_seq=seq,
+                                           request_id=request_id, workspace_path=workspace_path, **options)
+        return self._notify_relay(result, select=True)
 
     def ingest_web_reply(self, meeting_id, **kwargs):
-        return self.store.ingest_web_reply(meeting_id, **kwargs)
+        return self._notify_relay(self.store.ingest_web_reply(meeting_id, **kwargs))
 
     def submit_mcp_reply(self, task_id, **kwargs):
-        return self.store.submit_mcp_reply(task_id, **kwargs)
+        return self._notify_relay(self.store.submit_mcp_reply(task_id, **kwargs))
 
     def host_interject(self, meeting_id, **kwargs):
-        return self.store.append_host_interject(meeting_id, **kwargs)
+        result = self.store.append_host_interject(meeting_id, **kwargs)
+        self._cancel_obsolete()
+        return self._notify_relay(result)
 
     def pause(self, meeting_id, **kwargs):
-        return self.store.pause_meeting(meeting_id, **kwargs)
+        return self._notify_relay(self.store.pause_meeting(meeting_id, **kwargs))
 
     def resume(self, meeting_id, **kwargs):
-        return self.store.resume_meeting(meeting_id, **kwargs)
+        return self._notify_relay(self.store.resume_meeting(meeting_id, **kwargs))
 
     def cancel(self, meeting_id, **kwargs):
         result = self.store.cancel_meeting(meeting_id, **kwargs)
         self._cancel_obsolete()
-        return result
+        return self._notify_relay(result)
 
     def skip_task(self, task_id, **kwargs):
         result = self.store.skip_task(task_id, **kwargs)
         self._cancel_obsolete()
-        return result
+        return self._notify_relay(result)
 
     def mark_copied(self, task_id, **kwargs):
-        return self.store.mark_copied(task_id, **kwargs)
+        return self._notify_relay(self.store.mark_copied(task_id, **kwargs))
 
     def retry_task(self, task_id, **kwargs):
-        return self.store.retry_task(task_id, **kwargs)
+        return self._notify_relay(self.store.retry_task(task_id, **kwargs))
 
     def add_rounds(self, meeting_id, **kwargs):
-        return self.store.add_rounds(meeting_id, **kwargs)
+        return self._notify_relay(self.store.add_rounds(meeting_id, **kwargs))
 
     def request_claude_review(self, meeting_id, **kwargs):
-        return self.store.request_claude_review(meeting_id, **kwargs)
+        return self._notify_relay(self.store.request_claude_review(meeting_id, **kwargs))
 
     def mark_ready_to_finalize(self, meeting_id, **kwargs):
         result = self.store.mark_ready_to_finalize(meeting_id, **kwargs)
         self._cancel_obsolete()
-        return result
+        return self._notify_relay(result)
 
     def save_finalize_plan(self, meeting_id, **kwargs):
         return self.store.save_finalize_plan(meeting_id, **kwargs)
@@ -227,4 +319,6 @@ class RoundtableEngine:
         return self.store.finalize_meeting(meeting_id, **kwargs)
 
     def archive(self, meeting_id, **kwargs):
-        return self.store.archive_meeting(meeting_id, **kwargs)
+        result = self.store.archive_meeting(meeting_id, **kwargs)
+        self._cancel_obsolete()
+        return self._notify_relay(result)

@@ -56,7 +56,9 @@ def parser(json_errors=False):
     targets = p.add_mutually_exclusive_group()
     targets.add_argument("--platform", dest="platform_ids", action="append")
     targets.add_argument("--all", dest="all_platforms", action="store_true")
-    command("mcp", "启动 stdio 服务").add_argument("--agent", default="user", help="默认操作者")
+    p = command("mcp", "启动 stdio 服务")
+    p.add_argument("--agent", default="user", help="默认操作者")
+    p.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
     command("launcher", "生成项目内快捷方式").add_argument("--name", default="MemHub 管理台")
     p = command("web", "启动本地管理台")
     p.add_argument("--port", default=0, type=int)
@@ -276,6 +278,7 @@ def dispatch(command, root, **params):
         return create_shortcut(root, **params)
     # 目录与收件口即使写入也只打开独立目录库。
     readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox")
+                or command == "mcp" and params.get("readonly", False)
                 or command == "conflicts" and params["action"] == "list"
                 or command == "sync" and params["check"]
                 or command == "web" and not params.get("app")
@@ -313,7 +316,7 @@ def dispatch(command, root, **params):
                      app_mode=params.get("app", False))
     if command == "mcp":
         from .mcp_server import run
-        return run(hub, agent=params["agent"])
+        return run(hub, agent=params["agent"], readonly=readonly)
     if command == "doctor":
         return doctor(hub)
     if command == "init":

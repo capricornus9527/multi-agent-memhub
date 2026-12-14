@@ -9,8 +9,11 @@ import signal
 import subprocess
 import threading
 import tomllib
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from memhub import launcher
+from memhub.models import HubError
 from memhub.web import make_server
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
@@ -179,6 +182,47 @@ def start_server(case, **options):
 
 
 class WebTests(HubCase):
+    def test_picker_child_protocol_and_exclusion(self):
+        path = self.root / "中文-MyWork"
+        path.mkdir()
+        title = '选择 "工作区"'
+        run = subprocess.run
+        # 在真实隔离子进程执行选择器脚本，只替换 Tk，避免创建任何桌面窗口。
+        fake_tk = """
+import os, sys, types
+from unittest.mock import Mock
+window = Mock()
+def askdirectory(*, parent, initialdir, title, mustexist):
+    assert parent is window and mustexist
+    assert initialdir == os.getcwd() and title == '选择 "工作区"'
+    window.withdraw.assert_called_once_with()
+    window.attributes.assert_called_once_with('-topmost', True)
+    window.update.assert_called_once_with()
+    return os.environ['PICK']
+sys.modules['tkinter'] = types.SimpleNamespace(Tk=lambda: window, filedialog=types.SimpleNamespace(
+    askdirectory=askdirectory))
+"""
+
+        def child(args, **kwargs):
+            self.assertEqual(args[:-1], [str(PYTHON), *FLAGS, "-c"])
+            self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(json.loads(kwargs["input"]), dict(title=title, initial_dir=str(self.root)))
+            self.assertNotIn(title, args[-1])
+            with self.assertRaises(HubError) as busy:
+                launcher.pick_directory()
+            self.assertEqual(busy.exception.code, "CONFLICT")
+            args[-1] = fake_tk + args[-1] + "\nwindow.destroy.assert_called_once_with()"
+            return run(args, cwd=self.root, env=dict(environment(self.root), PICK=os.path.normcase(path)),
+                       timeout=10, **kwargs)
+
+        with patch("memhub.launcher.subprocess.run", side_effect=child):
+            self.assertEqual(launcher.pick_directory(initial_dir=str(self.root), title=title), str(path))
+        with patch("memhub.launcher.subprocess.run", side_effect=[OSError(), subprocess.CompletedProcess(
+                [], 0, '{"path":null}')]):
+            with self.assertRaises(HubError):
+                launcher.pick_directory()
+            self.assertIsNone(launcher.pick_directory())
+
     def test_cli_web_and_random_token(self):
         # stderr 上报告真实解释器的 PID，不能仅终止 venv 启动器。
         bootstrap = (

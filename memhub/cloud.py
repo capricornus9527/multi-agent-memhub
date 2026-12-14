@@ -614,9 +614,9 @@ class Cloud:
                         _publish_json(self.backups / f"platforms.conflict.{stamp}.json", conflicts)
                 else:
                     target = remote
-                # 在替换运行库之前拒绝无效的平台注册表。
+                # 只校验，不重写快进快照，确保同步水位对应实际落盘的原始字节。
                 if incoming is not None:
-                    _validate_registry(incoming)
+                    platforms.parse_registry(incoming)
                 fault("pull_before_replace")
                 result = self._replace(sync, old, target, seq, registry, incoming, snapshot_id, diverged)
                 report = sync.refresh_all_after_replace()
@@ -796,45 +796,15 @@ def _ancestors(snapshots, *tips):
     return seen
 
 
-def _validate_registry(raw):
-    try:
-        data = json.loads(raw.decode("utf-8-sig"))
-        if not isinstance(data, dict) or data.keys() - {"overrides", "custom"}:
-            invalid("平台配置格式错误")
-        overrides, custom = data.get("overrides", {}), data.get("custom", [])
-        if not isinstance(overrides, dict) or not isinstance(custom, list):
-            invalid("平台配置格式错误")
-        for key, settings in overrides.items():
-            if (key not in platforms.BUILTIN_PLATFORMS or not isinstance(settings, dict)
-                    or settings.keys() - set(platforms._SETTINGS)):
-                invalid("内置平台覆盖项错误")
-            platforms._platform(dict(settings, id=key))
-        items = {}
-        for item in custom:
-            if not isinstance(item, dict):
-                invalid("自定义平台格式错误")
-            key = platforms._platform(item)["id"]
-            if key in items or key in platforms.BUILTIN_PLATFORMS:
-                invalid("平台 ID 重复")
-            items[key] = item
-        return overrides, items
-    except ValueError as exc:
-        raise HubError("INVALID_ARGUMENT", "无法解析平台注册表") from exc
-
-
 def _merge_registry(local, remote):
     if local is None or local == remote:
         return remote, {}
     if remote is None:
         return local, {}
-    conflicts = {}
-    merged = []
-    for a, b in zip(_validate_registry(local), _validate_registry(remote)):
-        for key in a.keys() & b.keys():
-            if a[key] != b[key]:
-                conflicts[key] = dict(local=a[key], remote=b[key])
-        merged.append(a | b)
-    return compact(dict(overrides=merged[0], custom=list(merged[1].values()))).encode(), conflicts
+    a, b = platforms.parse_registry(local), platforms.parse_registry(remote)
+    conflicts = {key: dict(local=a[key], remote=b[key])
+                 for key in a.keys() & b.keys() if a[key] != b[key]}
+    return compact(platforms.registry_data(a | b)).encode(), conflicts
 
 
 def _payload(conn, mid):

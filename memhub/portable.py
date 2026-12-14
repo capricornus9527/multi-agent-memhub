@@ -20,7 +20,7 @@ from .config import ROOT, project_path
 from .context_pack import _CREDENTIAL, _KEY, _PRIVATE, redact_outbound_text
 from .models import HubError, compact, invalid, is_uuid4, now
 from .prompts import (HOST_LAYOUTS, MAX_FILE_BYTES, _ignored, _local_state, _overlap, _pinned_dir,
-                      _read_bytes, is_reparse_or_link, resolve_host_root_dir)
+                      _read_bytes, is_reparse_or_link, resolve_host_layout, resolve_host_root_dir)
 
 PORTABLE_SCHEMA_VERSION = 1
 MAX_TOTAL_BYTES = 64 * 1024**2
@@ -92,11 +92,11 @@ def _excluded(name):
 
 def _member_parts(name, layouts):
     parts = name.split("/")
-    if (not 2 <= len(parts) <= 64 or parts[0] not in layouts or any(
+    if (not 2 <= len(parts) <= 64 or any(
             not part or len(part) > 255 or _excluded(part) or part.endswith((".", " ")) or Path(part).is_reserved()
             or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)):
         invalid("冷备文件路径或宿主标识无效")
-    layout = layouts[parts[0]]
+    layout = resolve_host_layout(parts[0], layouts=layouts)
     rel = Path(*parts[1:])
     extra = layout.extra_host_rules_glob
     if not (rel == Path(layout.rules_file)
@@ -160,7 +160,8 @@ def _collect(hosts, layouts):
     total = 0
     seen = set()
     for host, base in sorted(hosts.items()):
-        for path in _sources(base, layouts[host], skipped):
+        layout = resolve_host_layout(host, layouts=layouts)
+        for path in _sources(base, layout, skipped):
             name = f"{host}/{path.relative_to(base).as_posix()}"
             _member_parts(name, layouts)
             if name.casefold() in seen:

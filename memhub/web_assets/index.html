@@ -96,12 +96,14 @@
           <div class="row wrap between">
             <div class="row wrap gap-sm">
               <span class="label-muted">选择项目：</span>
+              <button id="manageProjects" class="btn ghost sm" aria-haspopup="dialog">管理项目</button>
               <div id="cmdScopePills" class="row wrap gap-xs" role="group" aria-label="选择当前项目"></div>
             </div>
             <button id="copyUserCardQuick" class="btn ghost sm" disabled>
               <svg><use href="#ic-copy"/></svg>只复制我的个人习惯
             </button>
           </div>
+          <div id="cmdPath" class="project-copy"></div>
           <div class="stat-grid">
             <div class="stat-card" id="statCardProject">
               <span class="stat-k">当前上下文范围</span>
@@ -116,6 +118,7 @@
             <div class="stat-card" id="statCardHandoff">
               <span class="stat-k">正在推进的进度</span>
               <strong id="statHandoffTitle">暂无进行中交接</strong>
+              <div id="handoffPath" class="project-copy"></div>
               <small id="statHandoffHint">有未完工作时可一键接着干</small>
             </div>
           </div>
@@ -126,7 +129,7 @@
           <div class="row wrap between">
             <div>
               <h2>一键打包背景发给 AI</h2>
-              <p class="hint">选好目的后点复制，直接贴进 ChatGPT / Gemini / Claude 网页端或任何新窗口；已自动屏蔽本机私有内容</p>
+              <p class="hint">选好目的后点复制，直接贴进任意 AI 对话窗口；已自动屏蔽本机私有内容</p>
             </div>
             <div class="row wrap gap-xs">
               <button id="toggleAirdrop" class="btn ghost sm"><svg><use href="#ic-upload"/></svg>写进项目目录</button>
@@ -170,7 +173,9 @@
           <!-- 写进项目目录折叠区（空投 .memhub/ACTIVE_BRIEF.md） -->
           <div id="airdropBox" class="sub-box" hidden>
             <div class="row wrap gap-sm">
-              <input id="airdropTargetDir" class="input grow" type="text" placeholder="输入本地项目目录绝对路径，写入 .memhub/ACTIVE_BRIEF.md" autocomplete="off">
+              <input list="airdropPaths" id="airdropTargetDir" class="input grow" type="text" placeholder="输入本地项目目录绝对路径，写入 .memhub/ACTIVE_BRIEF.md" autocomplete="off">
+              <button type="button" id="airdropPick" class="btn ghost sm">选择文件夹…</button>
+              <datalist id="airdropPaths"></datalist>
               <button id="airdropSubmit" class="btn primary sm" disabled>立即写入项目</button>
             </div>
             <small id="airdropResult" class="hint" role="status"></small>
@@ -190,7 +195,7 @@
           <div class="row wrap between">
             <div>
               <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷派活口令（点一下复制发给 AI）</h2>
-              <p class="hint">Antigravity 与 Codex 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
+              <p class="hint">已接入的 AI 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
             </div>
             <button id="addCustomPromptBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新建我的口令</button>
           </div>
@@ -203,7 +208,7 @@
         <div class="info-strip">
           <svg><use href="#ic-spark"/></svg>
           <div>
-            <strong>本机长期记忆画像（Antigravity 与 Codex 对话时会自动维护更新）</strong>
+            <strong>本机长期记忆画像（已接入的 AI 可在对话中更新）</strong>
             <span>—— 换任何 AI 时，这里记下的习惯、方向与规矩都能一键带走；想手动查漏补缺，可点右侧生成更新提示词发给 AI。</span>
           </div>
           <button id="copyProfileRefreshPrompt" class="btn ghost sm push">📋 生成画像更新提示词</button>
@@ -391,7 +396,7 @@
           <div class="row wrap between">
             <div>
               <h2>接入更多 AI 工具</h2>
-              <p class="hint">一键复制配置片段和协作规则，让 Antigravity、Codex 或其他支持 MCP 的工具共用这份本机记忆</p>
+              <p class="hint">一键复制配置片段和协作规则，让支持 MCP 的工具共用这份本机记忆</p>
             </div>
             <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
           </div>
@@ -466,7 +471,7 @@
           <details class="sub-box" id="advancedImportBox">
             <summary><strong>高级：JSON 批量导入（无桌面 AI 时的备用入口）</strong></summary>
             <div class="stack-sm mt-sm">
-              <p class="hint">日常推荐先把网页 AI 聊天要点贴给桌面端 Antigravity / Codex 核实把关后再沉淀；仅在需要手工批量导入 JSON 建议时展开此项。</p>
+              <p class="hint">日常推荐先把网页 AI 聊天要点贴给已接入的桌面 AI 核实把关后再沉淀；仅在需要手工批量导入 JSON 建议时展开此项。</p>
               <div class="row wrap between">
                 <select id="feedbackScope" class="select-sm" aria-label="提取范围"></select>
                 <button id="distillCopyBtn" class="btn ghost sm"><svg><use href="#ic-copy"/></svg>导出待提纯包模板</button>
@@ -490,6 +495,41 @@
     </main>
   </div>
 
+  <dialog id="projectsDialog" class="modal projects" aria-labelledby="projectsTitle">
+    <div class="project-header">
+      <div class="row wrap">
+        <h2 id="projectsTitle">管理项目</h2>
+        <input id="projectSearch" class="input grow" type="search" placeholder="搜索显示名称或原文件夹名" aria-label="搜索项目" autofocus>
+        <button id="projectAdd" class="btn primary sm">+ 添加项目</button>
+        <button class="btn ghost sm" data-close>关闭</button>
+      </div>
+      <div class="project-tabs" role="tablist" aria-label="项目管理">
+        <button role="tab" id="activeTab" aria-controls="projectList" aria-selected="true">我的项目 <span id="activeCount">0</span></button>
+        <button role="tab" id="scanTab" aria-controls="organizer" aria-selected="false" tabindex="-1">扫描与整理 <span id="scanCount" hidden></span></button>
+        <button role="tab" id="archiveTab" aria-controls="archivedList" aria-selected="false" tabindex="-1">已归档 <span id="archiveCount">0</span></button>
+      </div>
+      <p class="hint" id="projectHint"></p>
+      <div id="projectFeedback" class="row wrap" role="status"></div>
+    </div>
+    <div id="projectList" role="tabpanel" aria-labelledby="activeTab"></div>
+    <section id="organizer" role="tabpanel" aria-labelledby="scanTab" hidden>
+      <div class="scan-settings stack-sm">
+        <div id="scanRoots" class="row wrap gap-xs"></div>
+        <div class="row wrap">
+          <button class="btn primary sm" id="pickScanRoot">+ 选择文件夹并扫描…</button>
+          <button class="btn ghost sm" id="scanProjects">重新扫描</button>
+          <button class="project-link" id="manualToggle" aria-expanded="false" aria-controls="manualRoot">手动输入路径</button>
+        </div>
+        <form id="manualRoot" class="row wrap" hidden>
+          <input class="input grow" id="scanRootInput" placeholder="输入根目录绝对路径" aria-label="手动输入根目录" required>
+          <button class="btn ghost sm" type="submit">加入并扫描</button>
+        </form>
+      </div>
+      <div id="scanResults" class="stack"></div>
+    </section>
+    <div id="archivedList" role="tabpanel" aria-labelledby="archiveTab" hidden></div>
+  </dialog>
+
   <!-- 弹窗 1：随手记一条 / 快速编辑画像卡片 -->
   <dialog id="quickAddDialog" class="modal" aria-labelledby="quickAddTitle">
     <form id="quickAddForm" class="stack-sm">
@@ -512,6 +552,7 @@
           </select>
         </label>
       </div>
+      <div id="qaPath" class="project-copy"></div>
       <div class="form-grid" id="qaSlotRow">
         <label id="qaSlotLabel">固定槽位 / 任务代号（选填，规矩/偏好/进度必填）
           <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">
@@ -590,9 +631,12 @@
             <input id="srcLabel" class="input" maxlength="256" placeholder="默认取文件夹名">
           </label>
         </div>
-        <label>本地目录绝对路径 / Zotero 只读接口地址
-          <input id="srcLocation" class="input" required autocomplete="off" spellcheck="false" placeholder="输入已有目录路径，或 http://127.0.0.1:23119/api/users/0/items/top?limit=100">
-        </label>
+        <div class="row wrap end">
+          <label class="grow">本地目录绝对路径 / Zotero 只读接口地址
+            <input id="srcLocation" class="input" required autocomplete="off" spellcheck="false" placeholder="输入已有目录路径，或 http://127.0.0.1:23119/api/users/0/items/top?limit=100">
+          </label>
+          <button type="button" class="btn ghost sm" id="sourcePick">选择文件夹…</button>
+        </div>
         <div class="row wrap between">
           <small class="hint">Zotero 仅支持本机只读 API、JSON 快照或 zotero.sqlite.bak，绝不接触活跃 zotero.sqlite。</small>
           <button type="submit" class="btn primary sm"><svg><use href="#ic-plus"/></svg>添加来源</button>

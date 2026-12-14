@@ -1,16 +1,44 @@
 """Windows 桌面入口。快捷方式的代码路径固定，工作目录和数据根可独立指定。"""
 import base64
 import ctypes
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import unicodedata
 import webbrowser
 
 from .config import ENTRY, PYTHON, ROOT, project_path
 from .models import HubError, invalid
+from .scope import display_workspace_path, validate_project_path
+
+_PICKER_LOCK = threading.Lock()
+_PICKER = """
+import ctypes, json, os, sys
+try:
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except (AttributeError, OSError):
+    pass
+
+import tkinter as tk
+from tkinter import filedialog
+
+options = json.load(sys.stdin)
+initial = options["initial_dir"]
+root = tk.Tk()
+try:
+    root.withdraw()
+    root.attributes("-topmost", True)
+    root.update()
+    path = filedialog.askdirectory(parent=root, title=options["title"], mustexist=True,
+                                   initialdir=initial if initial and os.path.isdir(initial) else None)
+    print(json.dumps({"path": path or None}, ensure_ascii=False))
+finally:
+    root.destroy()
+"""
 
 _SHORTCUT = """
 $ErrorActionPreference = 'Stop'
@@ -22,6 +50,26 @@ $link.WorkingDirectory = $env:MEMHUB_WORKDIR
 $link.IconLocation = $env:MEMHUB_ICON
 $link.Save()
 """
+
+
+def pick_directory(*, initial_dir=None, title="选择文件夹"):
+    """Tk 的创建、事件循环与销毁全部留在子进程主线程。"""
+    if not _PICKER_LOCK.acquire(blocking=False):
+        raise HubError("CONFLICT", "已有文件夹选择窗口，请先完成选择或取消")
+    try:
+        result = subprocess.run(
+            [str(PYTHON), "-B", "-u", "-X", "utf8", "-c", _PICKER],
+            input=json.dumps(dict(initial_dir=initial_dir, title=title)), encoding="utf-8",
+            capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        path = json.loads(result.stdout)["path"]
+        if path is None:
+            return None
+        validate_project_path(path)  # 不能先 realpath 再检查链接
+        return display_workspace_path(path)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        raise HubError("IO_ERROR", "无法打开文件夹选择窗口，请手动输入目录") from exc
+    finally:
+        _PICKER_LOCK.release()
 
 
 def validate_shortcut_name(name):

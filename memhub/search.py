@@ -250,7 +250,8 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
 
 
 def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
-           include_expired=False, include_archived=False, reference_time=None):
+           include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
+           archived_scopes=(), reference_time=None):
     """在同一读快照中排序和计数，只为当前页读取完整正文。"""
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
@@ -258,6 +259,8 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
         invalid("include_expired 必须是布尔值")
     if type(include_archived) is not bool:
         invalid("include_archived 必须是布尔值")
+    if include_archived_scopes is not None and type(include_archived_scopes) is not bool:
+        invalid("include_archived_scopes 必须是布尔值")
     if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
                               or any(k not in KINDS for k in kinds)):
         invalid("kinds 必须是有效的类型列表")
@@ -268,7 +271,11 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     if not clock:
         invalid("评测参考时间不能为空")
 
-    where, params = [], []
+    if include_archived_scopes is None:
+        include_archived_scopes = bool(query) or scope is not None
+    # 两路 FTS 和无词分页共用同一个谓词，不按项目数量展开 SQL 参数。
+    where = ["m.scope NOT IN (SELECT value FROM json_each(?))"]
+    params = ["[]" if include_archived_scopes else json.dumps(list(archived_scopes))]
     if status is not None:
         if status not in ("active", "with_expired", "archived", "recent_7d"):
             invalid("未知的浏览状态")
@@ -293,7 +300,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     if kinds:
         where.append("m.kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
-    filters = " AND ".join(where) or "1"
+    filters = " AND ".join(where)
     if query:
         terms, tri, identifiers, _ = _queries(query)
         scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, None, clock)
@@ -316,6 +323,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
         ORDER BY page.key
     """, (json.dumps(top),)):
         item = dict(row)
+        item["scope_archived"] = item["scope"] in archived_scopes
         item["tags"] = json.loads(item.pop("tags_json"))
         items.append(item)
     return {"items": items, "total_matched": total}
@@ -323,7 +331,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
 
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
-           variant="weighted", reference_time=None, extra_meta=None):
+           variant="weighted", reference_time=None, extra_meta=None, archived_scopes=()):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -376,6 +384,9 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
     for vid in pinned:
         scores.setdefault(vid, 0.0)
     rows = _items(conn, scores, successors, limit, pinned=pinned)
+    for row in rows:
+        if row["scope"] in archived_scopes:
+            row["scope_archived"] = True
     if pinned:
         extra_meta = dict(extra_meta or {}, pinned_heading=PINNED_HEADING)
     return pack(rows, needles, token_budget, budget_mode, extra_meta)

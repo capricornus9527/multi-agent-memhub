@@ -11,10 +11,10 @@ import uuid
 
 from .config import ROOT, project_path
 from .db import SCHEMA_VERSION, Database, file_lock, invalid_parents
-from .local_state import LocalState
+from .local_state import LocalState, project_binding, project_stamp
 from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, fault, flag,
                      invalid, is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
-from .scope import is_reserved_scope, resolve_scope
+from .scope import is_reserved_scope, project_path_key, resolve_scope, validate_project_path
 
 
 def _alignment(resolution):
@@ -47,6 +47,74 @@ def _unique_keys(pairs):
             invalid(f"JSON 键重复 {key}")
         result[key] = value
     return result
+
+
+def _pending_scopes(conn):
+    rows = conn.execute("""
+        SELECT entity_key, CASE WHEN json_valid(entity_key) THEN json_extract(entity_key,'$[0]') END,
+               json_extract(local_json,'$.memory.scope'), json_extract(remote_json,'$.memory.scope')
+        FROM sync_conflict WHERE resolved_at IS NULL
+    """)
+    return {name for row in rows for name in row if isinstance(name, str)}
+
+
+def _project_names(conn, snapshot):
+    return snapshot["paths_by_scope"].keys() | {r[0] for r in conn.execute(
+        "SELECT scope FROM memory UNION SELECT scope FROM scope_meta")}
+
+
+def _require_project(conn, snapshot, scope):
+    from .cloud import _aliases
+
+    if is_reserved_scope(scope) or scope in _aliases(conn):
+        raise HubError("CONFLICT", "请使用非保留的规范项目名称")
+    if scope not in _project_names(conn, snapshot):
+        raise HubError("NOT_FOUND", "项目不存在")
+
+
+def _binding_check(conn, snapshot, scope, path):
+    if path is None:
+        return None
+    result = resolve_scope(conn, snapshot, explicit_scope=scope, workspace_path=path, binding_check=True)
+    if result["alignment"]:
+        raise HubError("CONFLICT", f"目录与 {result['alignment']['source']} 的项目归属冲突")
+    if result["workspace_dir"] != path or snapshot["path_to_scope"].get(path) not in (None, scope):
+        raise HubError("CONFLICT", "目录已变化或被其他项目占用")
+    return result["binding_context"]
+
+
+def _removal_blockers(conn):
+    from .cloud import _aliases
+
+    aliases = _aliases(conn)
+    return aliases.keys() | set(aliases.values()) | _pending_scopes(conn)
+
+
+def _can_remove(scope, has_memory, blockers):
+    return not is_reserved_scope(scope) and not has_memory and scope not in blockers
+
+
+def project_actors(conn, scope=None):
+    """首页、按需状态和善后回执共用版本历史口径。"""
+    sql = """
+        SELECT m.scope, v.actor, CASE WHEN v.actor IN ('user','human') THEN 'human' ELSE 'agent' END AS kind,
+               max(v.created_at) AS last_active_at
+        FROM version v JOIN memory m USING(mid)
+    """
+    if scope is not None:
+        sql += " WHERE m.scope=?"
+    sql += " GROUP BY m.scope,v.actor ORDER BY last_active_at DESC,v.actor"
+    actors = {}
+    for row in conn.execute(sql, () if scope is None else (scope,)):
+        item = dict(row)
+        actors.setdefault(item.pop("scope"), []).append(item)
+    return actors
+
+
+def _removal_state(conn, scope):
+    row = conn.execute("SELECT updated_at,updated_device FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+    has_memory = conn.execute("SELECT 1 FROM memory WHERE scope=? LIMIT 1", (scope,)).fetchone()
+    return row, _can_remove(scope, has_memory, _removal_blockers(conn))
 
 
 class Service:
@@ -210,10 +278,13 @@ class Service:
             scope = row["scope"]
         else:
             scope = payload["scope"]
-        resolution = self._scope(conn, scope, workspace_path)
+        state = self.local_state.project_snapshot() if operation == "handoff" or workspace_path is not None else {}
+        resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
         if operation != "supersede":
             payload["scope"] = line(resolution["scope"], "scope")
         result = self._append(conn, operation, check_duplicates=operation == "record" and not force, **payload)
+        if operation == "handoff" and resolution["scope"] in state["archived_scopes"]:
+            result["scope_archived"] = True
         return result | _alignment(resolution), resolution
 
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
@@ -431,20 +502,24 @@ class Service:
 
     def recall(self, scope=None, query="", *, workspace_path=None, **options):
         from .search import recall
+        state = self.local_state.project_snapshot()
         with self.db.read_strict() as conn:
-            resolution = self._scope(conn, scope, workspace_path)
-            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution), **options)
+            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution),
+                          archived_scopes=state["archived_scopes"], **options)
 
     def browse(self, *, scope=None, workspace_path=None, query="", kinds=None, actor=None, status=None, limit=50,
-               include_expired=False, include_archived=False, reference_time=None, strict=True):
+               include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
+               reference_time=None, strict=True):
         from .search import browse
+        state = self.local_state.project_snapshot()
         with (self.db.read_strict() if strict else self.db.read()) as conn:
-            state = self.local_state.read_readonly()
             scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
             if workspace_path is not None:
                 scope = line(scope, "工作区作用域")
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
                           actor=actor, status=status, reference_time=reference_time,
+                          include_archived_scopes=include_archived_scopes, archived_scopes=state["archived_scopes"],
                           include_expired=include_expired, include_archived=include_archived)
 
     def timeline(self, *, mid=None, scope=None, kind=None, limit=50, workspace_path=None):
@@ -479,8 +554,188 @@ class Service:
                 items.append(item)
         return {"items": items, **_alignment(resolution)}
 
+    def create_project(self, display_name, workspace_path=None):
+        from .cloud import _aliases
+
+        name = line(display_name, "display_name")
+        if is_reserved_scope(name):
+            invalid("项目不能使用保留作用域名称")
+        path = validate_project_path(workspace_path) if workspace_path is not None else None
+        device = self.device_id
+        snapshot = self.local_state.project_snapshot()
+        with self.db.write() as conn:
+            used = _project_names(conn, snapshot) | _aliases(conn).keys()
+            scope = name
+            number = 1
+            while scope in used:
+                number += 1
+                suffix = f"-{number}"
+                scope = name[:256 - len(suffix)] + suffix
+            context = _binding_check(conn, snapshot, scope, path)
+            stamp = project_stamp(snapshot)
+            conn.execute("INSERT INTO scope_meta(scope,display_name,updated_at,updated_device) VALUES(?,?,?,?)",
+                         (scope, name, stamp, device))
+        receipt = dict(scope=scope, workspace_path=path, updated_at=stamp, updated_device=device)
+        try:
+            applied = self.local_state.change_project_binding(scope, snapshot, path=path, context=context,
+                                                              created_at=stamp)
+        except (HubError, OSError):
+            applied = False
+        return dict(scope=scope, receipt=receipt, status="ok" if applied else "pending")
+
+    def update_project_prefs(self, scope, **changes):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+        return self.local_state.update_project_prefs(scope, **changes)
+
+    def archive_project(self, scope):
+        """归档只改变本机偏好，回执包含历史参与者和归档前的全部绑定。"""
+        scope = line(scope, "scope")
+        state = self.local_state.project_snapshot()
+        with self.db.read_strict() as conn:
+            _require_project(conn, state, scope)
+            name = conn.execute("SELECT display_name FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+            actors = project_actors(conn, scope).get(scope, [])
+        paths = project_binding(state, scope)["paths"]
+        result = self.local_state.update_project_prefs(scope, archived=True)
+        return dict(result, former_name=(name and name[0]) or scope, old_paths=paths, new_paths=paths.copy(),
+                    actors=actors)
+
+    def active_handoffs(self, scope):
+        """恢复弹窗读取整个项目的当前交接，不受首页分页限制。"""
+        scope = line(scope, "scope")
+        state = self.local_state.project_snapshot()
+        with self.db.read_strict() as conn:
+            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=None)["scope"]
+            archived = scope in state["archived_scopes"]
+            return [dict(row, scope_archived=archived) for row in conn.execute("""
+                SELECT m.mid,m.scope,m.slot,v.title,v.vuid,v.created_at
+                FROM memory m JOIN current_version v USING(mid)
+                WHERE m.scope=? AND m.kind='handoff' AND m.archived_at IS NULL
+                  AND (v.expires_at IS NULL OR v.expires_at>?)
+                ORDER BY v.created_at DESC,v.vid DESC
+            """, (scope, now()))]
+
+    def undo_project_archive(self, scope, *, expected_archived_at):
+        """即时撤销只比较本机凭证，绝不修改交接。"""
+        line(expected_archived_at, "expected_archived_at")
+        return self.local_state.update_project_prefs(scope, archived=False,
+                                                     expected_archived_at=expected_archived_at)
+
+    def restore_project(self, scope, *, expected_archived_at, archive_handoffs=None):
+        """pending 后仅携带原 expected_archived_at 重试，不再提交交接名单。"""
+        from .sync import Sync
+
+        scope = line(scope, "scope")
+        line(expected_archived_at, "expected_archived_at")
+        if is_reserved_scope(scope):
+            invalid("保留作用域不能恢复归档")
+        if archive_handoffs is not None and not isinstance(archive_handoffs, list):
+            invalid("archive_handoffs 必须为列表")
+        selected = {}
+        for item in archive_handoffs or ():
+            if (not isinstance(item, dict) or item.keys() != {"mid", "expected_vuid"}
+                    or not is_uuid4(item["expected_vuid"])):
+                invalid("每项须提供 mid 和 expected_vuid")
+            mid = _check_mid(item["mid"])
+            if mid in selected:
+                invalid("重复的交接 mid")
+            selected[mid] = item["expected_vuid"]
+
+        archived, skipped = [], []
+        result = dict(scope=scope, archived_handoffs=archived, skipped_handoffs=skipped)
+        if selected:
+            device = self.device_id
+            with self.db.write() as conn:
+                # 等到写锁后再取无锁快照，拒绝排队期间已失效的归档凭证。
+                state = self.local_state.project_snapshot()
+                if state["project_prefs"].get(scope, {}).get("archived_at") != expected_archived_at:
+                    return dict(result, status="skipped", skipped_handoffs=list(selected))
+                _require_project(conn, state, scope)
+                stamp = now()
+                for mid, vuid in selected.items():
+                    changed = conn.execute("""
+                        UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
+                        WHERE mid=? AND scope=? AND kind='handoff' AND archived_at IS NULL
+                          AND EXISTS (SELECT 1 FROM current_version v WHERE v.mid=memory.mid AND v.vuid=?)
+                    """, (stamp, stamp, device, mid, scope, vuid))
+                    (archived if changed.rowcount else skipped).append(mid)
+            if archived:
+                try:
+                    Sync(self).refresh_index()
+                    result["sync_status"] = "synced"
+                except (HubError, OSError, UnicodeError, sqlite3.Error):
+                    logging.exception("交接已收起，Markdown 目录待刷新")
+                    result["sync_status"] = "pending"
+
+        try:
+            local = self.undo_project_archive(scope, expected_archived_at=expected_archived_at)
+        except (HubError, OSError):
+            local = None
+        if local is None or (archived and local["status"] != "ok"):
+            return dict(result, status="pending", archived_at=expected_archived_at)
+        return result | local
+
+    def rebind_project(self, scope, old_path, workspace_path):
+        """old_path 为空表示增绑，workspace_path 为空表示仅解绑指定路径。"""
+        scope = line(scope, "scope")
+        old = project_path_key(old_path) if old_path is not None else None
+        path = validate_project_path(workspace_path) if workspace_path is not None else None
+        if not old and not path:
+            invalid("须指定旧路径或新路径")
+        snapshot = self.local_state.project_snapshot()
+        if old and old not in project_binding(snapshot, scope)["paths"]:
+            raise HubError("CONFLICT", "旧目录已不属于此项目")
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+            context = _binding_check(conn, snapshot, scope, path)
+        if not self.local_state.change_project_binding(scope, snapshot, old_path=old, path=path, context=context):
+            raise HubError("CONFLICT", "目录归属或配置已变化")
+        return dict(status="ok", scope=scope)
+
+    def unbind_project(self, scope):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+        if not self.local_state.change_project_binding(scope, snapshot, unbind_all=True):
+            raise HubError("CONFLICT", "项目目录绑定已变化")
+        return dict(status="ok", scope=scope)
+
+    def can_remove(self, scope):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.write() as conn:
+            row, allowed = _removal_state(conn, scope)
+            return allowed and (row is not None or scope in snapshot["paths_by_scope"])
+
+    def remove_project(self, scope, *, receipt=None):
+        """手动移出不传凭证。批量撤销逐项调用，任何过期凭证都不能退化为手动移出。"""
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        binding = project_binding(snapshot, scope)
+        with self.db.write() as conn:
+            row, allowed = _removal_state(conn, scope)
+            if receipt is not None:
+                path = binding["workspace_path"]
+                if (not allowed or not row or (binding["paths"] and not path)
+                        or receipt != dict(scope=scope, workspace_path=path, **row)):
+                    return dict(scope=scope, status="skipped")
+            elif not allowed:
+                raise HubError("CONFLICT", "保留作用域、含记忆、有效别名或未决冲突的项目不能移出")
+            elif not row and scope not in snapshot["paths_by_scope"]:
+                return dict(scope=scope, status="skipped")
+            conn.execute("DELETE FROM scope_meta WHERE scope=?", (scope,))
+        try:
+            applied = self.local_state.change_project_binding(scope, snapshot, remove=True)
+        except (HubError, OSError):
+            applied = False
+        return dict(scope=scope, status="ok" if applied else "pending")
+
     def meta(self, *, scope=None, workspace_path=None):
-        state = self.local_state.read_readonly()
+        state = self.local_state.project_snapshot()
         clock = now()
         with self.db.read_strict() as conn:
             stats = {r["scope"]: dict(r) for r in conn.execute("""
@@ -491,12 +746,15 @@ class Service:
             metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
             hints = state["dir_hints"]
             scopes = []
-            for name in sorted(stats.keys() | metadata.keys() | hints.keys()):
+            blockers = _removal_blockers(conn)
+            for name in sorted(stats.keys() | metadata.keys() | state["paths_by_scope"].keys()):
                 info = metadata.get(name)
                 scopes.append(dict(stats.get(name, dict(scope=name, total=0, active=0)),
                                    display_name=info["display_name"] if info else "",
                                    aliases=json.loads(info["aliases_json"]) if info else [],
-                                   dir_hints=hints.get(name, [])))
+                                   dir_hints=list(hints.get(name, ())),
+                                   can_remove=_can_remove(name, name in stats, blockers),
+                                   **project_binding(state, name)))
             result = dict(schema_version=SCHEMA_VERSION, kinds=list(KINDS),
                           required_slot_kinds=sorted(REQUIRED_SLOT), scopes=scopes)
             if scope is None and workspace_path is None:
@@ -516,7 +774,7 @@ class Service:
                 if row["expires_at"] is None or row["expires_at"] > clock:
                     counts[row["kind"]] += 1
                     if row["kind"] == "handoff":
-                        handoffs.append(dict(row))
+                        handoffs.append(dict(row, scope_archived=name in state["archived_scopes"]))
             return dict(result, resolved_scope=name, scope_resolution=resolution, kind_counts=counts,
                         active_handoffs=handoffs, slots=slots, **_alignment(resolution))
 
@@ -529,27 +787,22 @@ class Service:
         if source == target or is_reserved_scope(source) or type(dry_run) is not bool:
             invalid("源作用域不能是保留名称或等于目标，dry_run 必须为布尔值")
         sync = Sync(self)
+        device = None if dry_run else self.device_id
+        state = self.local_state.project_snapshot()
 
         def preview(conn):
             aliases = _aliases(conn)
             if source in aliases or (target in aliases and not is_reserved_scope(target)):
                 invalid("请使用合并后的规范作用域名称")
             count = conn.execute("SELECT count(*) FROM memory WHERE scope=?", (source,)).fetchone()[0]
-            if conn.execute("""
-                    SELECT 1 FROM sync_conflict WHERE resolved_at IS NULL AND (
-                        entity_key=:scope OR (CASE WHEN json_valid(entity_key)
-                            THEN json_extract(entity_key,'$[0]') END)=:scope
-                        OR json_extract(local_json,'$.memory.scope')=:scope
-                        OR json_extract(remote_json,'$.memory.scope')=:scope)
-                    LIMIT 1""", {"scope": source}).fetchone():
+            if source in _pending_scopes(conn):
                 error = HubError("CONFLICT_PENDING", "存在涉及该作用域的未决同步冲突，请先处理冲突")
                 if not dry_run:
                     raise error
                 return dict(dry_run=True, source_scope=source, target_scope=target,
                             move_count=count, conflicts=[error.as_dict()["error"]], can_merge=False)
             if not count and not conn.execute("SELECT 1 FROM scope_meta WHERE scope=?", (source,)).fetchone():
-                state = self.local_state.read_readonly()
-                if source not in state["path_to_scope"].values() and source not in state["dir_hints"]:
+                if source not in state["paths_by_scope"]:
                     error = HubError("NOT_FOUND", "源作用域不存在")
                     if not dry_run:
                         raise error
@@ -577,7 +830,6 @@ class Service:
         with file_lock(sync.lock):
             with self.db.read() as conn:
                 old = sync.clean_before_replace(conn, scope=source, target=target)
-            device = self.device_id
             with self.db.write() as conn:
                 report = preview(conn)
                 if report["conflicts"]:
@@ -598,13 +850,13 @@ class Service:
                         updated_at=excluded.updated_at, updated_device=excluded.updated_device
                 """, (target, compact(sorted(names)), stamp, device))
             report["sync"] = sync.refresh_all_after_replace(mids=mids)
-            try:
-                self.local_state.remap_scope(source, target)
-                report["local_state_status"] = "synced"
-            except (HubError, OSError):
-                logging.exception("作用域已合并，本机映射待重试")
-                report["local_state_status"] = "pending"
-            return report
+        try:
+            self.local_state.remap_scope(source, target)
+            report["local_state_status"] = "synced"
+        except (HubError, OSError):
+            logging.exception("作用域已合并，本机映射待重试")
+            report["local_state_status"] = "pending"
+        return report
 
     def sync(self, *, check=False, limit=None, mid=None, workspace_path=None):
         from .sync import Sync

@@ -131,12 +131,13 @@
 .rt-roster .rt-avatar { width: 23px; margin-left: -4px; box-shadow: 0 0 0 2px var(--card); }
 
 /* 群信息和画布 */
-.rt-chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto; }
+.rt-chat { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
 .rt-head { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
 .rt-title { font-size: 16px; }
 .rt-head .rt-line + .rt-line { flex-wrap: wrap; gap: 12px; }
 .rt-progress { font-size: 12px; font-weight: 600; color: var(--muted); white-space: nowrap; }
 .rt-project { max-width: 150px; padding: 3px 8px; color: var(--ink); }
+.rt-readonly { padding: 3px 8px; color: var(--primary); background: var(--primary-soft); white-space: nowrap; }
 .rt-sync { flex: none; display: inline-flex; align-items: center; gap: 8px; color: var(--rt-positive); font-size: 12px; }
 .rt-sync::before {
   content: "";
@@ -252,6 +253,26 @@
 .rt-stale { background: var(--warn-soft); border-color: var(--warn); }
 .rt-stale .btn.link:first-of-type { color: var(--rt-warm); }
 .rt-notice.rt-error { background: var(--danger-soft); color: var(--danger); }
+.rt-health:not(:empty) { margin: 12px auto; max-width: 560px; }
+.rt-work-alert, .rt-gate { padding: 10px 12px; background: var(--warn-soft); color: var(--rt-warm); }
+.rt-follow, .rt-task .btn.rt-rewake { font-size: 12px; color: var(--muted); }
+.rt-task .btn.rt-rewake:hover, .rt-task .btn.rt-rewake:focus-visible { text-decoration: underline; }
+.rt-work-warning { font-size: 12px; color: var(--rt-warm); overflow-wrap: anywhere; }
+.rt-clip, .rt-mode { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rt-clip {
+  padding: 7px 16px;
+  font-size: 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.rt-clip strong { font-weight: 600; }
+.rt-clip-hint { flex: 1 1 140px; color: var(--muted); }
+.rt-clip[data-warning="true"] { background: var(--warn-soft); }
+.rt-clip[data-warning="true"] .rt-clip-hint { color: var(--rt-warm); }
+.rt-clip .btn[aria-pressed="true"] { color: var(--rt-positive); }
+.rt-final-guide { display: grid; gap: 4px; flex: 1 1 230px; }
+.rt-final-guide small, .rt-mode small { color: var(--muted); }
 .rt-finish { padding: 9px 16px; border-top: 1px solid var(--border); font-size: 13px; }
 .rt-result { width: 100%; max-height: 28vh; overflow: auto; }
 .rt-result summary { cursor: pointer; font-weight: 600; padding: 5px; }
@@ -272,9 +293,12 @@
 .rt-field { padding: 0; border: 0; margin: 0; }
 .rt-field legend { padding: 0; margin-bottom: 6px; }
 .rt-field > small { display: block; margin-top: 6px; font-weight: 400; }
+.rt-mode, .rt-workspace-toggle + .rt-workspace-toggle { margin-top: 8px; }
+.rt-mode label { display: flex; align-items: center; gap: 8px; flex-direction: row; }
+.rt-shell [hidden] { display: none; }
 .rt-field .rt-confidential { padding: 6px 9px; color: var(--rt-warm); background: var(--warn-soft); border-radius: var(--radius-sm); }
 .rt-choices, .rt-levels, .rt-settings { display: grid; gap: 8px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.rt-choices .rt-choice, .rt-levels .rt-choice {
+.rt-choices .rt-choice, .rt-levels .rt-choice, .rt-field .rt-workspace-toggle {
   flex-direction: row;
   align-items: center;
   padding: 9px;
@@ -292,6 +316,8 @@
 .rt-levels { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .rt-levels .rt-choice { justify-content: center; }
 .rt-settings { grid-template-columns: minmax(0, 2fr) minmax(120px, 1fr); }
+.rt-workspace { display: grid; gap: 6px; margin-top: 8px; }
+.rt-workspace small { font-weight: 400; }
 .rt-dialog .rt-error:empty { display: none; }
 
 /* 只滚动设置内容，保留标题与保存按钮。 */
@@ -317,8 +343,8 @@ dialog.rt-appearance {
 .rt-section, .rt-reserve { padding: 18px 0; }
 .rt-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; border-bottom: 1px solid var(--border); }
 .rt-section .rt-line, .rt-nick-head, .rt-chips { flex-wrap: wrap; }
-.rt-themes, .rt-hosts { display: grid; gap: 10px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.rt-hosts { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.rt-themes, .rt-hosts { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.rt-hosts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .rt-theme, .rt-host, .rt-chip {
   border: 1px solid var(--border);
   background: var(--surface);

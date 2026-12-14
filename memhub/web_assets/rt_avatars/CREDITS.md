@@ -13,8 +13,8 @@
 
 ## 群主（Host）头像说明
 
-- `storybook_host_raiden.webp`、`storybook_host_cyrene.webp`、`sticker_host_*` 等为本地个人圆桌自定义头像素材，仅用于本机非商业个人展示。
+- `storybook_host_*.webp`、`sticker_host_*.webp` 以及 `storybook_hunyuan.webp` / `sticker_hunyuan.webp` / `storybook_wenxin.webp` / `sticker_wenxin.webp` 等为本地个人圆桌自定义头像素材，仅用于本机非商业个人展示。
 
 ## 商标声明
 
-「Claude」「ChatGPT」「Codex」「Gemini」「DeepSeek」「Qwen」「Kimi」「Grok」「GLM」「豆包」「MiniMax」等均为各自公司的商标，本模块为非官方个人工具扩展，与上述公司无关。
+「Claude」「ChatGPT」「Codex」「Gemini」「DeepSeek」「Qwen」「Kimi」「Grok」「GLM」「豆包」「MiniMax」「混元」「文心一言」等均为各自公司的商标，本模块为非官方个人工具扩展，与上述公司无关。

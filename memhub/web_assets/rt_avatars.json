@@ -9,28 +9,17 @@
       "id": "sticker",
       "title": "趴桌萌贴 Q 版",
       "description": "探头贴纸大头风格，轻快活泼"
-    },
-    {
-      "id": "minimal",
-      "title": "极简矢量",
-      "description": "纯净清爽线性图标"
     }
   ],
   "host": {
     "default_name": "群主",
     "default_avatar": "host_raiden",
     "alias_presets": ["群主", "饲养员", "指挥官", "开拓者"],
-    "minimal_file": "rt_avatar_host.svg",
     "avatars": [
       {"id": "host_raiden", "label": "雷电将军"},
       {"id": "host_cyrene", "label": "昔涟"},
       {"id": "host_stelle", "label": "星"},
-      {"id": "host_march7th", "label": "三月七"},
-      {
-        "id": "host_minimal",
-        "label": "极简默认",
-        "minimal_file": "rt_avatar_host.svg"
-      }
+      {"id": "host_march7th", "label": "三月七"}
     ]
   },
   "seats": [
@@ -41,7 +30,6 @@
       "fun_name": "反重力猫猫",
       "alias_presets": ["反重力猫猫", "星月哈基咪", "反重力(AGY)", "魔术猫娘", "Antigravity"],
       "avatar_key": "antigravity",
-      "minimal_file": "rt_avatar_antigravity.svg",
       "color": "antigravity",
       "skins": []
     },
@@ -52,7 +40,6 @@
       "fun_name": "防御龙",
       "alias_presets": ["防御龙", "星辰龙娘", "披甲龙龟", "代码龙娘", "Codex"],
       "avatar_key": "codex",
-      "minimal_file": "rt_avatar_codex.svg",
       "color": "codex",
       "skins": []
     },
@@ -63,7 +50,6 @@
       "fun_name": "克劳德大小姐",
       "alias_presets": ["克劳德大小姐", "圣女大小姐", "风纪委员", "大龙虾", "Claude"],
       "avatar_key": "claude",
-      "minimal_file": "rt_avatar_claude.svg",
       "color": "claude",
       "skins": [
         {"id": "claude", "label": "大小姐"},
@@ -77,7 +63,6 @@
       "fun_name": "白龙娘",
       "alias_presets": ["白龙娘", "小龙娘", "贪财白龙", "大姐大", "ChatGPT"],
       "avatar_key": "web_chatgpt",
-      "minimal_file": "rt_avatar_chatgpt.svg",
       "color": "chatgpt",
       "skins": []
     },
@@ -88,7 +73,6 @@
       "fun_name": "哈基咪",
       "alias_presets": ["哈基咪", "极其猫", "双子猫娘", "香蕉猫猫", "Gemini"],
       "avatar_key": "web_gemini",
-      "minimal_file": "rt_avatar_gemini.svg",
       "color": "gemini",
       "skins": []
     },
@@ -99,7 +83,6 @@
       "fun_name": "蓝色大肥鱼",
       "alias_presets": ["蓝色大肥鱼", "大肥鱼", "鲸鱼娘", "干饭鱼", "DeepSeek"],
       "avatar_key": "deepseek",
-      "minimal_file": "",
       "color": "deepseek",
       "skins": []
     },
@@ -110,7 +93,6 @@
       "fun_name": "千问娘",
       "alias_presets": ["千问娘", "通义千金", "杭州外包", "阿里姬", "Qwen"],
       "avatar_key": "qwen",
-      "minimal_file": "",
       "color": "qwen",
       "skins": []
     },
@@ -121,7 +103,6 @@
       "fun_name": "月亮娘",
       "alias_presets": ["月亮娘", "月之暗面", "长文卷王", "Kimi 酱", "Kimi"],
       "avatar_key": "kimi",
-      "minimal_file": "",
       "color": "kimi",
       "skins": []
     },
@@ -132,7 +113,6 @@
       "fun_name": "小恶魔",
       "alias_presets": ["小恶魔", "乐子人", "巨斧辣妹", "马斯克嘴替", "Grok"],
       "avatar_key": "grok",
-      "minimal_file": "",
       "color": "grok",
       "skins": []
     },
@@ -143,7 +123,6 @@
       "fun_name": "黑狐狸",
       "alias_presets": ["黑狐狸", "心机涨价狐", "智谱娘", "清言酱", "GLM"],
       "avatar_key": "glm",
-      "minimal_file": "",
       "color": "glm",
       "skins": []
     },
@@ -154,7 +133,6 @@
       "fun_name": "豆包妹妹",
       "alias_presets": ["豆包妹妹", "显眼包", "奶龙", "字节妹妹", "豆包"],
       "avatar_key": "doubao",
-      "minimal_file": "",
       "color": "doubao",
       "skins": []
     },
@@ -165,7 +143,6 @@
       "fun_name": "海螺娘",
       "alias_presets": ["海螺娘", "片场小导演", "甜妹歌姬", "MiniMax"],
       "avatar_key": "minimax",
-      "minimal_file": "",
       "color": "minimax",
       "skins": []
     },
@@ -175,8 +152,7 @@
       "default_name": "混元",
       "fun_name": "混元娘",
       "alias_presets": ["混元娘", "算盘娘", "鹅厂元宝", "混元"],
-      "avatar_key": "",
-      "minimal_file": "",
+      "avatar_key": "hunyuan",
       "color": "hunyuan",
       "skins": []
     },
@@ -186,20 +162,8 @@
       "default_name": "文心一言",
       "fun_name": "文心娘",
       "alias_presets": ["文心娘", "方块娘", "轮椅娘", "文心一言"],
-      "avatar_key": "",
-      "minimal_file": "",
+      "avatar_key": "wenxin",
       "color": "wenxin",
-      "skins": []
-    },
-    {
-      "seat_id": "workbuddy",
-      "stage": 2,
-      "default_name": "WorkBuddy",
-      "fun_name": "打工搭子",
-      "alias_presets": ["打工搭子", "搭档娘", "Buddy 酱", "企鹅工友", "WorkBuddy"],
-      "avatar_key": "",
-      "minimal_file": "",
-      "color": "workbuddy",
       "skins": []
     }
   ]

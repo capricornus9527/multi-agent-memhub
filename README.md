@@ -1,26 +1,78 @@
 # 共享记忆中枢 MemHub
 
-多个本机智能体通过各自的 stdio 服务共用同一份 SQLite 数据。记忆有稳定的 `mid`，每次续写生成本库版本号 `vid` 和跨设备版本标识 `vuid`。日常检索返回未归档的当前版本。标题、标签和正文可在 Markdown 视图中编辑。
+面向多 AI 工具协同的**本地优先（Local-First）共享记忆中枢、项目管理台与多 AI 圆桌协作台**。
 
-## 在项目根目录启动
+多个本机 AI 客户端（Antigravity、Codex、Claude、Cursor 等任意支持 MCP 或 CLI 的工具）通过各自的 stdio MCP 服务共用同一份本地 SQLite 数据库（`data/hub.sqlite3`），并配有一套开箱即用的本地 Web / 独立 App 管理台。
+
+## 核心能力一览
+
+- **跨平台共享记忆**：每条记忆拥有稳定 `mid`、本库版本 `vid` 与跨设备 `vuid`，支持决策 / 避坑 / 事实 / 偏好 / 任务交接五类结构化沉淀、全文检索与双向 Markdown 同步。
+- **项目管理与安全归档**：管理台内置「我的项目 / 扫描与整理 / 已归档」三栏面板，支持 Windows 原生文件资源管理器选目录、自动识别已有未关联项目与搬家目录、安全归档（不删文件不删记忆、保留未完交接原貌、历史记忆仍可直接搜索翻阅）及平台参与足迹展示。
+- **多 AI 圆桌会议（Wave 7）**：支持本机 CLI 自动席位（Antigravity / Codex，统一只读隔离）、ChatGPT 桌面端 MCP 席位与网页 AI（Gemini / 混元 / 文心等）剪贴板接力并行讨论，群主可随时插话、追加轮次或触发独立冷审。
+- **5 秒项目唤醒与接力（Wave 3）**：一键打包项目置顶硬红线、活跃交接、近期决策与个人说明书（自动脱敏且排除 `private`），直接粘贴给任意网页 AI 或空投至 `.memhub/ACTIVE_BRIEF.md`。
+- **本地资料目录与桌面收件口（Wave 4）**：物理隔离的本地资料索引（Jupyter / Zotero / 项目文档 / 办公文件夹）与可一键撤销的桌面文件整理助手。
+- **多宿主规则治理与私有云盘双机同步（Wave 5 + Cloud）**：动态支持任意自定义宿主 ID 的全局规则与 Skill 漂移检测、冷备迁移，以及基于不可变快照的跨设备云盘同步与可视化冲突裁决。
+
+## 5 分钟快速上手（新机器 / 任意克隆路径）
+
+**环境要求**：Windows 10/11、Python 3.12+（自带 SQLite ≥ 3.45）。核心代码全部使用 Python 标准库，仅 MCP 协议层需安装官方 `mcp==2.3.0`。
+
+### 1. 克隆仓库并准备虚拟环境
+
+将本仓库克隆到本机**任意不含符号链接的普通目录**，在项目根目录打开 PowerShell：
 
 ```powershell
-$py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
+python -m venv .venv
+.\.venv\Scripts\pip.exe install mcp==2.3.0
+```
+
+### 2. 初始化并启动可交互管理台
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
 & $py -B -u -X utf8 hub.py init
 & $py -B -u -X utf8 hub.py doctor
 & $py -B -u -X utf8 hub.py verify
-& $py -B -u -X utf8 hub.py launcher
+& $py -B -u -X utf8 hub.py web --app
 ```
 
-首次运行 `launcher` 后，双击项目内的 **MemHub 管理台.lnk**，即可浏览记忆、比较版本、同步 Markdown、处理冲突和导出平台配置。关闭最后一个窗口后，服务默认等待 3 秒自动退出。也可直接运行 `& $py -B -u -X utf8 hub.py web --app`。
+打开管理台后：
+- 在「发给 AI」的项目栏点击 **「管理项目」**，可直接通过系统文件资源管理器选择项目目录、扫描整理已有文件夹、置顶常用项目或安全归档旧项目。
+- 在「设置与同步 → 平台接入」中一键复制对应平台的 MCP 配置（JSON / TOML）或 CLI 片段，粘贴到你使用的 AI 客户端即可接入（也可自由新增任意自定义 AI 平台）。
+- 关闭最后一个窗口后，后台服务默认等待 3 秒自动退出；如需普通浏览器标签页打开，可使用 `hub.py web --open`（按 `Ctrl+C` 停止）。
 
-在普通浏览器中使用 `web --open`，或用 `web` 打印启动地址，这两种模式按 Ctrl+C 停止。详细操作见[使用手册](docs/USAGE.md)。[设计说明](docs/DESIGN.md)记录版本链、检索计分、同步恢复、测试方法和实测数据。
+### 3. 一键生成本机带图标快捷方式
+
+在项目根目录的 PowerShell 运行：
+
+```powershell
+.\创建管理台快捷方式.ps1
+```
+
+即可在仓库根目录生成带图标的 **MemHub 管理台.lnk**（可复制到桌面或固定到开始菜单），以后双击即开。换电脑或移动仓库目录后，在新路径重新运行一次即可；`*.lnk` 已由 `.gitignore` 忽略，不会污染 Git 仓库。若系统限制运行 `.ps1` 脚本，可直接运行 `& $py -B -u -X utf8 hub.py launcher`。
+
+详细操作见[使用手册](docs/USAGE.md)；底层架构、并发锁模型、检索消融与崩溃恢复实测见[设计说明](docs/DESIGN.md)。
+
+## 项目管理、归档与平台泛化
+
+- **稳态顶栏与三栏管理**：顶栏固定展示「置顶 + 最近常用」项目胶囊，切换项目不乱跳顺序；管理弹窗分为 **「我的项目 / 扫描与整理 / 已归档」** 三栏，支持系统原生文件夹选择框。
+- **智能目录整理**：扫描常用根目录第一层子文件夹，自动区分「直接关联到已有项目」（避免重复创建空项目）、「可能已搬家的项目」与「尚未收录的新文件夹」，支持批量添加、撤销与「不再推荐」。
+- **无损归档与乐观锁恢复**：归档仅隐藏本机顶栏与日常待办，不删硬盘文件、不改未完交接状态；搜索或直达仍可翻阅历史记忆，恢复使用时可逐项勾选是否顺手收起旧交接。
+- **彻底泛化**：不绑定特定 AI 客户端，内置 Antigravity / Codex 模板并支持任意自定义平台与动态宿主 ID（含数字开头）。
+
+## 多 AI 圆桌会议（Wave 7）
+
+在管理台切到 **「多 AI 圆桌」** 即可组织多模型并行讨论同一议题（可按需挂载只读项目源码目录）：
+
+- **本机自动席位**：支持调用本机 `codex` / `agy` CLI（只读权限隔离、自动禁写与命令拦截，源码模式默认超时 420 秒）。
+- **桌面 MCP 与网页接力席位**：ChatGPT 支持桌面 MCP 自动接力（首轮复制唤醒口令后，第 2 轮起静默自动跟进）；Gemini、混元、文心等网页 AI 支持第 2 轮起并行生成提示词，并在含网页席位的活跃会议中默认开启本机剪贴板接力（可按会议手动关闭）。
+- **独立数据隔离**：圆桌记录独立存于 `data/roundtable.sqlite3`，不污染核心记忆库；通过 `roundtable_read` 与 `roundtable_act` 接入 MCP（核心记忆 7 个 + 圆桌 2 个，共 9 个工具）。
 
 ## Wave 4 本地资料总目录与桌面收件口
 
 在「记忆浏览」顶栏从「核心记忆」切到「本地资料目录」。先点「管理来源」添加白名单，再点「增量扫描」。可以按标题、摘录、路径和来源类型查找资料，选中条目查看完整路径与元信息。
 
-- **双层隔离**。核心记忆在 `data/hub.sqlite3`，本机索引和移动日志在 `data/catalog.sqlite3`。目录条目不进入核心记忆或云盘快照，`memory_recall` 不返回目录条目或提示，MCP 保持 7 个工具。
+- **双层隔离**。核心记忆在 `data/hub.sqlite3`，本机索引和移动日志在 `data/catalog.sqlite3`。目录条目不进入核心记忆或云盘快照，`memory_recall` 不返回目录条目或提示，不干扰核心记忆 7 个工具。
 - **四类来源**。支持 Jupyter 笔记本、Zotero、项目 README 与 docs、授权办公资料夹。Zotero 仅读本机 API、JSON 快照或 `zotero.sqlite.bak`，不打开或复制活跃的 `zotero.sqlite`。
 - **桌面收件口整理助手**。打开「桌面收件口整理」只生成建议。核对目标目录和重名策略后，点击「仅移动勾选文件」。可按批次查看逐项结果并一键撤销。重建目录保留移动日志。
 
@@ -52,7 +104,7 @@ $py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
 
 「记忆浏览」可按来源和状态筛选，查看版本差异与 `vuid`，打开本机 Markdown，置顶硬红线、切换公开或仅自用、归档或恢复。合并作用域前自动预检，存在槽位冲突时禁止确认。「平台接入」可分别复制接入配置和协作规则模板。
 
-MCP 共 7 个工具。先用 `memory_meta` 和 `memory_recall` 查上下文，传真实项目目录 `workspace_path`，按 `.memhub.json` 或本机映射对齐作用域。显式 `scope` 优先，冲突时不覆盖绑定，`global` 和 `domain:*` 永不重映射。
+核心记忆 MCP 共 7 个工具（加上多 AI 圆桌 `roundtable_read` / `roundtable_act` 共 9 个）。先用 `memory_meta` 和 `memory_recall` 查上下文，传真实项目目录 `workspace_path` 按本机绑定对齐作用域。显式 `scope` 优先，冲突时不覆盖绑定，`global` 和 `domain:*` 永不重映射。
 
 `memory_record` 返回 `near_duplicate` 时先比对候选，优先用 `memory_supersede` 更新，确需新建才复用原请求号加 `force=true`。续写或接续 `memory_handoff` 优先传 `expected_vuid`，兼容 `expected_vid`。用 `memory_timeline` 追溯版本，用 `memory_sync_md` 同步手改。严禁存入账号密码和密钥。
 
@@ -72,11 +124,13 @@ MCP 共 7 个工具。先用 `memory_meta` 和 `memory_recall` 查上下文，�
 
 | 位置 | 内容 |
 | --- | --- |
-| `hub.py`、`memhub/` | CLI、领域服务、数据库与同步、检索、Web、MCP |
-| `integrations/` | Antigravity、Codex、预留或自定义平台的接入片段及可选的 `platforms.json` |
-| `data/hub.sqlite3` | 本机权威数据，含不可变历史、幂等结果、同步状态与冲突 |
+| `hub.py`、`memhub/` | CLI、领域服务、数据库与同步、检索、Web、MCP、多 AI 圆桌 |
+| `创建管理台快捷方式.ps1` | 跨路径一键生成本机带图标快捷方式 `MemHub 管理台.lnk` |
+| `integrations/` | 内置或自定义平台的接入片段及可选的 `platforms.json` |
+| `data/hub.sqlite3` | 本机权威记忆数据，含不可变历史、幂等结果、同步状态与冲突 |
+| `data/roundtable.sqlite3` | 独立多 AI 圆桌会议数据，与核心记忆库隔离 |
 | `data/catalog.sqlite3` | 本机资料索引与桌面移动日志，索引可重建，删除库会丢失撤销记录 |
-| `data/local_state.json` | 本机设备标识、云盘目录、同步水位与来源白名单，换机时不要复制 |
+| `data/local_state.json` | 本机设备标识、项目偏好/归档/路径绑定、云盘目录、同步水位与白名单，换机时不要复制 |
 | `views/` | 可编辑记忆与自动生成的只读 `INDEX.md` |
 | `tests/` | 标注语料、自动化测试、独立重压脚本 |
 

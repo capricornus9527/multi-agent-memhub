@@ -69,8 +69,11 @@ class BrowseTests(WebCase):
         self.assertFalse(self.hub.local_state.path.exists())
         self.assertEqual(snapshot(), before)
         self.assertEqual(summary["actors"], ["a", "z"])
-        self.assertEqual(summary["scopes"], [dict(scope="demo", count=3, active_count=1,
-                                                  display_name="示例", aliases=["旧名"])])
+        project, = summary["scopes"]
+        self.assertEqual({a["actor"]: a["kind"] for a in project.pop("actors")}, {"a": "agent", "z": "agent"})
+        self.assertEqual(project, dict(scope="demo", count=3, active_count=1, display_name="示例",
+                                       aliases=["旧名"], archived_at=None, pinned=False, origin_dir_name="",
+                                       paths=[], active_handoff_count=0, can_remove=False))
 
     def test_gets_see_uncheckpointed_wal(self):
         self.start()
@@ -155,22 +158,23 @@ class GovernanceTests(WebCase):
                           (self.base + "open-md", {"path": "file.md"}),
                           (self.merge, dict(self.pair, preview=1))):
             with self.subTest(path=path):
+                # 鉴权、方法和停服检查先于读取正文，Windows 下避免向已关闭的连接发送正文。
                 for key in ("Host", "Origin", "Cookie", "X-MemHub-CSRF"):
                     headers = {**self.write_headers, key: "invalid"}
-                    status, _, _ = request(self.server.url, target=path, method="POST", headers=headers, body=b"{}")
+                    status, _, _ = request(self.server.url, target=path, method="POST", headers=headers)
                     self.assertEqual(status, 403, key)
                 for method in ("GET", "DELETE", "PATCH"):
                     status, headers, _ = request(self.server.url, target=path, method=method, headers=self.write_headers)
                     self.assertEqual((status, headers["Allow"]), (405, "POST"))
                 for data in (bad, dict(bad, extra=True)):
                     self.assertEqual(self.api(path, data, status=400)["code"], "INVALID_ARGUMENT")
-        self.api("/api/memories", {"body": "禁止"}, status=405)
+        self.api("/api/memories", method="POST", status=405)
         self.api(self.merge, {"source_scope": "old"}, status=400)
         self.api(self.merge, dict(self.pair, target_scope=123), status=400)
         self.api(self.base + "pin", {"pinned": True, "body": "禁止"}, status=400)
         with self.server.condition:
             self.server.stopping = True
-        self.api(self.base + "pin", {"pinned": True}, status=503)
+        self.assertEqual(self.api(self.base + "pin", method="POST", status=503)["code"], "STOPPING")
         self.assertFalse(self.hub.browse()["items"][0]["pinned"])
 
     def test_merge_preview_conflict_and_commit(self):

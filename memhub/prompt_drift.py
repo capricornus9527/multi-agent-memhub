@@ -6,10 +6,10 @@ import re
 from .catalog import open_file, plain_file, verified_info
 from .inbox import _delete_handle
 from .models import HubError, invalid
-from .prompts import (HOST_LAYOUTS, _affected, _local_dir, _overlap, _pinned_dir, evaluate_prompts,
-                      get_prompt_roots, validate_host_id)
+from .prompts import (HOST_ID_PATTERN, HOST_LAYOUTS, _affected, _local_dir, _overlap, _pinned_dir,
+                      evaluate_prompts, get_prompt_roots, validate_host_id)
 
-_RECEIPT = re.compile(r"([0-9a-f]{16})\.[a-z][a-z0-9_-]*\.seen")
+_RECEIPT = re.compile(r"([0-9a-f]{16})\." + HOST_ID_PATTERN + r"\.seen")
 
 
 def _seen_dir(root, roots, *, create):
@@ -77,9 +77,9 @@ class PromptDriftWatcher:
     def check_for_meta(self, root, *, agent, layouts=HOST_LAYOUTS):
         try:
             host = agent.strip().lower()
-            if host == "user" or host not in layouts:
+            if host == "user":
                 return None
-            validate_host_id(host, layouts=layouts)
+            validate_host_id(host)
             roots = get_prompt_roots(root, layouts=layouts)["host_roots"]
             if len(roots) < 2 or host not in roots:
                 return None

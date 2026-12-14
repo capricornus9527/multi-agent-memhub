@@ -78,6 +78,7 @@ _CURRENT = "FROM memory m JOIN current_version v USING(mid)"
 _FIELDS = """m.mid,m.scope,m.kind,m.slot,m.pinned,m.visibility,v.vid,v.vuid,v.rev,
              v.created_at,v.actor,v.title,v.body"""
 _ACTIVE = "m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at > :clock)"
+_VISIBLE = "(m.scope=:scope OR m.scope NOT IN (SELECT value FROM json_each(:archived_scopes)))"
 _CARD = "(m.scope='global' AND m.slot IS 'user_card')"
 _PORTFOLIO = "coalesce(m.slot IN (SELECT value FROM json_each(:slots)), 0)"
 _LATEST = "v.created_at DESC, v.vid DESC"
@@ -97,14 +98,15 @@ def _params(scope, reference_time):
 
 def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, workspace_path=None):
     """本机卡片可以展示私有记忆。出站包不从这里取材。"""
-    state = local_state.read_readonly()
+    state = local_state.project_snapshot()
+    archived = state["archived_scopes"]
     with db.read_strict() as conn:
         scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
-        params = _params(scope, reference_time)
+        params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(archived)))
 
         def rows(where, order=_LATEST):
-            return [dict(row) for row in conn.execute(
-                f"SELECT {_FIELDS} {_CURRENT} WHERE {_ACTIVE} AND {where} ORDER BY {order}", params)]
+            return [dict(row, scope_archived=row["scope"] in archived) for row in conn.execute(
+                f"SELECT {_FIELDS} {_CURRENT} WHERE {_ACTIVE} AND {_VISIBLE} AND {where} ORDER BY {order}", params)]
 
         selected = "(:scope IS NULL OR m.scope=:scope)"
         pins = rows("m.pinned=1 AND (:scope IS NULL OR m.scope IN (:scope,'global'))",
@@ -115,7 +117,7 @@ def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, works
         summary = {}
         for name, slot in conn.execute(f"""
                 SELECT DISTINCT m.scope,m.slot {_CURRENT}
-                WHERE {_ACTIVE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
+                WHERE {_ACTIVE} AND {_VISIBLE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
             summary.setdefault(name, []).append(slot)
         card = conn.execute(f"SELECT m.visibility {_CURRENT} WHERE {_ACTIVE} AND {_CARD} "
                             f"ORDER BY {_LATEST} LIMIT 1", params).fetchone()
@@ -138,7 +140,7 @@ def _clip(text, limit):
 
 
 def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
-              group=None, group_by_scope=False):
+              group=None, group_by_scope=False, archived_scopes=()):
     # 计数与正文使用同一读快照、同一筛选范围。私有条目仅作计数，不读取其正文。
     query = f"{_CURRENT} WHERE {_ACTIVE} AND ({where})"
     private = conn.execute(f"SELECT count(*) {query} AND m.visibility<>'shareable'", params).fetchone()[0]
@@ -152,6 +154,8 @@ def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_c
     markdown, section, truncated = heading, None, False
     for row in rows:
         hits = Counter()
+        if row["scope"] in archived_scopes:
+            row["scope_archived"] = True
         if group_by_scope:
             row["scope_key"] = hashlib.sha256(row["scope"].encode()).hexdigest()
         for field in ("title", "body", "scope", "slot", "actor"):
@@ -193,16 +197,16 @@ def build_user_card(db, *, reference_time=None):
     return dict(pack, excluded_private=bool(pack["excluded_private_count"]))
 
 
-def _pack_scope(db, conn, scope, workspace_path):
-    state = LocalState(db.directory.parent).read_readonly()
+def _pack_scope(conn, state, scope, workspace_path):
     name = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
     # 显式指定了工作区却无法解析时，不能退回全部项目。
     return line(name, "工作区作用域") if workspace_path is not None else name
 
 
 def build_portfolio_pack(db, *, scope=None, reference_time=None, workspace_path=None):
+    state = LocalState(db.directory.parent).project_snapshot()
     with db.read_strict() as conn:
-        scope = _pack_scope(db, conn, scope, workspace_path)
+        scope = _pack_scope(conn, state, scope, workspace_path)
         return _outbound(conn, _params(scope, reference_time), f"(:scope IS NULL OR m.scope=:scope) AND {_PORTFOLIO}",
                          heading="# 成果证据账本 / 履历素材包\n\n" + _EVIDENCE,
                          order=f"m.scope,m.slot,{_LATEST}", group_by_scope=True)
@@ -225,8 +229,9 @@ _DISTILL = """# 待提纯包
 def build_distill_pack(db, *, scope=None, limit=30, reference_time=None, workspace_path=None):
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
+    state = LocalState(db.directory.parent).project_snapshot()
     with db.read_strict() as conn:
-        scope = _pack_scope(db, conn, scope, workspace_path)
+        scope = _pack_scope(conn, state, scope, workspace_path)
         return _outbound(conn, _params(scope, reference_time),
                          f"(:scope IS NULL OR m.scope=:scope) AND (NOT {_CARD} OR {_CURRENT_CARD})",
                          heading=_DISTILL, limit=limit)
@@ -279,10 +284,13 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
     heading = "# " + titles[preset]
     if include_portfolio:
         heading += "\n\n" + _EVIDENCE
+    state = LocalState(db.directory.parent).project_snapshot()
+    archived = state["archived_scopes"]
+    params["archived_scopes"] = json.dumps(list(archived))
     with db.read_strict() as conn:
-        params["scope"] = _pack_scope(db, conn, scope, workspace_path)
-        pack = _outbound(conn, params, where, heading=heading[:max_chars], group=_section,
-                         order=order, max_chars=max_chars)
+        params["scope"] = _pack_scope(conn, state, scope, workspace_path)
+        pack = _outbound(conn, params, f"{_VISIBLE} AND ({where})", heading=heading[:max_chars],
+                         group=_section, order=order, max_chars=max_chars, archived_scopes=archived)
     return dict(pack, preset=preset)
 
 

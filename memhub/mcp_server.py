@@ -10,6 +10,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from .models import HubError, KINDS, REQUIRED_SLOT, compact, invalid, line
 from .prompt_drift import PromptDriftWatcher
+from .roundtable.adapters import MEMHUB_READONLY_TOOLS
 from .roundtable.web_api import invoke_mcp
 
 
@@ -33,7 +34,7 @@ def rt_tool(name, description, required, properties):
         type="object", properties=properties, required=required, additionalProperties=False))
 
 
-def _tools(agent):
+def _tools(agent, *, readonly=False):
     text = {"type": "string"}
     name = dict(text, minLength=1, maxLength=256)
     workspace = dict(text, minLength=1, maxLength=1024)
@@ -57,7 +58,8 @@ def _tools(agent):
         return Tool(name="memory_" + op, description=description, input_schema=schema)
 
     return {t.name: t for t in [
-        tool("recall", "按 scope 或 workspace_path 检索记忆。空查询列举活跃项，历史版仅供追溯。", [],
+        tool("recall", "按 scope 或 workspace_path 检索记忆。空查询列举活跃项，历史版仅供追溯。"
+             "已归档项目的条目标有 scope_archived=true。", [],
              dict(scope=name, query=dict(text, maxLength=512, default=""), include_global=flag,
                   kinds=dict(type="array", items=kind, maxItems=len(KINDS)), tags=tags,
                   include_superseded=flag, limit=dict(type="integer", minimum=1, maximum=100, default=10),
@@ -73,7 +75,8 @@ def _tools(agent):
         tool("supersede", "按当前 expected_vid 或 expected_vuid 追加新版。未提供的字段沿用旧值。",
              ["mid"], dict(write, mid=mid, expected_vid=vid, expected_vuid=vuid),
              anyOf=[{"required": ["expected_vid"]}, {"required": ["expected_vuid"]}]),
-        tool("handoff", "按 scope 或 workspace_path 新建交接。接续时传当前 expected_vid 或 expected_vuid。",
+        tool("handoff", "按 scope 或 workspace_path 新建交接。接续时传当前 expected_vid 或 expected_vuid。"
+             "返回 scope_archived=true 表示交接已保存，项目仍归档，不进日常待办。",
              ["task", "title", "body"],
              dict(write, scope=name, task=dict(name, maxLength=200), expected_vid=vid, expected_vuid=vuid,
                   visibility=visibility, pinned={"type": "boolean"})),
@@ -87,29 +90,36 @@ def _tools(agent):
         tool("meta", "只读列出作用域与记忆类型。指定 scope 或 workspace_path 可查看对齐、槽位与活跃交接。",
              [], dict(scope=name)),
         rt_tool("roundtable_read", "list 列出会议。detail 传 meeting_id，返回状态、待办、摘要和最近一轮全文。"
-                "参会时传 for_task_id 获取隔离的 turn_prompt。可传 after_state_version 和 wait_s 等待变化，"
+                "参会时传 for_task_id 获取隔离的 turn_prompt。等待下一轮时传 for_seat_id 保持同轮隔离，"
+                "可传 after_state_version 和 wait_s 等待变化，"
                 "按 after_msg_id 翻页，正文超出预算时可按 next_body_chars 增大 max_chars。", ["action"],
-                dict(action=dict(text, enum=["list", "detail"]), meeting_id=name, for_task_id=name,
+                dict(action=dict(text, enum=["list", "detail"]), meeting_id=name, for_task_id=name, for_seat_id=name,
                      limit=dict(type="integer", minimum=1, maximum=500), include_full=flag,
                      after_msg_id=dict(vid, minimum=0), after_state_version=dict(vid, minimum=0),
                      max_chars=dict(type="integer", minimum=1, maximum=262144),
                      wait_s=dict(type="integer", minimum=0, maximum=30))),
-        rt_tool("roundtable_act", "create 传 title、topic、seat_ids。post 传 task_id、generation_epoch、raw_text。"
+        rt_tool("roundtable_act", "create 传 title、topic、seat_ids，默认附可共享的个人说明书。scope 可指定项目记忆。"
+                "仅当用户明确授权本机席位只读查阅源码时传 workspace_path 绝对目录，与 scope 独立。"
+                "post 传 task_id、generation_epoch、raw_text。"
                 "ready_finalize 传 meeting_id，可指定 expected_state_version。"
+                "收尾时通读讨论，对照本机真实源码与环境自行筛查外部网页意见，"
+                "剔除过时误判、过度防御膨胀或幻觉建议，不可全盘照搬。"
                 "结束讨论后 save_finalize_plan 传 meeting_id 与 finalize_plan_json 数组字符串，"
                 "每项含 tool 和带固定 request_id、actor 的 args。按原参调用记忆工具后，"
                 "finalize 传 meeting_id、final_summary 和 linked_memory_ids（mid 数组）。",
                 ["action", "request_id"],
                 dict(action=dict(text, enum=["create", "post", "ready_finalize", "save_finalize_plan", "finalize"]),
-                     request_id=name, title=name, topic=text, scope=name, meeting_id=name, task_id=name,
+                     request_id=name, title=name, topic=text, scope=name, workspace_path=workspace,
+                     meeting_id=name, task_id=name,
                      effort=dict(text, enum=["fast", "balanced", "deep"]),
                      max_rounds=dict(type="integer", minimum=2, maximum=8),
+                     enable_round_gate=dict(type="boolean", default=True),
                      seat_ids=dict(type="array", items=name, maxItems=64),
                      generation_epoch=dict(vid, minimum=0), expected_state_version=dict(vid, minimum=0),
                      raw_text=dict(text, maxLength=131072), finalize_plan_json=text,
                      final_summary=text, linked_memory_ids=dict(type="array", items=mid, maxItems=256),
                      export_path=text)),
-    ]}
+    ] if not readonly or t.name in MEMHUB_READONLY_TOOLS}
 
 
 _TYPES = {"integer": (int,), "number": (int, float), "string": (str,),
@@ -140,11 +150,11 @@ def _validate(key, value, spec):
             invalid(f"{key} 格式不合法")
 
 
-def _invoke(hub, tools, params, *, agent, watcher):
+def _invoke(hub, tools, params, *, agent, watcher, readonly=False):
     failed = False
     try:
         tool = tools.get(params.name)
-        if tool is None:
+        if tool is None or (readonly and tool.name not in MEMHUB_READONLY_TOOLS):
             raise HubError("UNKNOWN_TOOL", "未注册的工具")
         schema = tool.input_schema
         args = params.arguments if params.arguments is not None else {}
@@ -159,7 +169,7 @@ def _invoke(hub, tools, params, *, agent, watcher):
             _validate(key, value, props[key])
         if tool.name.startswith("roundtable_"):
             try:
-                return _result(invoke_mcp(hub, tool.name, **args))
+                return _result(invoke_mcp(hub, tool.name, readonly=readonly, **args))
             except HubError:
                 raise
             except (OSError, sqlite3.Error) as exc:
@@ -173,7 +183,7 @@ def _invoke(hub, tools, params, *, agent, watcher):
             invalid("至少提供 expected_vid 或 expected_vuid")
         operation = hub.sync if op == "sync_md" else getattr(hub, op)
         result = operation(**args)
-        if op == "meta":
+        if op == "meta" and not readonly:
             drift = watcher.check_for_meta(hub.root, agent=agent)
             if drift is not None:
                 result["prompt_drift"] = drift
@@ -184,12 +194,12 @@ def _invoke(hub, tools, params, *, agent, watcher):
     return _result(result, failed)
 
 
-async def _serve(hub, tools, agent, watcher):
+async def _serve(hub, tools, agent, watcher, *, readonly=False):
     async def on_list_tools(ctx, params):
         return ListToolsResult(tools=list(tools.values()))
 
     async def on_call_tool(ctx, params):
-        return await asyncio.to_thread(_invoke, hub, tools, params, agent=agent, watcher=watcher)
+        return await asyncio.to_thread(_invoke, hub, tools, params, agent=agent, watcher=watcher, readonly=readonly)
 
     server = Server("memhub", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
     server.middleware.append(_check_envelope)
@@ -197,11 +207,14 @@ async def _serve(hub, tools, agent, watcher):
         await server.run(reader, writer, server.create_initialization_options())
 
 
-def run(hub, agent="user"):
+def run(hub, agent="user", *, readonly=False):
     agent = line(agent, "agent")
-    tools = _tools(agent)
-    try:
-        hub.sync(limit=16)
-    except (HubError, OSError, sqlite3.Error) as exc:
-        logging.warning("启动同步暂缓，待下次重试：%s", exc)
-    asyncio.run(_serve(hub, tools, agent.lower(), PromptDriftWatcher()))
+    tools = _tools(agent, readonly=readonly)
+    watcher = None
+    if not readonly:
+        try:
+            hub.sync(limit=16)
+        except (HubError, OSError, sqlite3.Error) as exc:
+            logging.warning("启动同步暂缓，待下次重试：%s", exc)
+        watcher = PromptDriftWatcher()
+    asyncio.run(_serve(hub, tools, agent.lower(), watcher, readonly=readonly))

@@ -135,6 +135,36 @@ class PipePeer:
 
 
 class MCPTests(HubCase):
+    def test_archived_handoff_canonical_scope_replay_and_recall_budget(self):
+        self.hub.create_project("旧名")
+        self.hub.merge_scope("旧名", SCOPE)
+        self.hub.handoff("其他项目", "next", "不应命中", "其他")
+        self.hub.record("global", "fact", "公共", "规则")
+        stamp = self.hub.update_project_prefs(SCOPE, archived=True)["archived_at"]
+        peer = PipePeer(self, "archive")
+        peer.initialize()
+        args = dict(scope="旧名", task="next", title="接力", body="继续工作" * 500)
+        first = peer.call(3, "memory_handoff", **args, request_id="archived")
+        self.assertTrue(first["scope_archived"])
+        self.assertIn(SCOPE, self.hub.local_state.project_snapshot()["archived_scopes"])
+        with self.hub.db.read_strict() as conn:
+            saved, = conn.execute("SELECT result_json FROM request_log WHERE request_id='archived'").fetchone()
+            self.assertEqual(json.loads(saved), first)
+        peer.rejected(4, "memory_handoff", args, "SLOT_CONFLICT")
+        peer.rejected(5, "memory_handoff", dict(args, expected_vid=first["vid"] + 1), "VERSION_CONFLICT")
+        result = peer.call(6, "memory_recall", scope="旧名", token_budget=1024)
+        item, = result["items"]
+        self.assertEqual(item["scope"], SCOPE)
+        self.assertTrue(item["scope_archived"])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(compact(result).encode()), result["utf8_bytes"])
+        self.assertLessEqual(result["utf8_bytes"], 1024)
+        rows = peer.call(7, "memory_recall", scope=SCOPE, include_global=True, token_budget=16384)["items"]
+        self.assertEqual({r["scope"]: r.get("scope_archived", False) for r in rows},
+                         {SCOPE: True, "global": False})
+        self.hub.update_project_prefs(SCOPE, archived=False, expected_archived_at=stamp)
+        self.assertEqual(peer.call(8, "memory_handoff", **args, request_id="archived"), first)
+
     def test_raw_validation_and_json_errors(self):
         peer = PipePeer(self, "strict")
         schemas = peer.initialize()

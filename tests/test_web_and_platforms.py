@@ -328,9 +328,11 @@ class PlatformTests(IsolatedCLI):
         with patch("memhub.platforms.file_lock", side_effect=AssertionError):
             cards = platforms.list_platforms(self.root)
             self.assertFalse(self.directory.exists())
-            self.assertEqual([c["id"] for c in cards], ["antigravity", "codex", "dsh", "workbuddy"])
-            self.assertEqual([c["category"] for c in cards], ["builtin"] * 2 + ["reserved"] * 2)
+            self.assertEqual([c["id"] for c in cards], ["antigravity", "codex"])
             for card in cards:
+                self.assertEqual(card["category"], "builtin")
+                self.assertIn(".memhub/ACTIVE_BRIEF.md", card["rules_template"])
+                self.assertNotIn(".memhub.json", card["rules_template"])
                 self.assertTrue(card["builtin"])
                 self.assertFalse(card["customized"])
                 self.assertFalse(card["exported"]["exists"])
@@ -340,9 +342,46 @@ class PlatformTests(IsolatedCLI):
             before = self.registry.stat()
             dsh = platforms.list_platforms(self.root)[2]
             self.assertEqual(dsh["agent"], "other")
-            self.assertTrue(dsh["customized"])
+            self.assertFalse(dsh["builtin"])
+            self.assertFalse(dsh["customized"])
             self.assertEqual(list(self.directory.iterdir()), [self.registry])
             self.assertEqual(self.registry.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_retired_overrides_migrate_only_on_save(self):
+        self.directory.mkdir()
+        raw = b'{"overrides":{"codex":{"format":"cli"},"dsh":{"agent":"other"},"workbuddy":{"notes":"hi"}}}'
+        self.registry.write_bytes(raw)
+        items = platforms._read(self.root)
+        expected = [
+            dict(id="dsh", name="DSH", agent="other", format="mcp_json", server_name="memhub",
+                 category="custom", notes="预留接入槽位，可切换模板或按平台要求适配。"),
+            dict(id="workbuddy", name="WorkBuddy", agent="workbuddy", format="mcp_json",
+                 server_name="memhub", category="custom", notes="hi"),
+        ]
+        self.assertEqual([items["dsh"], items["workbuddy"]], expected)
+        self.assertEqual(self.registry.read_bytes(), raw)
+        platforms.save_platform(dict(id="codex", name="编辑"), root=self.root)
+        saved = json.loads(self.registry.read_bytes())
+        self.assertEqual(saved["overrides"], {"codex": {"format": "cli", "name": "编辑"}})
+        self.assertEqual(saved["custom"], expected)
+        platforms.delete_platform("workbuddy", root=self.root)
+        self.assertNotIn("workbuddy", platforms._read(self.root))
+
+    def test_registry_rejects_unknown_keys_and_collisions_before_saving(self):
+        self.directory.mkdir()
+        for raw in (b'{"other":{}}', b'{"overrides":{"unknown":{}}}',
+                    b'{"overrides":{"dsh":{"extra":1}}}', b'{"overrides":{"workbuddy":{"id":"other"}}}',
+                    b'{"overrides":{"dsh":{},"dsh":{"name":"second"}}}',
+                    b'{"custom":[{"id":"demo","name":"Demo","extra":1}]}',
+                    b'{"custom":[{"id":"codex","name":"other"}]}',
+                    b'{"custom":[{"id":"x","name":"A"},{"id":"x","name":"B"}]}',
+                    b'{"overrides":{"dsh":{}},"custom":[{"id":"dsh","name":"other"}]}'):
+            with self.subTest(raw=raw):
+                self.registry.write_bytes(raw)
+                with self.assertRaises(HubError) as caught:
+                    platforms.save_platform(dict(id="codex", name="编辑"), root=self.root)
+                self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+                self.assertEqual(self.registry.read_bytes(), raw)
 
     def test_templates_and_literal_powershell(self):
         root = self.root / "中文 '‘’‚‛ $x"
@@ -391,22 +430,23 @@ class PlatformTests(IsolatedCLI):
 
     def test_differences_reset_and_delete(self):
         platforms.save_platform(dict(id="codex", format="cli"), root=self.root)
-        platforms.save_platform(dict(id="dsh", name="预留"), root=self.root)
+        platforms.save_platform(dict(id="dsh", name="自定义"), root=self.root)
         platforms.save_platform(dict(id="local", name="本机"), root=self.root)
         card = platforms.save_platform(dict(id="local", notes="说明"), root=self.root)
         self.assertFalse(card["builtin"])
         self.assertEqual((card["name"], card["agent"], card["category"]), ("本机", "local", "custom"))
         data = json.loads(self.registry.read_text("utf-8"))
-        self.assertEqual(data["overrides"], {"codex": {"format": "cli"}, "dsh": {"name": "预留"}})
-        local, = data["custom"]
+        self.assertEqual(data["overrides"], {"codex": {"format": "cli"}})
+        dsh, local = data["custom"]
+        self.assertEqual((dsh["id"], dsh["category"], dsh["notes"]), ("dsh", "custom", ""))
         self.assertEqual(local["notes"], "说明")
         self.assertFalse({"previews", "builtin", "customized", "exported"} & local.keys())
-        for func, key in ((platforms.delete_platform, "dsh"), (platforms.reset_platform, "local"),
+        for func, key in ((platforms.delete_platform, "codex"), (platforms.reset_platform, "dsh"),
                           (platforms.reset_platform, "antigravity")):
             with self.assertRaises(HubError):
                 func(key, root=self.root)
-        for key in ("codex", "dsh"):
-            self.assertFalse(platforms.reset_platform(key, root=self.root)["customized"])
+        self.assertFalse(platforms.reset_platform("codex", root=self.root)["customized"])
+        platforms.delete_platform("dsh", root=self.root)
         platforms.delete_platform("local", root=self.root)
         self.assertEqual(json.loads(self.registry.read_text("utf-8")), {"overrides": {}, "custom": []})
         with self.assertRaises(HubError) as exc:
@@ -423,7 +463,7 @@ class PlatformTests(IsolatedCLI):
         for item in (dict(name=""), dict(name="a\nb"), dict(format="yaml"),
                      dict(server_name="a.b"), dict(notes="a" * 501)):
             with self.assertRaises(HubError):
-                platforms.save_platform(dict(id="dsh", **item), root=self.root)
+                platforms.save_platform(dict(id="codex", **item), root=self.root)
         self.assertFalse(self.registry.exists())
 
     def test_cli_legacy_and_selected_platforms(self):
@@ -446,7 +486,7 @@ class PlatformTests(IsolatedCLI):
         self.assertIn("--root", demo.read_text("utf-8"))
         result = self.run_cli("config", "generate", "--all")
         self.assertCountEqual([Path(f).name for f in result["files"]],
-                              ["antigravity.ps1", "codex.ps1", "dsh.json", "workbuddy.json", "demo.json"])
+                              ["antigravity.ps1", "codex.ps1", "demo.json"])
         self.run_cli("config", "generate", "--platform", "demo", "--all", error="INVALID_ARGUMENT")
         self.assertFalse((self.root / "data").exists())
 
@@ -458,7 +498,7 @@ class PlatformTests(IsolatedCLI):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             counts = list(pool.map(write, range(8)))
-        self.assertEqual(max(counts), 12)
+        self.assertEqual(max(counts), 10)
         data = json.loads(self.registry.read_text("utf-8"))
         self.assertEqual({p["id"] for p in data["custom"]}, {f"demo{i}" for i in range(8)})
         toml = self.directory / "codex.toml"
@@ -643,7 +683,7 @@ class WebDataTests(WebCase):
             for call in connect.call_args_list:
                 self.assertTrue(call.kwargs["uri"])
                 self.assertEqual(call.args[0], self.hub.db.path.as_uri() + "?mode=ro")
-            self.assertEqual(len(self.api("/api/platforms")["items"]), 4)
+            self.assertEqual(len(self.api("/api/platforms")["items"]), 2)
             self.assertEqual(request(self.server.url, target="/api/lifecycle", headers=self.auth)[0], 204)
             self.assertEqual(connect.call_count, 4)
         self.assertEqual(snapshot(), before)
@@ -651,7 +691,11 @@ class WebDataTests(WebCase):
         self.assertEqual((summary["memories"], summary["versions"]), (4, 5))
         self.assertEqual((summary["conflicts"], summary["pending"]), (1, 1))
         self.assertEqual(summary["kinds"]["fact"], 3)
-        self.assertIn(dict(scope=scope, count=3, active_count=3, display_name="", aliases=[]), summary["scopes"])
+        project, = (s for s in summary["scopes"] if s["scope"] == scope)
+        self.assertEqual((project["count"], project["active_count"], project["display_name"], project["aliases"]),
+                         (3, 3, "", []))
+        self.assertFalse(project["can_remove"])
+        self.assertEqual([a["actor"] for a in project["actors"]], ["user"])
         self.assertEqual(Path(summary["views_dir"]), self.root / "views")
         self.assertEqual(conflicts["pending"][0]["mid"], mid)
         self.assertEqual(result["total_matched"], 1)
@@ -771,7 +815,7 @@ class WebDataTests(WebCase):
             self.assertEqual(self.api(path)["items"][1]["format"], "mcp_toml")
             self.api(path + "/codex", {}, method="DELETE", status=400)
             self.api(path + "/demo", {}, method="DELETE")
-            self.assertEqual(len(self.api(path)["items"]), 4)
+            self.assertEqual(len(self.api(path)["items"]), 2)
             self.api(path + "/demo/export", {}, status=404)
 
 

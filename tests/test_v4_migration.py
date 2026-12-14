@@ -285,7 +285,8 @@ class ServiceTests(HubCase):
         self.assertEqual(set(saved), {"device_id", "cloud_dir", "base_snapshot_id", "synced_change_seq",
                                       "synced_platforms_hash", "path_to_scope", "dir_hints", "last_push",
                                       "last_auto_push_at", "last_auto_skip_reason", "catalog_sources",
-                                      "host_roots", "host_only_overrides"})
+                                      "host_roots", "host_only_overrides", "project_prefs",
+                                      "scan_roots", "ignored_dirs"})
         with patch("memhub.local_state.os.replace", side_effect=OSError), self.assertRaises(OSError):
             state.update(cloud_dir="other")
         self.assertEqual(LocalState(root).read(), saved)
@@ -294,6 +295,41 @@ class ServiceTests(HubCase):
         with self.assertRaises(HubError):
             state.read()
         self.assertEqual(state.path.read_text(encoding="utf-8"), "{}")
+
+    def test_project_snapshot_legacy_validation_and_isolation(self):
+        state = self.hub.local_state
+        legacy = json.dumps({"device_id": self.hub.device_id})
+        state.path.write_text(legacy, encoding="utf-8")
+        snapshot = state.project_snapshot()
+        self.assertEqual(snapshot["project_prefs"], {})
+        self.assertEqual(snapshot["scan_roots"], ())
+        self.assertEqual(snapshot["ignored_dirs"], ())
+        self.assertEqual(state.path.read_text("utf-8"), legacy)
+        pref = dict(archived_at=now(), pinned=True, origin_dir_name="原位置")
+        for field, value in (("project_prefs", []), ("project_prefs", {"甲": {}}),
+                             ("project_prefs", {"甲": dict(pref, pinned=1)}),
+                             ("project_prefs", {"甲": dict(pref, archived_at=False)}),
+                             ("project_prefs", {"甲": dict(pref, origin_dir_name=None)}),
+                             ("project_prefs", {"甲": dict(pref, extra=True)}),
+                             ("scan_roots", "x"), ("scan_roots", [None]), ("ignored_dirs", [3]),
+                             ("ignored_dirs", ["relative"])):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(HubError) as caught:
+                    state.update(**{field: value})
+                self.assertEqual(caught.exception.code, "INVALID_ARGUMENT")
+                raw = json.dumps(json.loads(legacy) | {field: value})
+                state.path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(HubError) as caught:
+                    state.project_snapshot()
+                self.assertEqual(caught.exception.code, "INVALID_STATE")
+                self.assertEqual(state.path.read_text("utf-8"), raw)
+                state.path.write_text(legacy, encoding="utf-8")
+        state.update(project_prefs={"孤项": pref})
+        snapshot = state.project_snapshot()
+        self.assertEqual(snapshot["archived_scopes"], {"孤项"})
+        with self.assertRaises(TypeError):
+            snapshot["project_prefs"]["孤项"]["pinned"] = False
+        self.assertEqual(self.hub.meta()["scopes"], [])
 
     def test_archive_governance_and_cas(self):
         hub = self.hub

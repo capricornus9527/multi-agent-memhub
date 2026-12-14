@@ -20,18 +20,21 @@ _LOCK = ".platforms.lock"
 _SETTINGS = ("name", "format", "server_name", "agent", "notes")
 
 
-def _builtin(key, name, fmt="mcp_json", category="builtin"):
-    notes = "预留接入槽位，可切换模板或按平台要求适配。" if category == "reserved" else ""
-    return MappingProxyType(dict(id=key, name=name, category=category, format=fmt,
-                                 server_name="memhub", agent=key, notes=notes))
+def _builtin(key, name, fmt="mcp_json"):
+    return MappingProxyType(dict(id=key, name=name, category="builtin", format=fmt,
+                                 server_name="memhub", agent=key, notes=""))
 
 
 BUILTIN_PLATFORMS = MappingProxyType({
     "antigravity": _builtin("antigravity", "Antigravity"),
     "codex": _builtin("codex", "Codex", "mcp_toml"),
-    "dsh": _builtin("dsh", "DSH", category="reserved"),
-    "workbuddy": _builtin("workbuddy", "WorkBuddy", category="reserved"),
 })
+# 仅用于还原旧版差量，不参与新建平台的默认值或内置列表。
+_RETIRED_DEFAULTS = {
+    key: dict(name=name, format="mcp_json", server_name="memhub", agent=key,
+              notes="预留接入槽位，可切换模板或按平台要求适配。")
+    for key, name in (("dsh", "DSH"), ("workbuddy", "WorkBuddy"))
+}
 
 
 def validate_platform_id(value):
@@ -72,31 +75,47 @@ def _path(root, name):
     return path
 
 
-def _read(root):
-    items = {key: dict(item) for key, item in BUILTIN_PLATFORMS.items()}
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        invalid("平台注册表含重复键")
+    return obj
+
+
+def parse_registry(raw):
+    """仅返回文件中显式配置的平台，补齐旧差量但不改动快照原始字节。"""
     try:
-        data = json.loads(_path(root, _REGISTRY).read_text("utf-8-sig"))
-    except FileNotFoundError:
-        return items
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError) as exc:
         raise HubError("INVALID_ARGUMENT", "无法解析平台注册表") from exc
     if not isinstance(data, dict) or data.keys() - {"overrides", "custom"}:
         invalid("平台注册表结构无效")
     overrides, custom = data.get("overrides", {}), data.get("custom", [])
     if not isinstance(overrides, dict) or not isinstance(custom, list):
         invalid("平台覆盖项须为对象，自定义平台须为列表")
+    items = {}
     for key, settings in overrides.items():
-        if key not in BUILTIN_PLATFORMS or not isinstance(settings, dict) or settings.keys() - set(_SETTINGS):
+        if (key not in BUILTIN_PLATFORMS and key not in _RETIRED_DEFAULTS
+                or not isinstance(settings, dict) or settings.keys() - _SETTINGS):
             invalid("无效的内置平台覆盖项")
-        items[key] = _platform(dict(settings, id=key))
+        items[key] = _platform(dict(settings, id=key), _RETIRED_DEFAULTS.get(key))
     for item in custom:
-        if not isinstance(item, dict):
-            invalid("自定义平台须为对象")
+        if not isinstance(item, dict) or item.keys() - _SETTINGS - {"id", "category"}:
+            invalid("无效的自定义平台字段")
         key = validate_platform_id(item.get("id"))
-        if key in items:
+        if key in items or key in BUILTIN_PLATFORMS:
             invalid("平台 ID 重复")
         items[key] = _platform(item)
     return items
+
+
+def _read(root):
+    items = {key: dict(item) for key, item in BUILTIN_PLATFORMS.items()}
+    try:
+        raw = _path(root, _REGISTRY).read_bytes()
+    except FileNotFoundError:
+        return items
+    return items | parse_registry(raw)
 
 
 @contextmanager
@@ -125,7 +144,7 @@ def _atomic_write(path, content, encoding):
         temp.unlink(missing_ok=True)
 
 
-def _save(root, items):
+def registry_data(items):
     overrides, custom = {}, []
     for key, item in items.items():
         if key in BUILTIN_PLATFORMS:
@@ -134,7 +153,11 @@ def _save(root, items):
                 overrides[key] = diff
         else:
             custom.append(item)
-    text = json.dumps(dict(overrides=overrides, custom=custom), indent=2, ensure_ascii=False)
+    return dict(overrides=overrides, custom=custom)
+
+
+def _save(root, items):
+    text = json.dumps(registry_data(items), indent=2, ensure_ascii=False)
     _atomic_write(_path(root, _REGISTRY), text + "\n", "utf-8")
 
 
@@ -186,7 +209,7 @@ def render_collaboration_rules(platform, *, root):
         "1. 开始任务先用 memory_meta 检查作用域、槽位和交接，再用 memory_recall 查上下文。"
         "两次都传实际项目目录的绝对路径 workspace_path，不用服务进程的工作目录。\n"
         "2. 通用偏好放 global，跨项目领域知识放 domain:*，项目决策与交接放项目 Scope。"
-        "显式 scope 优先，遇到对齐提示先核对 .memhub.json 和本机绑定。\n"
+        "显式 scope 优先，遇到对齐提示先核对项目目录和本机绑定。\n"
         "3. memory_record 新建 fact 或 pitfall 遇到 near_duplicate 时先比对已有条目。"
         "需要更新时优先 memory_supersede，确需新建才复用原 request_id 加 force=true 重试。\n"
         "4. memory_supersede 或 memory_handoff 续写优先传当前版本的 expected_vuid"
@@ -247,7 +270,7 @@ def delete_platform(platform_id, *, root=ROOT):
         items = _read(root)
         _get(items, platform_id)
         if platform_id in BUILTIN_PLATFORMS:
-            invalid("不能删除内置或预留平台")
+            invalid("不能删除内置平台")
         del items[platform_id]
         _save(root, items)
         return {"id": platform_id, "deleted": True}
@@ -259,7 +282,7 @@ def reset_platform(platform_id, *, root=ROOT):
         items = _read(root)
         current = _get(items, platform_id)
         if platform_id not in BUILTIN_PLATFORMS or current == BUILTIN_PLATFORMS[platform_id]:
-            invalid("只能重置已覆盖的内置或预留平台")
+            invalid("只能重置已覆盖的内置平台")
         items[platform_id] = dict(BUILTIN_PLATFORMS[platform_id])
         card = _card(root, items[platform_id])
         _save(root, items)

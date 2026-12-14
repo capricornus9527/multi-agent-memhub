@@ -51,6 +51,46 @@ class CloudTests(HubCase):
             fn(*args)
         self.assertEqual(error.exception.code, code, error.exception)
 
+    def test_v4_empty_projects_round_trip_and_fork_after_removal(self):
+        def empty_projects(machine):
+            with machine.db.read() as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+                self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(scope_meta)")],
+                                 ["scope", "display_name", "aliases_json", "updated_at", "updated_device"])
+                self.assertEqual(conn.execute("SELECT count(*) FROM memory").fetchone()[0], 0)
+                return {r["scope"]: dict(r) for r in conn.execute("SELECT * FROM scope_meta")}
+
+        self.hub.create_project("主题", str(self.root))
+        self.hub.update_project_prefs("主题", pinned=True, archived=True)
+        first = empty_projects(self.a)
+        self.assertEqual(set(first), {"主题"})
+        self.a.push()
+        self.assertFalse(self.b.pull()["merged"])
+        self.assertEqual(empty_projects(self.b), first)
+        self.assertFalse(self.b.state.project_snapshot()["project_prefs"])
+        self.assertFalse(self.b.state.project_snapshot()["path_to_scope"])
+        self.hub.create_project("仅甲")
+        self.b.hub.create_project("仅乙")
+        self.a.push()
+        self.b.push()
+        self.assertTrue(self.b.pull()["merged"])
+        merged = empty_projects(self.b)
+        self.assertEqual(set(merged), {"主题", "仅甲", "仅乙"})
+        self.b.push()
+        self.assertFalse(self.a.pull()["merged"])
+        self.assertEqual(empty_projects(self.a), merged)
+        self.assertEqual(self.a.state.project_snapshot()["archived_scopes"], {"主题"})
+        self.assertEqual(self.hub.remove_project("主题")["status"], "ok")
+        self.assertNotIn("主题", empty_projects(self.a))
+        self.assertTrue(self.a.status()["dirty"])
+        self.b.hub.create_project("乙分叉")
+        self.a.push()
+        self.b.push()
+        self.assertTrue(self.a.pull()["merged"])
+        # v4 没有删除墓碑，另一支仍有登记行时允许重现，不恢复本机偏好。
+        self.assertEqual(empty_projects(self.a)["主题"], first["主题"])
+        self.assertNotIn("主题", self.a.state.project_snapshot()["project_prefs"])
+
     def test_five_crash_windows_and_frozen_watermark(self):
         self.hub.record("项目", "fact", "开始", "内容")
         for i, point in enumerate(PUSH_POINTS, 1):
@@ -609,6 +649,73 @@ class CloudTests(HubCase):
         self.assertEqual(result["pending"], 0)
         self.assertFalse(path.exists())
         self.assertIn("迁移后", view(self.b.hub, item["mid"]).read_text(encoding="utf-8"))
+
+    def test_legacy_platform_pull_preserves_snapshot_bytes_until_save(self):
+        path = self.root / "integrations/platforms.json"
+        path.parent.mkdir(exist_ok=True)
+        raw = '{"overrides":{"dsh":{"agent":"old"},"workbuddy":{"format":"cli"}}}\r\n'.encode("utf-8-sig")
+        path.write_bytes(raw)
+        manifest = self.a.push()
+        self.assertFalse(self.b.pull()["merged"])
+        dest = self.b.hub.root / "integrations/platforms.json"
+        cards = {c["id"]: c for c in platforms.list_platforms(self.b.hub.root)}
+        self.assertEqual((cards["dsh"]["agent"], cards["workbuddy"]["format"]), ("old", "cli"))
+        self.assertFalse(cards["dsh"]["builtin"] or cards["workbuddy"]["builtin"])
+        self.assertEqual(dest.read_bytes(), raw)
+        self.assertEqual(manifest["platforms_sha256"], sha256(raw).hexdigest())
+        self.assertEqual(self.b.state.read()["synced_platforms_hash"], manifest["platforms_sha256"])
+        self.assertFalse(self.b.status()["dirty"])
+        platforms.save_platform(dict(id="dsh", notes="改动"), root=self.b.hub.root)
+        saved = dest.read_bytes()
+        self.assertEqual(json.loads(saved)["overrides"], {})
+        self.assertTrue(self.b.status()["dirty"])
+        self.assertEqual(self.b.push()["platforms_sha256"], sha256(saved).hexdigest())
+        self.assertFalse(self.b.status()["dirty"])
+
+    def test_legacy_platform_fork_merges_by_id_and_records_conflicts(self):
+        self.share()
+        remote = self.root / "integrations/platforms.json"
+        local = self.b.hub.root / "integrations/platforms.json"
+        remote.parent.mkdir(exist_ok=True)
+        remote.write_bytes(b'{"overrides":{"dsh":{"agent":"remote"},"codex":{"format":"cli"}}}')
+        local.write_bytes(b'{"overrides":{"workbuddy":{"server_name":"mine"}},'
+                          b'"custom":[{"id":"dsh","name":"Local","agent":"local"}]}')
+        self.a.push()
+        self.b.push()
+        self.assertTrue(self.b.pull()["merged"])
+        raw = local.read_bytes()
+        merged = json.loads(raw)
+        self.assertEqual(merged["overrides"], {"codex": {"format": "cli"}})
+        self.assertCountEqual([p["id"] for p in merged["custom"]], ["dsh", "workbuddy"])
+        items = platforms._read(self.b.hub.root)
+        self.assertEqual((items["workbuddy"]["name"], items["workbuddy"]["server_name"]), ("WorkBuddy", "mine"))
+        self.assertEqual((items["dsh"]["name"], items["dsh"]["agent"]), ("DSH", "remote"))
+        backup, = self.b.backups.glob("platforms.conflict.*.json")
+        conflict = json.loads(backup.read_bytes())["dsh"]
+        self.assertEqual(conflict["local"]["agent"], "local")
+        self.assertEqual(conflict["remote"], items["dsh"])
+        self.assertTrue(self.b.status()["dirty"])
+        digest = sha256(raw).hexdigest()
+        self.assertEqual(self.b.push()["platforms_sha256"], digest)
+        self.assertFalse(self.a.pull()["merged"])
+        self.assertEqual(remote.read_bytes(), raw)
+        self.assertEqual(self.a.state.read()["synced_platforms_hash"], digest)
+        self.assertFalse(self.a.status()["dirty"])
+
+    def test_invalid_legacy_registry_never_replaces_live_snapshot(self):
+        row = self.share()
+        self.hub.supersede(row["mid"], row["vid"], body="远端")
+        path = self.root / "integrations/platforms.json"
+        path.parent.mkdir(exist_ok=True)
+        for raw in (b'{"overrides":{"unknown":{}}}', b'{"overrides":{"dsh":{"bad":1}}}',
+                    b'{"overrides":{"workbuddy":{}},"custom":[{"id":"workbuddy","name":"duplicate"}]}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                self.a.push()
+                self.blocked("INVALID_ARGUMENT", self.b.pull)
+                self.assertEqual(self.b.hub.browse()["items"][0]["body"], "基线")
+                self.assertFalse((self.b.hub.root / "integrations/platforms.json").exists())
+                self.assertFalse(self.b.status()["dirty"])
 
     def test_unsynced_legacy_zero_seq_and_platform_hash(self):
         self.b.hub.record("旧库", "fact", "遗留", "不能覆盖")
