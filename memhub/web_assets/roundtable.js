@@ -258,6 +258,9 @@
       ui.empty.replaceChildren(ui.appearance, roster(seats), el('h2', '', archived ? '还没有归档的圆桌' : '想和大家聊点什么？'),
         el('p', '', archived ? '会议暂停或定案后，就可以把讨论记录收在这里。' : '选几位嘉宾，听听不同的想法，再一起敲定结论。'),
         archived ? button('查看活跃圆桌', () => filter(false)) : button('＋ 发起新圆桌', newMeeting, 'btn primary'));
+      if (!archived && !meetings.length && bridge.copyRoundtableGuide) ui.empty.append(group('row wrap gap-xs',
+        el('small', '', '刚下载默认暂无圆桌，首次配置可点右侧复制向导'),
+        button('🎭 复制多 AI 圆桌配对向导', bridge.copyRoundtableGuide, 'btn ghost sm')));
     }
     renderHistory();
   }

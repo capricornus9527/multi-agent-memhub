@@ -168,17 +168,6 @@ svg {
 .nav-label strong { font-size: 13.5px; font-weight: 600; color: var(--ink); }
 .nav-label small { font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-.badge {
-  margin-left: auto;
-  min-width: 20px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--danger);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 600;
-  text-align: center;
-}
 
 .sidebar-footer {
   padding-top: 12px;
@@ -662,6 +651,32 @@ svg {
   border: 1px solid var(--border);
 }
 
+.memory-source, .scope-tag, .config-diff { overflow-wrap: anywhere; }
+.memory-source small { display: block; margin-top: 3px; }
+.handoff-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(210px, 45%)), 1fr));
+  gap: 10px;
+}
+.handoff-sections > .detail-body { min-width: 0; }
+.handoff-sections > .detail-body:not(.must-do):not(.optional) { grid-column: 1 / -1; }
+.handoff-sections h3 { margin-bottom: 6px; font-size: 13px; }
+.handoff-sections .must-do { border-top: 3px solid var(--primary); }
+.handoff-sections .optional { border-top: 3px solid var(--border-strong); }
+.handoff-sections .optional h3 { color: var(--muted); }
+
+.config-diff summary { cursor: pointer; font-weight: 600; }
+#configDiffResult:not(:empty) { margin-top: 12px; }
+.config-asset {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.config-asset small { grid-column: 1 / -1; }
+
 /* 小工具库顶部模块卡片 */
 .tool-selector {
   display: grid;
@@ -751,6 +766,7 @@ dialog.modal {
 dialog.modal.wide { width: min(760px, calc(100vw - 28px)); }
 dialog.modal::backdrop { background: rgba(15, 23, 42, 0.45); backdrop-filter: blur(2px); }
 dialog label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+dialog label.check-pill { flex-direction: row; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
 /* 项目管理与目录对照 */

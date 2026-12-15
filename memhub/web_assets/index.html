@@ -57,7 +57,6 @@
         <button data-page="settings">
           <svg><use href="#ic-settings"/></svg>
           <span class="nav-label"><strong>设置与同步</strong><small>接入 AI · 云盘 · 维护</small></span>
-          <span id="settingsBadge" class="badge" hidden></span>
         </button>
       </nav>
 
@@ -78,7 +77,7 @@
       <header class="topbar">
         <div class="topbar-title">
           <h1 id="pageTitle">发给 AI</h1>
-          <p id="pageSub">不管换什么 AI，一键带上你的背景、习惯和规矩直接开工</p>
+          <p id="pageSub">选好这次要带的背景、习惯和共识，换个 AI 也能接着做</p>
         </div>
         <div class="topbar-actions">
           <button id="openQuickAdd" class="btn primary"><svg><use href="#ic-plus"/></svg>随手记一句</button>
@@ -111,7 +110,7 @@
               <small id="statScopeHint">正在读取…</small>
             </div>
             <div class="stat-card" id="statCardRules">
-              <span class="stat-k">必须遵守的规矩</span>
+              <span class="stat-k">📌 高权重共识</span>
               <strong id="statRulesCount">0 条</strong>
               <small id="statRulesHint">打包时自动置顶提醒 AI</small>
             </div>
@@ -148,7 +147,7 @@
             </div>
             <div class="row wrap gap-md">
               <span class="label-muted">顺便带上：</span>
-              <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局通用习惯与规矩</label>
+              <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局习惯与共识</label>
               <label class="check-pill"><input type="checkbox" id="optCard" checked> 300 字个人说明书</label>
               <label class="check-pill"><input type="checkbox" id="optPortfolio"> 真实成果证据</label>
               <select id="optPlaybook" class="select-sm" aria-label="附加领域方法">
@@ -197,7 +196,10 @@
               <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷派活口令（点一下复制发给 AI）</h2>
               <p class="hint">已接入的 AI 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
             </div>
-            <button id="addCustomPromptBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新建我的口令</button>
+            <div class="row wrap gap-xs">
+              <button id="restorePrompts" class="btn link sm" hidden>恢复默认口令</button>
+              <button id="addCustomPromptBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新建我的口令</button>
+            </div>
           </div>
           <div id="promptGrid" class="prompt-grid"></div>
         </article>
@@ -209,9 +211,9 @@
           <svg><use href="#ic-spark"/></svg>
           <div>
             <strong>本机长期记忆画像（已接入的 AI 可在对话中更新）</strong>
-            <span>—— 换任何 AI 时，这里记下的习惯、方向与规矩都能一键带走；想手动查漏补缺，可点右侧生成更新提示词发给 AI。</span>
+            <span>这里是跨项目通用的习惯和共识。下方可以看每条记忆的依据、修改内容或缩小适用范围。</span>
           </div>
-          <button id="copyProfileRefreshPrompt" class="btn ghost sm push">📋 生成画像更新提示词</button>
+          <button id="copyCalibratePrompt" class="btn ghost sm push">🧭 阶段校准与演进体检</button>
         </div>
 
         <!-- 5 维度个人画像卡片墙 -->
@@ -222,7 +224,7 @@
           <div class="row wrap between">
             <div>
               <h2>全部已记住的内容</h2>
-              <p class="hint">按项目查看 AI 记住的每一条决定、规矩、进度与避坑，支持页内直接编辑和隐私开关</p>
+              <p class="hint">按范围查看进展与决定，归档的内容也可以随时捞回</p>
             </div>
             <div class="row wrap gap-xs">
               <button id="profileAddBtn" class="btn primary sm"><svg><use href="#ic-plus"/></svg>记一条新内容</button>
@@ -238,7 +240,7 @@
             <select id="memScope" class="select-sm" aria-label="按项目筛选"><option value="">全部项目</option></select>
             <select id="memKind" class="select-sm" aria-label="按类型筛选">
               <option value="">全部类型</option>
-              <option value="decision">规矩与决定</option>
+              <option value="decision">共识与决定</option>
               <option value="handoff">当前进度</option>
               <option value="preference">习惯偏好</option>
               <option value="pitfall">避坑提醒</option>
@@ -247,10 +249,11 @@
             <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
             <select id="memStatus" class="select-sm" aria-label="按状态筛选">
               <option value="active">当前有效</option>
-              <option value="recent_7d">近 7 天</option>
+              <option value="recent_7d">近期整理（近 7 天）</option>
               <option value="with_expired">含已过期</option>
-              <option value="archived">已收起归档</option>
+              <option value="archived">已安静放下（归档）</option>
             </select>
+            <button id="memRecent" class="pill-btn" aria-pressed="false">近期静默整理</button>
           </div>
 
           <div class="row wrap between">
@@ -264,9 +267,9 @@
 
           <div id="memEmpty" class="empty-card" hidden>
             <h3 id="memEmptyTitle">还没有记下任何内容</h3>
-            <p id="memEmptyHint">点下方按钮复制一段“新手初始化提示词”发给 AI，5 分钟就能帮你整理好个人画像和项目记忆。</p>
+            <p id="memEmptyHint">把向导发给 AI，分几轮聊聊你的习惯和项目，再看看各个入口。</p>
             <div class="row wrap gap-sm center">
-              <button id="memEmptyInitPrompt" class="btn primary">🌱 复制初始化提示词给 AI</button>
+              <button id="memEmptyInitPrompt" class="btn primary">🌱 复制分步新手总向导</button>
               <button id="memEmptyAction" class="btn ghost">手动记一条</button>
             </div>
           </div>
@@ -398,12 +401,23 @@
               <h2>接入更多 AI 工具</h2>
               <p class="hint">一键复制配置片段和协作规则，让支持 MCP 的工具共用这份本机记忆</p>
             </div>
-            <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+            <div class="row wrap gap-xs">
+              <button id="copyMigrationGuide" class="btn ghost sm">🚀 复制跨平台习惯迁移向导</button>
+              <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+            </div>
           </div>
           <div class="split">
             <div id="platformGroups" class="stack-sm"></div>
             <article id="platformPreview" class="mem-detail"></article>
           </div>
+          <details class="sub-box config-diff">
+            <summary>跨平台规则一致性检查（只读 Diff）</summary>
+            <div class="row wrap gap-xs mt-sm">
+              <span class="hint">只在点击时读取已登记的宿主目录，不改写配置或同步基线。</span>
+              <button id="checkConfigDiff" class="btn ghost sm">检查差异</button>
+            </div>
+            <div id="configDiffResult" class="stack-sm" aria-live="polite"></div>
+          </details>
         </article>
 
         <!-- 设置 2：换电脑云盘同步 -->
@@ -545,7 +559,7 @@
         <label>记录类型
           <select id="qaKind" class="select-sm">
             <option value="fact">背景 / 事实</option>
-            <option value="decision">必守规矩 / 决定</option>
+            <option value="decision">共识 / 决定</option>
             <option value="preference">个人习惯偏好</option>
             <option value="pitfall">踩坑提醒</option>
             <option value="handoff">当前推进进度</option>
@@ -554,7 +568,7 @@
       </div>
       <div id="qaPath" class="project-copy"></div>
       <div class="form-grid" id="qaSlotRow">
-        <label id="qaSlotLabel">固定槽位 / 任务代号（选填，规矩/偏好/进度必填）
+        <label id="qaSlotLabel">固定槽位 / 任务代号（选填，决定/偏好/进度必填）
           <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">
         </label>
         <label>可见范围
@@ -571,7 +585,7 @@
         <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
       </label>
       <div class="row wrap between">
-        <label class="check-pill"><input type="checkbox" id="qaPinned"> 置顶为必须遵守的规矩</label>
+        <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
         <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
       </div>
       <p id="qaError" class="alert error" role="alert" hidden></p>
@@ -605,7 +619,8 @@
         <textarea id="pfTemplate" class="textarea" rows="7" required maxlength="4000"></textarea>
       </label>
       <p id="pfError" class="alert error" role="alert" hidden></p>
-      <div class="row between">
+      <div class="row wrap between">
+        <button type="button" id="pfHide" class="btn link sm" hidden>从口令墙隐藏默认口令</button>
         <button type="button" id="pfDelete" class="btn danger sm" hidden>删除 / 恢复默认</button>
         <div class="row gap-xs push">
           <button type="button" class="btn ghost" data-close>取消</button>
