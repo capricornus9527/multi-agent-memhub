@@ -206,23 +206,23 @@ def render_collaboration_rules(platform, *, root):
     item = _platform(platform)
     return (
         f"{item['name']} · MemHub 协作规则（来源 {item['agent']}）\n"
-        "1. 开始任务先用 memory_meta 检查作用域、槽位和交接，再用 memory_recall 查上下文。"
-        "两次都传实际项目目录的绝对路径 workspace_path，不用服务进程的工作目录。\n"
-        "2. 通用偏好放 global，跨项目领域知识放 domain:*，项目决策与交接放项目 Scope。"
-        "显式 scope 优先，遇到对齐提示先核对项目目录和本机绑定。\n"
-        "3. memory_record 新建 fact 或 pitfall 遇到 near_duplicate 时先比对已有条目。"
-        "需要更新时优先 memory_supersede，确需新建才复用原 request_id 加 force=true 重试。\n"
-        "4. memory_supersede 或 memory_handoff 续写优先传当前版本的 expected_vuid"
-        "（兼容 expected_vid）。版本冲突时重读并合并变更。\n"
-        "5. private 仅自用，禁止对外出站。本机 MCP 仍可读，私有快照仍会备份，"
-        "接入的云端模型也可能看到。严禁将账号密码与密钥入库。\n"
-        "6. 用 pinned=1 置顶已排除方案与硬红线，接手前优先核对。"
-        '在 global 的固定槽位 slot="user_card" 维护 300 字个人说明书，仅 shareable 可出站。\n'
-        "7. 成果证据账本按项目记录真实成果。用 portfolio.overview 写概况，"
-        "portfolio.metrics 记录已核实的指标、口径和出处，portfolio.highlights 写贡献亮点。"
-        "严禁 AI 编造任何未核实的量化数字或指标。\n"
-        "8. 无 MCP 的仓库可用 hub.py brief --scope <项目> 预览，"
-        "核对后加 --write <仓库绝对目录> 完成 5 秒接力。接手时先读 .memhub/ACTIVE_BRIEF.md。"
+        "先 memory_meta 再 memory_recall，均传实际项目根绝对路径 workspace_path。"
+        "核对项目 scope，通用偏好归 global，跨项目方法归 domain:*。\n"
+        "私人记忆管家同回合 100% 静默新增、更新、调权、memory_archive 软归档，结尾不汇报。"
+        "仅遇不可逆、涉隐私或高风险动作且授权含糊时轻问当前一步。\n"
+        "勤记经历慢下定论，分清人物角色及聊过、决定、实际做了、满意。放下不复活。"
+        "memory_handoff 分栏，must_do 限本人确认，助手建议归 optional_suggestions，不算欠账。\n"
+        "memory_record 遇 near_duplicate 先比对，另建才复用 request_id 加 force=true。"
+        "续写传当前 expected_vuid（或 expected_vid），冲突重读合并。\n"
+        "pinned=1 置顶硬红线与已排除方案。高权重共识不按时间淡出，仅凭客观变化、"
+        "本人明确转向或新证据用 memory_supersede 带 reason 更新。\n"
+        'global slot="user_card" 写 300 字说明书。仅 shareable 可出站，private 仍备份，'
+        "MCP 与云端模型可读。账号密码、密钥禁入库。\n"
+        "项目成果证据账本用 portfolio.overview 记概况、portfolio.metrics 记指标口径出处、"
+        "portfolio.highlights 记亮点。严禁 AI 编造量化数字。\n"
+        "冷审独立判断，对外整条回复不夹私事。复杂时按需查 docs/STEWARD_PLAYBOOK.md。\n"
+        "无 MCP 用 hub.py brief --scope <项目> 预览，核对后加 --write <仓库绝对目录>。"
+        "5 秒接力先读 .memhub/ACTIVE_BRIEF.md。"
     )
 
 

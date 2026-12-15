@@ -1,0 +1,183 @@
+"""真实回环 HTTP，宿主、治理基线和本机状态均在同一隔离测试根下。"""
+import json
+import unittest
+from pathlib import Path
+
+from memhub import platforms, prompts
+from tests.common import isolated
+from tests.test_wave5_prompts import rules, snapshot, write
+from tests.test_web_and_platforms import WebCase
+
+
+class ConfigDiffTests(WebCase):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def pair(self, text="共同约定"):
+        self.hosts = {host: self.root / host for host in ("antigravity", "codex")}
+        for host, folder in self.hosts.items():
+            write(folder / "AGENTS.md", rules(text, host + "专属"))
+            write(folder / ".hook-trust", "保持不变")
+            prompts.set_host_root(self.root, host, folder)
+
+    def read(self, suffix="", status=200):
+        before = snapshot(self.root)
+        result = self.api("/api/config-diff" + suffix, status=status)
+        self.assertEqual(snapshot(self.root), before)
+        return result
+
+    def assert_no_drift(self, data):
+        self.assertFalse(data["has_drift"])
+        self.assertIsNone(data["drift_fp"])
+        brief = self.read("/brief")
+        self.assertIsNone(brief["asset_id"])
+        self.assertIsNone(brief["drift_fp"])
+        self.assertEqual((brief["affected_count"], brief["brief_markdown"]), (0, ""))
+        self.assertTrue(brief["message"])
+
+    def test_unconfigured_does_not_create_local_state(self):
+        self.hub.local_state.path.unlink(missing_ok=True)
+        empty = self.read()
+        self.assertIs(empty["configured"], False)
+        self.assertEqual((empty["host_roots"], empty["host_count"], empty["assets"]), ({}, 0, []))
+        self.assertEqual(empty["portable"]["file_count"], 0)
+        self.assert_no_drift(empty)
+
+    def test_aligned_does_not_create_baseline(self):
+        self.pair()
+        data = self.read()
+        self.assertIs(data["configured"], True)
+        self.assertEqual(data["host_roots"], {k: str(v) for k, v in self.hosts.items()})
+        self.assertEqual(data["host_count"], 2)
+        self.assertEqual(data["assets"][0]["status"], "aligned")
+        self.assertEqual(data["portable"]["file_count"], 2)
+        self.assertEqual(data["portable"]["warning_count"], 0)
+        self.assertEqual(data["portable"]["secret_hit_count"], 0)
+        self.assert_no_drift(data)
+
+    def test_unilateral_edit_fingerprint_and_filtered_brief(self):
+        self.pair()
+        prompts.check_prompts(self.root, export=False)
+        write(self.hosts["codex"] / "AGENTS.md", rules("新约定", "专属内容"))
+        seen = self.root / "data/drift_seen"
+        write(seen / "older.codex.seen", "")
+        data = self.read()
+        self.assertEqual(data["command"], "hub.py prompts brief")
+        self.assertTrue(data["has_drift"])
+        self.assertEqual(data["drift_fp"], prompts.evaluate_prompts(self.root)["drift_fp"])
+        asset, = data["assets"]
+        self.assertEqual((asset["asset_id"], asset["status"], asset["warnings"]),
+                         ("global_rules", "unilateral", []))
+        self.assertEqual(asset["hosts"]["codex"]["status"], "present")
+        self.assertNotIn("新约定", json.dumps(data, ensure_ascii=False))
+        brief = self.read("/brief?asset_id=GLOBAL_RULES")
+        self.assertEqual(brief["asset_id"], "global_rules")
+        self.assertEqual(brief["drift_fp"], data["drift_fp"])
+        self.assertEqual(brief["affected_count"], 1)
+        self.assertIn("+新约定", brief["brief_markdown"])
+        self.assertNotIn("专属内容", brief["brief_markdown"])
+        missing = self.read("/brief?asset_id=skills%2Fabsent")
+        self.assertEqual((missing["affected_count"], missing["brief_markdown"]), (0, ""))
+
+    def test_secret_counts_masked_paths_and_no_source_excerpts(self):
+        self.pair()
+        write(self.hosts["codex"] / "AGENTS.md",
+              rules("不能显示的上下文\napi_key=first-example\npassword=second-example"))
+        write(self.hosts["antigravity"] / "skills/demo/hidden-name.txt",
+              "-----BEGIN PRIVATE KEY-----\nthird-example\n-----END PRIVATE KEY-----")
+        data = self.read()
+        plan = data["portable"]
+        self.assertEqual((plan["file_count"], plan["secret_hit_count"]), (1, 3))
+        self.assertEqual(plan["secret_hits"], [
+            {"path": "antigravity/skills/…", "hits": {"私钥": 1}},
+            {"path": "codex/AGENTS.md", "hits": {"密钥": 2}},
+        ])
+        brief = self.read("/brief")
+        self.assertEqual(brief["affected_count"], 1)
+        self.assertIn("疑似密钥", brief["message"])
+        body = json.dumps([data, brief, self.read("/brief?asset_id=global_rules")], ensure_ascii=False)
+        for forbidden in ("first-example", "second-example", "third-example", "hidden-name",
+                          "不能显示的上下文", "PRIVATE KEY", "api_key", "password"):
+            self.assertNotIn(forbidden, body)
+
+    def test_sensitive_ancestor_is_hidden_even_after_both_hosts_are_clean(self):
+        self.pair("旧版片段\nsk-0123456789abcdef")
+        prompts.check_prompts(self.root, export=False)
+        for host, folder in self.hosts.items():
+            write(folder / "AGENTS.md", rules(host))
+        self.assertEqual(self.read()["portable"]["secret_hit_count"], 0)
+        brief = self.read("/brief")
+        self.assertEqual(brief["brief_markdown"], "")
+        self.assertIn("疑似密钥", brief["message"])
+
+    def test_auxiliary_diff_cannot_expose_middle_lines_of_a_private_key(self):
+        self.pair()
+        for host, folder in self.hosts.items():
+            skill = folder / "skills/demo"
+            write(skill / "SKILL.md", rules("相同说明"))
+            write(skill / "fixture.txt", "-----BEGIN PRIVATE KEY-----\n" + "same\n" * 6
+                  + f"private-line-{host}\n" + "same\n" * 6 + "-----END PRIVATE KEY-----")
+        write(self.hosts["codex"] / "AGENTS.md", rules("正常改动"))
+        self.assertEqual(self.read()["portable"]["secret_hit_count"], 2)
+        self.assertIn("正常改动", self.read("/brief?asset_id=global_rules")["brief_markdown"])
+        for suffix in ("/brief", "/brief?asset_id=skills%2Fdemo"):
+            brief = self.read(suffix)
+            self.assertNotIn("private-line", str(brief))
+            self.assertIn("疑似密钥", brief["message"])
+
+    def test_clean_skill_diff_remains_readable_and_filtered(self):
+        self.pair()
+        for host, folder in self.hosts.items():
+            skill = folder / "skills/Tool"
+            write(skill / "SKILL.md", rules("说明"))
+            write(skill / "Sub/Example.txt", host + " sample")
+        write(self.hosts["codex"] / "AGENTS.md", rules("另一项修改"))
+        self.assertEqual(self.read("/brief")["affected_count"], 2)
+        brief = self.read("/brief?asset_id=skills%2FTool")
+        self.assertEqual(brief["affected_count"], 1)
+        self.assertIn("+codex sample", brief["brief_markdown"])
+        self.assertNotIn("另一项修改", brief["brief_markdown"])
+
+    def test_secret_in_filename_cannot_leak_via_asset_id(self):
+        self.pair()
+        key = "sk-0123456789abcdef"
+        write(self.hosts["antigravity"] / f"rules/{key}.md", f"token={key}")
+        self.assertNotIn(key, json.dumps(self.read()))
+        self.read("/brief?asset_id=skills%2F" + key, 400)
+
+    def test_unavailable_host_and_invalid_state_are_not_reported_as_clean(self):
+        self.pair()
+        self.hosts["codex"].rename(self.root / "offline")
+        data = self.read()
+        self.assertEqual(data["unavailable_hosts"], ["codex"])
+        self.assertIsNone(data["portable"]["file_count"])
+        self.assertTrue(data["portable"]["message"])
+        write(self.root / "data/governance/baseline.json", "broken-state")
+        for suffix in ("", "/brief"):
+            error = self.read(suffix, 409)
+            self.assertEqual(error["code"], "INVALID_STATE")
+            self.assertNotIn("broken-state", str(error))
+
+    def test_get_only_strict_query(self):
+        for suffix in ("?asset_id=global_rules", "/brief?extra=1", "/brief?asset_id=",
+                       "/brief?asset_id=global_rules&asset_id=global_rules",
+                       "/brief?asset_id=skills%2F..%2Fsecret"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(self.read(suffix, 400)["code"], "INVALID_ARGUMENT")
+        for suffix in ("", "/brief"):
+            self.api("/api/config-diff" + suffix, {}, status=405)
+
+
+class CollaborationRulesTests(unittest.TestCase):
+    def test_steward_triggers_fit_the_existing_template_budget(self):
+        root = Path(self.enterContext(isolated()))
+        for platform in platforms.BUILTIN_PLATFORMS.values():
+            text = platforms.render_collaboration_rules(platform, root=root)
+            for term in ("同回合", "100% 静默", "memory_archive", "调权", "授权含糊", "不可逆",
+                         "聊过", "决定", "实际做了", "满意", "角色", "放下", "不复活",
+                         "must_do", "optional_suggestions", "高权重共识", "reason", "不按时间",
+                         "冷审", "对外", "docs/STEWARD_PLAYBOOK.md"):
+                self.assertIn(term, text)
+            self.assertLessEqual(len(text), 840)
+        self.assertEqual(snapshot(root), {})

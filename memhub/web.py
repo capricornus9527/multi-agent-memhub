@@ -16,7 +16,7 @@ import threading
 from time import monotonic
 from urllib.parse import parse_qsl
 
-from . import launcher, platforms
+from . import launcher, platforms, portable, prompts
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors
 from .db import SCHEMA_VERSION, file_lock
@@ -58,6 +58,8 @@ _READ_PARAMS = {
     "distill": {"scope", "limit"},
 }
 _LOCAL_PARAMS = {
+    "config_diff": set(),
+    "config_brief": {"asset_id"},
     "catalog_sources": set(),
     "catalog_search": {"q", "source_type", "source_id", "limit"},
     "inbox_scan": set(),
@@ -257,6 +259,98 @@ def _read_pack(hub, route, args):
     return hub.context_pack(**args)
 
 
+def _config_label(value):
+    return "[已脱敏]" if portable.scan_secret_hits(value.encode())[0] else value
+
+
+def _portable_summary(root, configured):
+    summary = dict(file_count=0, secret_hit_count=0, secret_hits=[], warning_count=0)
+    if not configured:
+        return summary
+    try:
+        plan = portable.collect_portable_plan(root)
+    except (HubError, OSError, ValueError):
+        # 离线宿主会阻断冷备清点，仍保留治理侧的逐端诊断。未知数量不能报成零。
+        return dict(file_count=None, secret_hit_count=None, secret_hits=[], warning_count=1,
+                    message="冷备清点失败，请检查宿主目录、权限和文件限制。")
+    summary["file_count"] = plan["file_count"]
+    for row in plan["skipped"]:
+        if "hits" not in row:
+            summary["warning_count"] += 1
+            continue
+        # 文件名本身也可能含凭据，只保留宿主和固定入口。
+        host, entry, *_ = row["path"].split("/")
+        path = f"{host}/{entry}" + ("" if entry == "AGENTS.md" else "/…")
+        summary["secret_hits"].append(dict(path=path, hits=row["hits"]))
+        summary["secret_hit_count"] += sum(row["hits"].values())
+    return summary
+
+
+def _brief_sources_checked(root, assets):
+    # 局部 diff 可能剪掉私钥头尾。只放行整份源文件通过冷备扫描的正文。
+    sources = set()
+    for key, item in assets.items():
+        for host, entry in item["hosts"].items():
+            if entry.get("shared"):
+                main = prompts.resolve_host_layout(host).rules_file if key == "global_rules" else f"{key}/SKILL.md"
+                sources.add(f"{host}/{main}".casefold())
+        for name, change in item.get("file_diffs", {}).items():
+            if change["diffs"]:
+                sources.update(f"{host}/{key}/{name}".casefold()
+                               for host, digest in change["hashes"].items() if digest)
+    if not sources:
+        return True
+    plan = portable.collect_portable_plan(root)
+    return sources.issubset(row["path"].casefold() for row in plan["files"])
+
+
+def _config_brief(root, report, asset_id):
+    fp = report["drift_fp"]
+    result = dict(asset_id=asset_id, drift_fp=fp, brief_markdown="", affected_count=0)
+    if not report["host_roots"]:
+        return dict(result, message="尚未配置宿主目录。")
+    if not fp:
+        return dict(result, message="当前没有可对齐的漂移。")
+    brief = prompts.build_alignment_brief(root, asset_id=asset_id)
+    if not brief["assets"]:
+        return dict(result, message="所选资产没有可对齐的漂移。")
+    result["affected_count"] = len(brief["assets"])
+    markdown = brief["brief_markdown"]
+    # 工单还包含共同祖先及辅助文件差异，不能只信任当前宿主的冷备过滤。
+    if portable.scan_secret_hits(markdown.encode())[0] or not _brief_sources_checked(root, brief["assets"]):
+        return dict(result, message="工单含疑似密钥或源文件未通过扫描，已隐藏正文。请在本机核查。")
+    return dict(result, brief_markdown=markdown)
+
+
+def _config_diff(root, route, asset_id=None):
+    if asset_id is not None:
+        asset_id = prompts.normalize_override_asset_id(asset_id)
+        if _config_label(asset_id) != asset_id:
+            invalid("资产标识含疑似密钥")
+    try:
+        # 直接取与漂移提醒相同的指纹，不推进基线，也不经由写入回执的 watcher。
+        report = prompts.evaluate_prompts(root)
+        roots = {host: _config_label(path) for host, path in report["host_roots"].items()}
+        if any(_config_label(host) != host for host in roots):
+            invalid("宿主标识含疑似密钥")
+        if route == "config_brief":
+            return _config_brief(root, report, asset_id)
+        assets = []
+        for item in report["assets"].values():
+            hosts = {host: {k: entry[k] for k in ("status", "sha256", "chars") if k in entry}
+                     for host, entry in item["hosts"].items()}
+            assets.append(dict(asset_id=_config_label(item["asset_id"]), status=item["status"],
+                               warnings=item["warnings"], hosts=hosts))
+        return dict(configured=bool(roots), host_roots=roots, host_count=len(roots),
+                    unavailable_hosts=report["unavailable_hosts"], drift_fp=report["drift_fp"],
+                    has_drift=bool(report["drift_fp"]), assets=assets,
+                    portable=_portable_summary(root, bool(roots)), command="hub.py prompts brief")
+    except HubError as exc:
+        raise HubError("INVALID_STATE", "无法读取配置差异，请检查宿主配置和治理基线。") from exc
+    except (OSError, ValueError) as exc:
+        raise HubError("IO_ERROR", "配置差异读取失败，请检查文件权限与编码。") from exc
+
+
 def _read_local(server, route, args):
     if args.keys() - _LOCAL_PARAMS[route]:
         invalid("未知的查询参数")
@@ -265,6 +359,8 @@ def _read_local(server, route, args):
             invalid("limit 必须是 1..500 的整数")
         args["limit"] = int(args["limit"])
     root = server.hub.root
+    if route in ("config_diff", "config_brief"):
+        return _config_diff(root, route, **args)
     if route == "catalog_sources":
         return Catalog(root).list_sources()
     if route == "catalog_search":
@@ -1017,6 +1113,8 @@ _ROUTES = {
     "/api/roundtable/detail": ("rt_detail", "GET"),
     "/": ("index", "GET"),
     "/api/overview": ("overview", "GET"),
+    "/api/config-diff": ("config_diff", "GET"),
+    "/api/config-diff/brief": ("config_brief", "GET"),
     "/api/pick-directory": ("pick_directory", "POST"),
     "/api/projects": ("project_create", "POST"),
     "/api/projects/update": ("project_update", "POST"),
