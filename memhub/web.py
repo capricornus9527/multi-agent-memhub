@@ -1,5 +1,5 @@
 """仅监听本机的 MemHub 管理台。启动令牌只用于换取端口独立的会话。"""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import difflib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -411,6 +411,9 @@ def _markdown_path(hub, mid):
 
 def _write(server, route, key, body):
     hub = server.hub
+    if route == "pet":
+        from addons.pet.web_api import write
+        return write(hub.root, body)
     if route == "catalog_sources":
         if body.keys() - {"path", "api_url", "label"} != {"source_type"}:
             invalid("须指定来源类型、路径或本机 API 地址，可选 label")
@@ -610,6 +613,8 @@ _ROUTES = {
     "/api/catalog/scan": ("catalog_scan", "POST"),
     "/api/catalog/open": ("catalog_open", "POST"),
     "/api/ui-prefs": ("ui_prefs", "GET, POST"),
+    "/api/pet": ("pet", "GET, POST"),
+    "/api/pet/providers": ("pet_providers", "GET"),
     "/api/inbox/scan": ("inbox_scan", "GET"),
     "/api/inbox/history": ("inbox_history", "GET"),
     "/api/inbox/apply": ("inbox_apply", "POST"),
@@ -634,6 +639,7 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/pet/(.+)", "pet_resource", "GET"),
     (r"/api/catalog/sources/([^/]+)", "catalog_remove", "DELETE"),
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
@@ -792,6 +798,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, page.encode(), "text/html; charset=utf-8")
         elif route == "lifecycle":
             self._lifecycle()
+        elif route == "pet_resource":
+            from addons.pet.web_api import resource
+            self._send(200, *resource(hub.root, key))
         else:
             if route == "overview":
                 data = _overview(server)
@@ -811,6 +820,12 @@ class _Handler(BaseHTTPRequestHandler):
                 data = {"items": platforms.list_platforms(hub.root)}
             elif route == "ui_prefs":
                 data = _read_ui_prefs(hub.root)
+            elif route == "pet":
+                from addons.pet.web_api import overview
+                data = overview(hub.root)
+            elif route == "pet_providers":
+                from addons.pet.provider_runner import provider_catalog
+                data = provider_catalog(hub.root)
             else:
                 raise HubError("NOT_FOUND", "路径不存在")
             self._json({"ok": True, "data": data})
@@ -916,8 +931,15 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
                    desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener)
 
 
+def _start_pet_desktop(root):
+    # 桌宠是可选组件，浮窗启动失败时管理台照常服务。
+    with suppress(Exception):
+        from addons.pet.desktop.manager import start_desktop
+        start_desktop(root)
+
+
 def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
-          startup_timeout=30.0, opener=None):
+          startup_timeout=30.0, opener=None, autostart_pet=True):
     with make_server(hub, port, auto_exit=app_mode, idle_grace=idle_grace,
                      startup_timeout=startup_timeout) as server:
         if sys.stdout is not None:
@@ -926,4 +948,10 @@ def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
             result = (opener or launcher.open_window)(server.url, app_mode=app_mode)
             if isinstance(result, dict) and result.get("opened") is False:
                 raise HubError("IO_ERROR", "无法打开浏览器，请检查默认浏览器设置")
+        if autostart_pet:
+            # 采样器与浮窗启动都可能等待就绪，HTTP 应能立即接受浏览器连接。
+            with suppress(Exception):
+                from addons.pet.protocol import is_enabled
+                if is_enabled(hub.root):
+                    threading.Thread(target=_start_pet_desktop, args=(hub.root,), daemon=True).start()
         server.serve_forever()

@@ -436,6 +436,7 @@ async function usePrompt(promptObj, options) {
 /* ==================== 导航与路由 ==================== */
 function navigate(page) {
   if (!PAGE_META[page]) page = 'command';
+  if (page !== 'tools' && window.MemHubPetStage) window.MemHubPetStage.pause();
   state.page = page;
   $('pageTitle').textContent = PAGE_META[page].title;
   $('pageSub').textContent = PAGE_META[page].sub;
@@ -458,18 +459,42 @@ function navigate(page) {
   }
 }
 
+const petAssets = {};
+function loadPetAsset(tag, path) {
+  if (!petAssets[tag]) {
+    petAssets[tag] = new Promise(function (resolve, reject) {
+      const el = document.createElement(tag);
+      if (tag === 'link') { el.rel = 'stylesheet'; el.href = path; } else { el.src = path; }
+      el.onload = resolve;
+      el.onerror = function () {
+        el.remove();
+        delete petAssets[tag];
+        reject(new Error('办公区资源加载失败，请重新选择办公区'));
+      };
+      document.head.appendChild(el);
+    });
+  }
+  return petAssets[tag];
+}
+
 function switchTool(toolName) {
-  if (['catalog', 'inbox', 'portfolio'].indexOf(toolName) === -1) toolName = 'catalog';
+  if (['catalog', 'inbox', 'portfolio', 'pet'].indexOf(toolName) === -1) toolName = 'catalog';
   state.tool = toolName;
   document.querySelectorAll('.tool-tile[data-tool]').forEach(function (b) {
     b.setAttribute('aria-selected', b.dataset.tool === toolName ? 'true' : 'false');
   });
-  ['catalog', 'inbox', 'portfolio'].forEach(function (t) {
+  ['catalog', 'inbox', 'portfolio', 'pet'].forEach(function (t) {
     $('tool-' + t).hidden = t !== toolName;
   });
   if (toolName === 'catalog') searchCatalog();
   if (toolName === 'inbox') refreshInbox();
   if (toolName === 'portfolio') loadPortfolio(false);
+  if (toolName === 'pet') {
+    Promise.all([loadPetAsset('link', '/api/pet/stage.css'), loadPetAsset('script', '/api/pet/stage.js')])
+      .then(function () {
+        if (state.page === 'tools' && state.tool === 'pet') window.MemHubPetStage.mount($('tool-pet'), api);
+      }).catch(function (err) { showToast(err.message); });
+  } else if (window.MemHubPetStage) window.MemHubPetStage.pause();
 }
 
 function switchSettingsTab(tab) {

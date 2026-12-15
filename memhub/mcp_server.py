@@ -150,8 +150,25 @@ async def _serve(hub, tools, agent, watcher):
     async def on_list_tools(ctx, params):
         return ListToolsResult(tools=list(tools.values()))
 
+    def activity(name, phase, ok=True):
+        try:
+            if (hub.root / "data" / "pet" / "enabled").is_file():
+                from addons.pet.protocol import record_mcp_activity
+                record_mcp_activity(hub.root, agent, name, phase, ok=ok)
+        except Exception:
+            pass
+
+    def invoke(params):
+        activity(params.name, "start")
+        result = None
+        try:
+            result = _invoke(hub, tools, params, agent=agent, watcher=watcher)
+            return result
+        finally:
+            activity(params.name, "end", ok=result is not None and not result.is_error)
+
     async def on_call_tool(ctx, params):
-        return await asyncio.to_thread(_invoke, hub, tools, params, agent=agent, watcher=watcher)
+        return await asyncio.to_thread(invoke, params)
 
     server = Server("memhub", on_list_tools=on_list_tools, on_call_tool=on_call_tool)
     server.middleware.append(_check_envelope)
@@ -166,4 +183,4 @@ def run(hub, agent="user"):
         hub.sync(limit=16)
     except (HubError, OSError, sqlite3.Error) as exc:
         logging.warning("启动同步暂缓，待下次重试：%s", exc)
-    asyncio.run(_serve(hub, tools, agent.lower(), PromptDriftWatcher()))
+    asyncio.run(_serve(hub, tools, agent, PromptDriftWatcher()))

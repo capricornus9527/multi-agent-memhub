@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 168" role="img" aria-labelledby="title">
+  <title id="title">月莓兔，莓紫围巾与一盏月牙灯</title>
+  <defs>
+    <linearGradient id="plum" x2=".2" y2="1"><stop stop-color="#756498"/><stop offset="1" stop-color="#43355f"/></linearGradient>
+    <linearGradient id="fleece" x2=".4" y2="1"><stop stop-color="#fff4ff"/><stop offset="1" stop-color="#cbbae9"/></linearGradient>
+  </defs>
+  <circle cx="80" cy="85" r="65" fill="url(#plum)" stroke="#fffaff" stroke-width="7"/>
+  <g fill="#ffdeab"><path d="m34 79 2 5 5 2-5 2-2 5-2-5-5-2 5-2z"/><circle cx="116" cy="48" r="2"/><circle cx="129" cy="91" r="1.7"/></g>
+  <g stroke="#544466" stroke-width="3.2" stroke-linejoin="round">
+    <path d="M51 134q3-22 23-26 25-5 34 26-26 17-57 0z" fill="url(#fleece)"/>
+    <path d="M42 84q0-16 14-24-9-26-1-39 11-12 17 13l3 21 8-1q11-36 24-30 10 7-8 35 18 9 18 27-1 26-37 28-38-1-38-30z" fill="url(#fleece)"/>
+    <path d="M61 30q-3 7 2 19m37-15q-6 6-10 16" fill="none" stroke="#e5aecb" stroke-width="6" stroke-linecap="round"/>
+    <path d="m47 76 11-5 5-12q20-9 36 4l9 10q-12-5-19-8l1 9-10-6-6 8-5-8q-10 9-22 8z" fill="#b5a1cf" stroke-width="2"/>
+    <g fill="#5c486c" stroke="none"><rect x="60" y="82" width="6.8" height="11" rx="3.4"/><rect x="93" y="82" width="6.8" height="11" rx="3.4"/></g>
+    <path d="m77 95 3 2 3-2" fill="none" stroke-width="2.3" stroke-linecap="round"/>
+    <path d="m93 110 12 19-10-1-4 6-9-21z" fill="#b872a5"/>
+    <path d="M54 105q22 11 51 0l-3 10q-23 8-45-1z" fill="#dd98b7"/>
+    <circle cx="83" cy="113" r="4" fill="#ffda94" stroke-width="1.8"/>
+  </g>
+  <g>
+    <animateTransform attributeName="transform" type="translate" values="0 0;0 -3;0 0" dur="3.4s" repeatCount="indefinite"/>
+    <path d="M132 60q-12 2-12 13 1 10 12 11-10 8-18-2-8-11 2-20 7-6 16-2z" fill="#ffe59b" stroke="#fff9dc" stroke-width="2"/>
+  </g>
+</svg>

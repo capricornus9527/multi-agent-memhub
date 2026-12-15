@@ -16,6 +16,14 @@ from .service import Service
 
 def parser(json_errors=False):
     class Parser(argparse.ArgumentParser):
+        def parse_known_args(self, args=None, namespace=None):
+            nonlocal pet
+            if self is pet:
+                from addons.pet.cli import configure_parser
+                configure_parser(self)
+                pet = None
+            return super().parse_known_args(args, namespace)
+
         def error(self, message):
             if json_errors:
                 raise HubError("INVALID_ARGUMENT", message)
@@ -58,10 +66,12 @@ def parser(json_errors=False):
     targets.add_argument("--all", dest="all_platforms", action="store_true")
     command("mcp", "启动 stdio 服务").add_argument("--agent", default="user", help="默认操作者")
     command("launcher", "生成项目内快捷方式").add_argument("--name", default="MemHub 管理台")
+    pet = command("pet", "桌宠状态、事件和后台采样")
     p = command("web", "启动本地管理台")
     p.add_argument("--port", default=0, type=int)
     p.add_argument("--open", action="store_true", help="在默认浏览器中打开")
     p.add_argument("--app", action="store_true", help="初始化数据库并打开独立窗口，关窗后自动退出")
+    p.add_argument("--no-pet", action="store_true", help="本次打开管理台时跳过桌宠联动")
     p = command("recall", "检索项目记忆")
     p.add_argument("--scope")
     p.add_argument("--query", default="")
@@ -274,6 +284,13 @@ def dispatch(command, root, **params):
     if command == "launcher":
         from .launcher import create_shortcut
         return create_shortcut(root, **params)
+    if command == "pet":
+        from addons.pet.cli import handle_cli
+        try:
+            result = handle_cli(argparse.Namespace(**params), root)
+        except (ValueError, RuntimeError) as exc:
+            raise HubError("INVALID_ARGUMENT", str(exc)) from exc
+        return None if params.get("quiet") else result
     # 目录与收件口即使写入也只打开独立目录库。
     readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox")
                 or command == "conflicts" and params["action"] == "list"
@@ -309,8 +326,10 @@ def dispatch(command, root, **params):
         return hub.context_pack(**params)
     if command == "web":
         from .web import serve
-        return serve(hub, params["port"], open_browser=params.get("open", False),
-                     app_mode=params.get("app", False))
+        options = dict(open_browser=params.get("open", False), app_mode=params.get("app", False))
+        if params.get("no_pet"):
+            options["autostart_pet"] = False
+        return serve(hub, params["port"], **options)
     if command == "mcp":
         from .mcp_server import run
         return run(hub, agent=params["agent"])
@@ -336,7 +355,7 @@ def main(argv=None):
         result = dispatch(**args)
     except Exception as exc:
         if sys.stderr is None:
-            if "auto-push" in argv:
+            if "auto-push" in argv or ("pet" in argv and "--token" in argv):
                 return 2
             from .launcher import notify_error
             notify_error("MemHub 启动失败", str(exc))
@@ -349,6 +368,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     if result is not None:
+        if isinstance(result, str):
+            if sys.stdout is not None:
+                print(compact(result) if as_json else result)
+            return 0
         if not as_json and args["command"] == "prompts" and sys.stdout is not None:
             if args.get("format") == "markdown" and "bundles" in result:
                 print("# 冷备包列表\n")
