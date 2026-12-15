@@ -277,7 +277,7 @@ function builtinPrompts() {
       desc: '方向或习惯有变化时，核对画像、项目进展与旧决定的适用范围。',
       template:
         '请按 {日期} 的实际情况，结合最近对话、项目文档与 MemHub 版本记录，按需核对我的画像和项目进度。区分客观条件改变、我明确改变意愿、过去理解过度这三种情况。\n' +
-        '只更新有证据的变化，用 memory_supersede 纠偏并写明依据，用 memory_handoff 区分必做与可选。保留历史事实，不凭沉默排除旧共识，不把临时破例当授权。重复或过时的项在合并归档前先问我。没有变化就简短结束。'
+        '只更新有证据的变化，用 memory_supersede 纠偏并写明依据，用 memory_handoff 区分必做与可选。保留历史事实，不凭沉默排除旧共识，不把临时破例当授权。授权范围内直接用 memory_archive 静默软归档（保留历史可捞回），仅对不可逆、涉隐私或授权含糊的改动先向我轻问。没有变化就简短结束。'
     },
     {
       id: 'desktop_organize_prompt',
@@ -476,7 +476,6 @@ window.MemHubBridge = {
   getScopes: () => activeProjectScopes().map(s => Object.assign({}, s, {display_name: projectLabel(s)})),
   copyText,
   copyRoundtableGuide: () => copyBuiltin('setup_roundtable_guide'),
-  confirmAction,
   showToast
 };
 
@@ -1238,7 +1237,7 @@ function renderProfileCards() {
 /* ==================== 记忆列表、详情与页内直接编辑 ==================== */
 async function loadMemories() {
   const id = ++state.memReqId;
-  $('memRecent').setAttribute('aria-pressed', String($('memStatus').value === 'recent_7d'));
+  $('memRecent').setAttribute('aria-pressed', String($('memStatus').value === 'recent_activity'));
   const params = new URLSearchParams();
   if ($('memScope').value) params.set('scope', $('memScope').value);
   if ($('memKind').value) params.set('kind', $('memKind').value);
@@ -1253,6 +1252,8 @@ async function loadMemories() {
     const data = await api('/api/memories?' + params.toString());
     if (id !== state.memReqId) return;
     state.memItems = data.items || [];
+    $('memRetry').hidden = true;
+    $('memEmptyAction').hidden = false;
     $('memCount').textContent = '共找到 ' + data.total_matched + ' 条记忆' + (data.items.length < data.total_matched ? ('（当前显示前 ' + data.items.length + ' 条）') : '');
     if (!state.memItems.length) {
       $('memSplit').hidden = true;
@@ -1275,6 +1276,17 @@ async function loadMemories() {
     renderMemoryDetail();
   } catch (err) {
     if (id !== state.memReqId) return;
+    state.memItems = [];
+    state.selectedMid = state.editingMid = null;
+    $('memSplit').hidden = true;
+    $('memList').replaceChildren();
+    $('memDetail').replaceChildren();
+    $('memCount').textContent = '';
+    $('memEmpty').hidden = false;
+    $('memEmptyTitle').textContent = '加载记忆失败';
+    $('memEmptyHint').textContent = err.message + '。请重试，当前筛选条件已保留。';
+    $('memEmptyInitPrompt').hidden = $('memEmptyAction').hidden = true;
+    $('memRetry').hidden = false;
     showToast('加载记忆失败：' + err.message);
   }
 }
@@ -3287,9 +3299,10 @@ $('addCustomPromptBtn').onclick = function () { openPromptEditor(null); };
 $('copyCalibratePrompt').onclick = () => copyBuiltin('steward_calibrate');
 
 // 我的画像筛选
+$('memRetry').onclick = loadMemories;
 $('memRecent').onclick = function () {
   const status = $('memStatus');
-  status.value = status.value === 'recent_7d' ? 'active' : 'recent_7d';
+  status.value = status.value === 'recent_activity' ? 'active' : 'recent_activity';
   return loadMemories();
 };
 ['memScope', 'memKind', 'memActor', 'memStatus'].forEach(function (id) {

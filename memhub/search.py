@@ -277,17 +277,24 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     where = ["m.scope NOT IN (SELECT value FROM json_each(?))"]
     params = ["[]" if include_archived_scopes else json.dumps(list(archived_scopes))]
     if status is not None:
-        if status not in ("active", "with_expired", "archived", "recent_7d"):
+        if status not in ("active", "with_expired", "archived", "recent_7d", "recent_activity"):
             invalid("未知的浏览状态")
-        include_archived = status == "archived"
-        include_expired = status in ("with_expired", "archived")
+        include_archived = status in ("archived", "recent_activity")
+        include_expired = status in ("with_expired", "archived", "recent_activity")
     if status == "archived":
         where.append("m.archived_at IS NOT NULL")
     elif not include_archived:
         where.append("m.archived_at IS NULL")
-    if status == "recent_7d":
-        where.append("v.created_at >= ?")
-        params.append(expiration((datetime.fromisoformat(clock) - timedelta(days=7)).isoformat()))
+    order = "m.pinned DESC, v.created_at DESC, v.vid DESC"
+    if status in ("recent_7d", "recent_activity"):
+        cutoff = expiration((datetime.fromisoformat(clock) - timedelta(days=7)).isoformat())
+        if status == "recent_activity":
+            where.append("(v.created_at >= ? OR coalesce(m.meta_updated_at, '') >= ?)")
+            params.extend((cutoff, cutoff))
+            order = "max(v.created_at, coalesce(m.meta_updated_at, '')) DESC, v.vid DESC"
+        else:
+            where.append("v.created_at >= ?")
+            params.append(cutoff)
     if actor is not None:
         where.append("v.actor=?")
         params.append(line(actor, "actor"))
@@ -300,8 +307,17 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     if kinds:
         where.append("m.kind IN (" + ",".join("?" for _ in kinds) + ")")
         params.extend(kinds)
+    # 近期整理只用全文检索筛选，分页前统一按活动时间排序。
+    if query and status == "recent_activity":
+        terms, tri, _, _ = _queries(query)
+        routes = []
+        for table, match in (("fts_terms", terms), ("fts_tri", tri)):
+            if match:
+                routes.append(f"SELECT rowid FROM {table} WHERE {table} MATCH ?")
+                params.append(match)
+        where.append("v.vid IN (" + " UNION ".join(routes) + ")")
     filters = " AND ".join(where)
-    if query:
+    if query and status != "recent_activity":
         terms, tri, identifiers, _ = _queries(query)
         scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, None, clock)
         total = len(scores)
@@ -309,7 +325,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     else:
         rows = conn.execute(f"""
             SELECT v.vid, count(*) OVER () FROM current_version v JOIN memory m USING(mid)
-            WHERE {filters} ORDER BY m.pinned DESC, v.created_at DESC, v.vid DESC LIMIT ?
+            WHERE {filters} ORDER BY {order} LIMIT ?
         """, (*params, limit)).fetchall()
         total = rows[0][1] if rows else 0
         top = [row[0] for row in rows]

@@ -313,7 +313,7 @@ class _HostScan:
             else:
                 yield path
 
-    def file(self, path, *, markdown=False, allow_frontmatter=False):
+    def file(self, path, *, markdown=False, allow_frontmatter=False, capture_source=False):
         if is_reparse_or_link(path):
             self.exclude(path, "reparse_point")
             return None
@@ -332,8 +332,11 @@ class _HostScan:
         cached = self.cache.get(key) if self.cache is not None else None
         if cached and cached[:2] == stamp:
             return cached[2]
-        parsed = _parse_file(_read_bytes(path, info, MAX_FILE_BYTES), markdown,
-                             allow_frontmatter=allow_frontmatter)
+        raw = _read_bytes(path, info, MAX_FILE_BYTES)
+        parsed = _parse_file(raw, markdown, allow_frontmatter=allow_frontmatter)
+        if capture_source:
+            # 工单复核需对照原始文件，治理摘要只覆盖共享段或整个 Skill 目录。
+            parsed["raw_sha256"] = hashlib.sha256(raw).hexdigest()
         if self.cache is not None:
             self.cache[key] = (*stamp, parsed)
         return parsed
@@ -352,7 +355,8 @@ class _HostScan:
                         main_excluded = True
                     continue
                 if key == "skill.md":
-                    main = result = self.file(path, markdown=True, allow_frontmatter=True)
+                    main = result = self.file(path, markdown=True, allow_frontmatter=True,
+                                              capture_source=aux_paths is not None)
                     main_excluded = result is None
                 elif path.is_dir():
                     todo.append(path)
@@ -377,7 +381,7 @@ class _HostScan:
 
     def scan(self, threshold, aux_paths):
         assets = {}
-        rules = self.file(self.base / self.layout.rules_file, markdown=True)
+        rules = self.file(self.base / self.layout.rules_file, markdown=True, capture_source=aux_paths is not None)
         if rules:
             if rules.get("chars", 0) > threshold:
                 rules = dict(rules, warnings=rules["warnings"] + ["global_rules_char_limit_exceeded"])
@@ -710,21 +714,23 @@ def _aux_diffs(item, paths):
         hashes = {host: entries.get(name) for host, entries in files.items()}
         if len(set(hashes.values())) == 1:
             continue
-        texts = {}
+        texts, raw_hashes = {}, {}
         for host, digest in hashes.items():
             if digest is None:
                 texts[host] = ""
                 continue
             path = paths[item["asset_id"], host, name]
             try:
-                text = _aux_text(_read_bytes(path, plain_file(path), MAX_FILE_BYTES).decode("utf-8"))
+                raw = _read_bytes(path, plain_file(path), MAX_FILE_BYTES)
+                text = _aux_text(raw.decode("utf-8"))
             except (OSError, HubError, UnicodeDecodeError):
                 continue
             if _sha(text) == digest:
                 texts[host] = text
+                raw_hashes[host] = hashlib.sha256(raw).hexdigest()
         diffs = [_diff(texts[a], texts[b], f"{a}/{name}", f"{b}/{name}")
                  for a, b in combinations(texts, 2) if hashes[a] != hashes[b]]
-        result[name] = dict(hashes=hashes, diffs=diffs)
+        result[name] = dict(hashes=hashes, raw_hashes=raw_hashes, diffs=diffs)
     return result
 
 

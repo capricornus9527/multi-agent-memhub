@@ -2,6 +2,7 @@
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from memhub import platforms, prompts
 from tests.common import isolated
@@ -138,6 +139,37 @@ class ConfigDiffTests(WebCase):
         self.assertEqual(brief["affected_count"], 1)
         self.assertIn("+codex sample", brief["brief_markdown"])
         self.assertNotIn("另一项修改", brief["brief_markdown"])
+
+    def test_same_path_replacement_withholds_stale_brief(self):
+        self.pair()
+        folder = self.hosts["codex"]
+        for host, base in self.hosts.items():
+            write(base / "skills/demo/SKILL.md", rules("说明"))
+            write(base / "skills/demo/example.txt", host + " sample")
+        write(folder / "AGENTS.md", rules("新约定", "本机设置"))
+        for asset, name, replacement in (
+            ("global_rules", "AGENTS.md", rules("新约定", "本机设置已变")),
+            ("skills/demo", "skills/demo/SKILL.md", rules("说明", "专属已变")),
+            ("skills/demo", "skills/demo/example.txt", "替换后的安全内容"),
+        ):
+            with self.subTest(name=name):
+                stale = prompts.build_alignment_brief(self.root, asset_id=asset)
+                self.assertTrue(stale["assets"])
+                write(folder / name, replacement)
+                with patch.object(prompts, "build_alignment_brief", return_value=stale):
+                    result = self.read("/brief?asset_id=" + asset)
+                self.assertEqual(result["brief_markdown"], "")
+                self.assertIn("未通过扫描", result["message"])
+
+    def test_case_folded_skill_names_are_redacted_in_summary_and_brief(self):
+        self.pair()
+        for key in ("AKIA0123456789ABCDEF", "AiZa0123456789Abcd", "eyJabc.def.ghi"):
+            for host, base in self.hosts.items():
+                write(base / f"skills/{key}/SKILL.md", rules(host))
+            for value in (key, key.casefold()):
+                self.read("/brief?asset_id=skills%2F" + value, 400)
+                self.assertNotIn(value.casefold(), json.dumps(self.read()).casefold())
+        self.assertEqual(self.read("/brief")["brief_markdown"], "")
 
     def test_secret_in_filename_cannot_leak_via_asset_id(self):
         self.pair()

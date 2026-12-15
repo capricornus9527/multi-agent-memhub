@@ -259,8 +259,16 @@ def _read_pack(hub, route, args):
     return hub.context_pack(**args)
 
 
+# Skill 标识和辅助文件名在生成工单前已折叠大小写。
+_CONFIG_CREDENTIAL = re.compile(
+    r"(?:sk-|AIza|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|glpat-)[a-z0-9_-]{8,}"
+    r"|eyJ[\w-]*\.[a-z0-9_-]+\.[a-z0-9_-]+", re.IGNORECASE)
+
+
 def _config_label(value):
-    return "[已脱敏]" if portable.scan_secret_hits(value.encode())[0] else value
+    if _CONFIG_CREDENTIAL.search(value) or portable.scan_secret_hits(value.encode())[0]:
+        return "[已脱敏]"
+    return value
 
 
 def _portable_summary(root, configured):
@@ -291,17 +299,17 @@ def _brief_sources_checked(root, assets):
     sources = set()
     for key, item in assets.items():
         for host, entry in item["hosts"].items():
-            if entry.get("shared"):
+            if entry.get("shared") is not None:
                 main = prompts.resolve_host_layout(host).rules_file if key == "global_rules" else f"{key}/SKILL.md"
-                sources.add(f"{host}/{main}".casefold())
+                sources.add((f"{host}/{main}".casefold(), entry.get("raw_sha256", entry.get("sha256"))))
         for name, change in item.get("file_diffs", {}).items():
             if change["diffs"]:
-                sources.update(f"{host}/{key}/{name}".casefold()
-                               for host, digest in change["hashes"].items() if digest)
+                sources.update((f"{host}/{key}/{name}".casefold(), digest)
+                               for host, digest in change.get("raw_hashes", change["hashes"]).items() if digest)
     if not sources:
         return True
     plan = portable.collect_portable_plan(root)
-    return sources.issubset(row["path"].casefold() for row in plan["files"])
+    return sources.issubset((row["path"].casefold(), row["sha256"]) for row in plan["files"])
 
 
 def _config_brief(root, report, asset_id):
@@ -317,16 +325,16 @@ def _config_brief(root, report, asset_id):
     result["affected_count"] = len(brief["assets"])
     markdown = brief["brief_markdown"]
     # 工单还包含共同祖先及辅助文件差异，不能只信任当前宿主的冷备过滤。
-    if portable.scan_secret_hits(markdown.encode())[0] or not _brief_sources_checked(root, brief["assets"]):
+    if _config_label(markdown) != markdown or not _brief_sources_checked(root, brief["assets"]):
         return dict(result, message="工单含疑似密钥或源文件未通过扫描，已隐藏正文。请在本机核查。")
     return dict(result, brief_markdown=markdown)
 
 
 def _config_diff(root, route, asset_id=None):
     if asset_id is not None:
-        asset_id = prompts.normalize_override_asset_id(asset_id)
         if _config_label(asset_id) != asset_id:
             invalid("资产标识含疑似密钥")
+        asset_id = prompts.normalize_override_asset_id(asset_id)
     try:
         # 直接取与漂移提醒相同的指纹，不推进基线，也不经由写入回执的 watcher。
         report = prompts.evaluate_prompts(root)

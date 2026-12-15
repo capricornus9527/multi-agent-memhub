@@ -80,7 +80,8 @@ def _tools(agent, *, readonly=False):
              anyOf=expected),
         tool("archive", "按当前版本软归档或恢复。状态改变且有理由时留痕。",
              ["mid", "archived"], dict(mid=mid, archived={"type": "boolean"}, **version,
-                                       actor=dict(name, default="agent"), reason=write["reason"]), anyOf=expected),
+                                        actor=dict(name, default="agent"), reason=write["reason"],
+                                        request_id=name), anyOf=expected),
         tool("handoff", "按 scope 或 workspace_path 新建交接。接续时传当前 expected_vid 或 expected_vuid。"
              "must_do 仅列用户确认的必做事项，optional_suggestions 是助手可选建议（非承诺），分栏时 body 可为空串。"
              "返回 scope_archived=true 表示交接已保存，项目仍归档，不进日常待办。",

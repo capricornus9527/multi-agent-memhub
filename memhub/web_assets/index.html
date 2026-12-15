@@ -249,7 +249,8 @@
             <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
             <select id="memStatus" class="select-sm" aria-label="按状态筛选">
               <option value="active">当前有效</option>
-              <option value="recent_7d">近期整理（近 7 天）</option>
+              <option value="recent_activity">近期静默整理（近 7 天，含归档）</option>
+              <option value="recent_7d">近期新增或修订（近 7 天，当前有效）</option>
               <option value="with_expired">含已过期</option>
               <option value="archived">已安静放下（归档）</option>
             </select>
@@ -271,6 +272,7 @@
             <div class="row wrap gap-sm center">
               <button id="memEmptyInitPrompt" class="btn primary">🌱 复制分步新手总向导</button>
               <button id="memEmptyAction" class="btn ghost">手动记一条</button>
+              <button id="memRetry" class="btn primary" hidden>重试加载记忆</button>
             </div>
           </div>
         </article>

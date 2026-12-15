@@ -8,20 +8,39 @@ from tests.test_web_and_platforms import WebCase
 
 
 class StewardUITests(unittest.TestCase):
-    def test_roundtable_modal_requires_explicit_submit(self):
+    def test_failed_memory_filter_clears_stale_details_and_retries(self):
         result = cockpit_script("""
-            const result = [];
-            function ask() {
-              window.MemHubBridge.confirmAction('取消本轮', '保留已收到的发言', () => result.push('已执行'));
-            }
-            ask();
-            result.push($('modal').open, nodeText($('modalBody')));
-            $('modalCancel').onclick();
-            result.push($('modal').open);
-            ask();
-            $('modalForm').onsubmit({preventDefault(){}});
+            const result = {bridge: 'confirmAction' in window.MemHubBridge, filters: []};
+            const URLSearchParams = function () {
+              this.set = (key, value) => { if (key === 'status') result.filters.push(value); };
+            };
+            showToast = text => { result.toast = text; };
+            $('memStatus').value = 'active';
+            api = async () => {
+              if (result.filters.length === 2) throw new Error('连接中断');
+              const title = result.filters.length === 1 ? '旧内容' : '新内容';
+              return {items:[{mid:title, title, scope:'global', kind:'fact', body:'内容'}], total_matched:1};
+            };
+            (async function () {
+              await loadMemories();
+              result.before = nodeText($('memDetail'));
+              state.editingMid = state.selectedMid;
+              await $('memRecent').onclick();
+              result.failed = [$('memSplit').hidden, $('memEmpty').hidden, $('memRetry').hidden,
+                $('memEmptyInitPrompt').hidden, $('memEmptyAction').hidden, $('memCount').textContent,
+                nodeText($('memList')), nodeText($('memDetail')), state.memItems, state.selectedMid, state.editingMid];
+              result.error = nodeText($('memEmptyTitle')) + nodeText($('memEmptyHint'));
+              await $('memRetry').onclick();
+              result.after = [ $('memSplit').hidden, $('memEmpty').hidden, state.selectedMid ];
+            })();
         """)
-        self.assertEqual(result, [True, "保留已收到的发言", False, "已执行"])
+        self.assertFalse(result["bridge"])
+        self.assertIn("旧内容", result["before"])
+        self.assertEqual(result["failed"], [True, False, False, True, True, "", "", "", [], None, None])
+        self.assertIn("连接中断", result["error"])
+        self.assertIn("加载记忆失败", result["toast"])
+        self.assertEqual(result["filters"], ["active", "recent_activity", "recent_activity"])
+        self.assertEqual(result["after"], [False, True, "新内容"])
 
     def test_entries_and_safe_dom(self):
         html, js, rt = (APP.with_name(name).read_text(encoding="utf-8")
@@ -29,7 +48,8 @@ class StewardUITests(unittest.TestCase):
         self.assertNotRegex(html + js + rt, r"innerHTML")
         self.assertNotRegex(html + js, r"\b(?:alert|confirm|prompt)\s*\(")
         self.assertNotRegex(html + js, r"refresh_my_profile|copyProfileRefreshPrompt|settingsBadge")
-        for name in ("memRecent", "copyCalibratePrompt", "copyMigrationGuide", "restorePrompts",
+        self.assertIn('value="recent_activity"', html)
+        for name in ("memRecent", "memRetry", "copyCalibratePrompt", "copyMigrationGuide", "restorePrompts",
                      "memEmptyInitPrompt", "pfHide", "checkConfigDiff", "configDiffResult"):
             self.assertIn(f'id="{name}"', html)
             self.assertIn(f"$('{name}')", js)
@@ -53,6 +73,7 @@ class StewardUITests(unittest.TestCase):
               await $('dynamicBanner').querySelector('button').onclick();
               await $('memEmptyInitPrompt').onclick();
               await window.MemHubBridge.copyRoundtableGuide();
+              await $('copyCalibratePrompt').onclick();
               await $('restorePrompts').onclick();
               result.restored = getEffectivePrompts()[0].id;
               state.overview.memories = 1;
@@ -74,6 +95,8 @@ class StewardUITests(unittest.TestCase):
         self.assertEqual(result["restored"], "init_interview")
         self.assertEqual(result["copied"][:2], [result["guide"]] * 2)
         self.assertIn("外观与昵称", result["copied"][2])
+        self.assertIn("授权范围内直接用 memory_archive 静默软归档（保留历史可捞回），"
+                      "仅对不可逆、涉隐私或授权含糊的改动先向我轻问。", result["copied"][3])
         self.assertTrue(result["quiet"])
         self.assertIn("去处理冲突", result["conflict"])
 
@@ -100,7 +123,7 @@ class StewardUITests(unittest.TestCase):
             result.sections = detail.querySelector('.handoff-sections').children.map(nodeText);
         """)
         self.assertEqual(result["tab"], "organizer")
-        self.assertEqual(result["filters"], ["recent_7d", "active"])
+        self.assertEqual(result["filters"], ["recent_activity", "active"])
         for label in ("来源 ai · 最近依据 刚刚确认", "领域 · 写作", "📌 高权重共识"):
             self.assertIn(label, result["text"])
         self.assertEqual(result["sections"], ["前言\n~~~\n## 必做事项\n示例\n~~~", "必做事项校对",

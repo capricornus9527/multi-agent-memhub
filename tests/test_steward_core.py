@@ -36,7 +36,7 @@ class StewardTests(HubCase):
         self.assertEqual(change(**args), second)
         new, old = self.history(first)
         self.assertEqual((new["visibility"], new["pinned"], new["actor"], new["reason"]),
-                         ("private", 1, "管家", "限本机"))
+                         ("private", 1, "管家", "限本机 [高权重共识：置顶]"))
         self.assertEqual((new["parent_vuid"], new["meta_device"], new["meta_updated_at"]),
                          (old["vuid"], second["origin_device"], new["created_at"]))
         self.assertFalse(self.hub.context_pack(scope="global")["items"])
@@ -50,8 +50,11 @@ class StewardTests(HubCase):
             self.reject("IDEMPOTENCY_CONFLICT", change, first["mid"], second["vid"], body="续写",
                         request_id="plain", **options)
         self.assertEqual(self.history(first)[0]["pinned"], 1)
-        change(first["mid"], third["vid"], pinned=False, visibility="private")
+        same = change(first["mid"], third["vid"], pinned=True, reason="沿用")
+        change(first["mid"], same["vid"], pinned=False, visibility="private")
         self.assertEqual(self.history(first)[0]["pinned"], 0)
+        self.assertEqual([v["reason"] for v in self.history(first)],
+                         ["[高权重共识：取消置顶]", "沿用", "", "限本机 [高权重共识：置顶]", ""])
 
     def test_import_without_metadata_does_not_refresh_metadata_clock(self):
         first = self.seed()
@@ -120,6 +123,19 @@ class StewardTests(HubCase):
         last = archive(mid, False, expected_vuid=saved["vuid"], reason="继续")
         self.assertEqual((last["rev"], last["sync_status"]), (3, "synced"))
         self.assertEqual(self.hub.recall("global")["items"][0]["mid"], mid)
+
+    def test_archive_replay_after_restore_without_version_change(self):
+        first = self.seed()
+        args = dict(mid=first["mid"], archived=True, expected_vuid=first["vuid"], request_id="archive-1")
+        receipt = self.hub.archive_memory(**args)
+        self.assertTrue(receipt["archived_at"])
+        self.assertEqual(receipt["sync_status"], "synced")
+        restored = self.hub.archive_memory(first["mid"], False, expected_vuid=first["vuid"])
+        self.assertEqual(self.hub.archive_memory(**args), receipt)
+        self.reject("IDEMPOTENCY_CONFLICT", self.hub.archive_memory, **dict(args, archived=False))
+        current, = self.history(first)
+        self.assertIsNone(current["archived_at"])
+        self.assertEqual(current["meta_updated_at"], restored["meta_updated_at"])
 
     def test_archive_input_and_sync_failure(self):
         first = self.seed()
@@ -222,6 +238,30 @@ class StewardTests(HubCase):
         self.assertIn("不因转述", quick)
         self.assertNotIn("不因转述", self.hub.context_pack(scope="项目")["markdown"])
 
+    def test_partial_handoff_retains_body_and_omitted_column(self):
+        task = dict(scope="项目", task="收尾", title="交接")
+        main = "  原文  \n\n## 附录\n    保留资料  "
+        required = "## 必做事项\n    缩进内容  "
+        optional = "## 可选建议（非承诺）"
+        first = self.hub.handoff(**task, body=f"{main}\n\n{required}\n\n{optional}\n- 旧建议")
+        args = dict(task, expected_vuid=first["vuid"], body="", optional_suggestions=["新建议"],
+                    request_id="partial")
+        second = self.hub.handoff(**args)
+        self.assertEqual(self.hub.handoff(**args), second)
+        self.assertEqual(self.history(first)[0]["body"], f"{main}\n\n{required}\n\n{optional}\n- 新建议")
+        self.hub.handoff(**task, expected_vid=second["vid"], body=None, must_do=[])
+        self.assertEqual(self.history(first)[0]["body"], f"{main}\n\n## 必做事项\n\n{optional}\n- 新建议")
+
+    def test_handoff_rejects_unclosed_fence_only_when_merging(self):
+        task = dict(scope="项目", task="示例", title="交接")
+        first = self.hub.handoff(**task, body="示例\n~~~md\n## 必做事项")
+        for body in ("", "示例\n````md\n```"):
+            with self.assertRaises(HubError) as error:
+                self.hub.handoff(**task, body=body, expected_vid=first["vid"], must_do=["测试"])
+            self.assertEqual((error.exception.code, error.exception.message),
+                             ("INVALID_ARGUMENT", "正文存在未闭合代码块，无法自动拼接交接分栏"))
+        self.assertEqual([v["vid"] for v in self.history(first)], [first["vid"]])
+
     def test_handoff_limits_and_empty_body(self):
         task = dict(scope="项目", task="联调", title="交接", body="")
         for key in ("must_do", "optional_suggestions"):
@@ -283,8 +323,9 @@ class StewardTests(HubCase):
         peer.rejected(5, "memory_supersede", dict(mid=mid, expected_vid=changed["vid"], visibility="shareable"))
         peer.rejected(6, "memory_archive", dict(mid=mid, archived=True, expected_vid=item["vid"]),
                       "VERSION_CONFLICT")
-        archived = peer.call(7, "memory_archive", mid=mid, archived=True, expected_vid=changed["vid"],
-                             workspace_path=str(self.root), reason="收尾")
+        args = dict(mid=mid, archived=True, expected_vid=changed["vid"], request_id="finish",
+                    workspace_path=str(self.root), reason="收尾")
+        archived = peer.call(7, "memory_archive", **args)
         row = peer.call(8, "memory_timeline", mid=mid)["items"][0]
         self.assertEqual((row["actor"], row["reason"], row["visibility"], row["pinned"]),
                          ("agent", "收尾", "private", 1))
@@ -293,9 +334,34 @@ class StewardTests(HubCase):
         restored = peer.call(9, "memory_archive", mid=mid, archived=False, expected_vuid=archived["vuid"])
         self.assertIsNone(restored["archived_at"])
         self.assertEqual(restored["rev"], 3)
+        self.assertEqual(peer.call(10, "memory_archive", **args), archived)
+        self.assertIsNone(peer.call(11, "memory_timeline", mid=mid)["items"][0]["archived_at"])
 
 
 class StewardWebTests(WebCase):
+    def test_recent_activity_includes_metadata_and_soft_archive(self):
+        self.start()
+        def at(day):
+            return patch("memhub.service.now", return_value=f"2026-12-{day:02}T12:00:00.000000Z")
+
+        with at(1):
+            archived, pinned, edited, _ = [self.hub.record("global", "fact", title, "共同词", sync=False)
+                                          for title in ("归档", "置顶", "续写", "无变化")]
+        with at(8):
+            self.hub.set_pinned(pinned["mid"], True)
+        with at(10):
+            self.hub.supersede(edited["mid"], edited["vid"], body="共同词 更新")
+            self.hub.record("global", "fact", "新增", "共同词")
+        with at(14):
+            self.hub.archive_memory(archived["mid"], True, expected_vid=archived["vid"])
+        with patch("memhub.search.now", return_value="2026-12-15T12:00:00.000000Z"):
+            for suffix in ("", "&query=%E5%85%B1%E5%90%8C%E8%AF%8D"):
+                data = self.api("/api/memories?status=recent_activity" + suffix)
+                self.assertEqual([m["title"] for m in data["items"]], ["归档", "新增", "续写", "置顶"])
+                self.assertTrue(data["items"][0]["archived_at"])
+            legacy = self.api("/api/memories?status=recent_7d")
+            self.assertEqual([m["title"] for m in legacy["items"]], ["新增", "续写"])
+
     def test_move_route_and_human_visibility(self):
         self.start()
         src = self.hub.record("global", "fact", "部署", "已确认", visibility="private", slot="流程")
