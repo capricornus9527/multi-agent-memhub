@@ -107,6 +107,7 @@ def _tools(agent, *, readonly=False):
                      max_chars=dict(type="integer", minimum=1, maximum=262144),
                      wait_s=dict(type="integer", minimum=0, maximum=30))),
         rt_tool("roundtable_act", "create 传 title、topic、seat_ids，默认附可共享的个人说明书。scope 可指定项目记忆。"
+                "若属开放探索或方案评审，可按需在 topic 中给各席位附极轻的关注视角分工（如深挖细节/拓宽备选/找盲区）防趋同；不需要则不写，忌刻意唱反调。"
                 "仅当用户明确授权本机席位只读查阅源码时传 workspace_path 绝对目录，与 scope 独立。"
                 "post 传 task_id、generation_epoch、raw_text。"
                 "ready_finalize 传 meeting_id，可指定 expected_state_version。"
