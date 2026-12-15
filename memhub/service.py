@@ -32,12 +32,62 @@ def _check_mid(mid):
     return mid
 
 
+def _check_version(old, expected_vid, expected_vuid):
+    if expected_vid is None and expected_vuid is None:
+        invalid("至少提供 expected_vid 或 expected_vuid")
+    if expected_vid is not None:
+        _check_vid(expected_vid)
+    if expected_vuid is not None and not is_uuid4(expected_vuid):
+        invalid("expected_vuid 必须是 UUID4")
+    if old is None:
+        raise HubError("NOT_FOUND", "记忆不存在")
+    if ((expected_vid is not None and old["vid"] != expected_vid)
+            or (expected_vuid is not None and old["vuid"] != expected_vuid)):
+        raise HubError("VERSION_CONFLICT", f"当前 vid 为 {old['vid']}，请先重读")
+
+
 def _handoff_slot(task):
     slug = unicodedata.normalize("NFKC", line(task, "task", 200)).casefold()
     slug = re.sub(r"[\W_]+", "-", slug).strip("-")
     if not slug:
         invalid("task 需要字母、汉字或数字")
     return line("task:" + slug, "slot")
+
+
+def _handoff_body(body, must_do, optional_suggestions):
+    headings = ("## 必做事项", "## 可选建议（非承诺）")
+    sections = {heading: [] for heading in headings}
+    main = []
+    section = main
+    fence = None
+    for raw in validate_body(body).split("\n"):
+        # 仅接管同名二级章节，保留其他章节及代码示例中的标题。
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", raw):
+                fence = None
+        elif match := re.match(r" {0,3}(`{3,}|~{3,})", raw):
+            fence = match[1]
+        elif re.match(r" {0,3}#{1,2}(?:\s|$)", raw):
+            section = sections.get(raw.strip(), main)
+            if section is not main:
+                continue
+        section.append(raw)
+
+    blocks = ["\n".join(main).rstrip()]
+    for heading, key, items in zip(headings, ("must_do", "optional_suggestions"), (must_do, optional_suggestions)):
+        if items is None:
+            content = "\n".join(sections[heading]).strip()
+        else:
+            if not isinstance(items, list) or len(items) > 32:
+                invalid(f"{key} 必须是最多 32 项的字符串数组")
+            bullets = []
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    invalid(f"{key} 条目必须是非空文本")
+                bullets.append("- " + validate_body(item).strip().replace("\n", "\n    "))
+            content = "\n".join(bullets)
+        blocks.append(heading + ("\n" + content if content else ""))
+    return "\n\n".join(block for block in blocks if block)
 
 
 def _unique_keys(pairs):
@@ -147,15 +197,23 @@ class Service:
 
     def supersede(self, mid, expected_vid=None, *, title=None, body=None, tags=None, actor="user",
                   reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                  expected_vuid=None, workspace_path=None):
+                  expected_vuid=None, workspace_path=None, pinned=None, visibility=None):
+        if pinned is not None and type(pinned) is not bool:
+            invalid("pinned 必须为布尔值")
+        if visibility is not None:
+            visibility_value(visibility)
         return self._write("supersede", request_id=request_id, sync=sync, mid=mid,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
-                           expected_vuid=expected_vuid, workspace_path=workspace_path)
+                           expected_vuid=expected_vuid, workspace_path=workspace_path,
+                           pinned=pinned, visibility=visibility)
 
     def handoff(self, scope=None, task=None, title=None, body=None, *, expected_vid=None, tags=None, actor="user",
                 reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                expected_vuid=None, visibility=None, pinned=None, workspace_path=None):
+                expected_vuid=None, visibility=None, pinned=None, workspace_path=None,
+                must_do=None, optional_suggestions=None):
+        if must_do is not None or optional_suggestions is not None:
+            body = _handoff_body(body, must_do, optional_suggestions)
         if expected_vid is None and expected_vuid is None:
             visibility = "shareable" if visibility is None else visibility
             pinned = 0 if pinned is None else pinned
@@ -174,6 +232,17 @@ class Service:
                     tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
                     archive_source=archive_source)
         return self._write("promote", item=item, request_id=request_id, sync=sync)
+
+    def move_scope(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
+                   body=None, tags=None, importance=None, pinned=None, actor="human", reason=None,
+                   archive_source=True, request_id=None, sync=True):
+        if pinned is not None and type(pinned) is not bool:
+            invalid("pinned 必须为布尔值")
+        item = dict(action="move_scope", source_mid=source_mid, expected_vuid=expected_vuid,
+                    target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
+                    tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
+                    archive_source=archive_source)
+        return self._write("move_scope", item=item, request_id=request_id, sync=sync)
 
     def preview_import(self, raw_payload, **options):
         from .importer import preview_import
@@ -202,7 +271,8 @@ class Service:
             try:
                 # 未用新增参数时保持 v3 request_log 的签名与重试语义。
                 defaults = dict(expected_vuid=None, visibility="shareable", pinned=0)
-                if operation == "handoff" and (payload["expected_vid"] is not None or payload["expected_vuid"] is not None):
+                if operation == "supersede" or (operation == "handoff" and (
+                        payload["expected_vid"] is not None or payload["expected_vuid"] is not None)):
                     defaults.update(visibility=None, pinned=None)
                 params = {k: v for k, v in payload.items() if k not in defaults or v != defaults[k]}
                 # force 仅控制预检。工作区在隐式解析时才是写入目标的一部分。
@@ -223,22 +293,20 @@ class Service:
                         if replay[0] != digest:
                             raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他参数")
                         return json.loads(replay[1])
-                if operation in ("import", "promote"):
+                if operation in ("import", "promote", "move_scope"):
                     # 预览不参与写入决策。版本、可见性、占槽、源归档均在这一事务内处理。
                     from .importer import prepare_item
-                    action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True)
+                    report = dict(warnings=[])
+                    action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True, report=report)
+                    # 导入会补齐继承的可见性，不能把它误作显式调权并推进元数据时钟。
+                    if action == "supersede" and fields["visibility"] == report["current_visibility"]:
+                        del fields["visibility"]
                     result = self._append(conn, action, **fields)
-                    if action == "supersede":
-                        conn.execute("""UPDATE memory SET visibility=:visibility,pinned=coalesce(:pinned,pinned),
-                                        meta_updated_at=:stamp,meta_device=:device
-                                        WHERE mid=:mid AND (visibility<>:visibility OR :pinned IS NOT NULL)""",
-                                     dict(mid=result["mid"], visibility=fields["visibility"],
-                                          pinned=fields.get("pinned"), stamp=now(), device=self.device_id))
                     if archive_mid:
                         stamp = now()
                         conn.execute("""UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
                                         WHERE mid=?""", (stamp, stamp, self.device_id, archive_mid))
-                    result["visibility"] = fields["visibility"]
+                    result["visibility"] = report["effective_visibility"]
                     resolution = None
                 else:
                     result, resolution = self._write_scoped(conn, operation, payload, workspace_path, force)
@@ -255,12 +323,7 @@ class Service:
                 logging.exception("记忆已提交，工作区绑定待重试")
                 result["binding_status"] = "pending"
             if sync:
-                try:
-                    report = self.sync(mid=result["mid"])
-                    if not (report["pending"] or report["conflicts"] or report["errors"]):
-                        result["sync_status"] = "synced"
-                except Exception:
-                    logging.exception("记忆已提交，Markdown 同步待重试")
+                self._sync_result(result)
             if request_id is not None and ("binding_status" in result or result["sync_status"] == "synced"):
                 try:
                     with self.db.write() as conn:
@@ -269,6 +332,20 @@ class Service:
                 except (HubError, OSError, sqlite3.Error):
                     logging.exception("记忆已提交，未能更新请求回放状态")
             return result
+
+    def _sync_result(self, result, *, index_only=False):
+        from .sync import Sync
+
+        try:
+            if index_only:
+                Sync(self).refresh_index()
+            else:
+                report = self.sync(mid=result["mid"])
+                if report["pending"] or report["conflicts"] or report["errors"]:
+                    return
+            result["sync_status"] = "synced"
+        except Exception:
+            logging.exception("记忆已提交，Markdown 同步待重试")
 
     def _write_scoped(self, conn, operation, payload, workspace_path, force):
         if operation == "supersede":
@@ -289,17 +366,11 @@ class Service:
 
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
                 scope=None, kind=None, slot=None, task=None, mid=None, expected_vid=None,
-                expected_vuid=None, visibility="shareable", pinned=0, archived_at=None, check_duplicates=False):
+                expected_vuid=None, visibility=None, pinned=None, archived_at=None, check_duplicates=False):
         from .search import find_near_duplicates, index_version
 
         created = now()
         parent_vuid = None
-        if operation == "supersede" and expected_vid is None and expected_vuid is None:
-            invalid("至少提供 expected_vid 或 expected_vuid")
-        if expected_vid is not None:
-            _check_vid(expected_vid)
-        if expected_vuid is not None and not is_uuid4(expected_vuid):
-            invalid("expected_vuid 必须是 UUID4")
         continuing = expected_vid is not None or expected_vuid is not None
         if operation != "supersede":
             scope = line(scope, "scope")
@@ -309,20 +380,18 @@ class Service:
                 row = conn.execute("SELECT mid FROM memory WHERE scope=? AND kind=? AND slot=? "
                                    "AND archived_at IS NULL",
                                    (scope, kind, slot)).fetchone()
-                if not row:
-                    raise HubError("NOT_FOUND", "未找到交接任务")
-                mid = row[0]
+                mid = row[0] if row else None
 
         if operation == "supersede" or continuing:
-            _check_mid(mid)
-            old = conn.execute("SELECT * FROM current_version WHERE mid=?", (mid,)).fetchone()
-            if old is None:
-                raise HubError("NOT_FOUND", "记忆不存在")
-            if ((expected_vid is not None and old["vid"] != expected_vid)
-                    or (expected_vuid is not None and old["vuid"] != expected_vuid)):
-                raise HubError("VERSION_CONFLICT", f"当前 vid 为 {old['vid']}，请先重读")
+            if operation == "supersede":
+                _check_mid(mid)
+            old = conn.execute("SELECT v.*,m.visibility FROM current_version v JOIN memory m USING(mid) "
+                               "WHERE mid=?", (mid,)).fetchone()
+            _check_version(old, expected_vid, expected_vuid)
             expected_vid, parent_vuid = old["vid"], old["vuid"]
-            if operation == "handoff" and (visibility is not None or pinned is not None):
+            if operation == "supersede" and old["visibility"] == "private" and visibility == "shareable":
+                invalid("续写不能将 private 放宽为 shareable")
+            if visibility is not None or pinned is not None:
                 conn.execute("""UPDATE memory SET visibility=coalesce(?,visibility), pinned=coalesce(?,pinned),
                                 meta_updated_at=?,meta_device=? WHERE mid=?""",
                              (visibility, pinned, created, self.device_id, mid))
@@ -378,6 +447,43 @@ class Service:
         fault("indexed")
         return dict(mid=mid, vid=vid, rev=rev, vuid=version["vuid"], parent_vuid=parent_vuid,
                     origin_device=self.device_id, sync_status="pending")
+
+    def archive_memory(self, mid, archived, *, expected_vid=None, expected_vuid=None, actor="agent",
+                       reason="", workspace_path=None, sync=True):
+        _check_mid(mid)
+        if type(archived) is not bool:
+            invalid("archived 必须为布尔值")
+        actor = line(actor, "actor")
+        if not isinstance(reason, str):
+            invalid("reason 必须为文本")
+        device = self.device_id
+        with self.db.write() as conn:
+            old = conn.execute("""SELECT m.scope,m.archived_at,m.meta_updated_at,m.meta_device,
+                                  v.vid,v.vuid,v.rev,v.parent_vuid,v.origin_device
+                                  FROM memory m JOIN current_version v USING(mid) WHERE mid=?""", (mid,)).fetchone()
+            _check_version(old, expected_vid, expected_vuid)
+            resolution = self._scope(conn, old["scope"], workspace_path)
+            changed = (old["archived_at"] is not None) != archived
+            result = dict(old, mid=mid, sync_status="pending", **_alignment(resolution))
+            if changed:
+                stamp = now()
+                result.update(archived_at=stamp if archived else None, meta_updated_at=stamp, meta_device=device)
+                try:
+                    conn.execute("""UPDATE memory SET archived_at=:archived_at,meta_updated_at=:meta_updated_at,
+                                    meta_device=:meta_device WHERE mid=:mid""", result)
+                except sqlite3.IntegrityError as exc:
+                    if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                        raise HubError("SLOT_CONFLICT", "无法恢复，活跃槽位已被占用") from exc
+                    raise
+                if reason.strip():
+                    result.update(self._append(conn, "supersede", mid=mid, expected_vid=old["vid"],
+                                               title=None, body=None, tags=None, importance=None,
+                                               expires_at=None, actor=actor, reason=reason))
+            # 上次提交后同步失败的幂等重试也要消费待办；只有纯元数据变化时才只刷目录。
+            pending = conn.execute("SELECT 1 FROM md_outbox WHERE mid=?", (mid,)).fetchone()
+        if sync:
+            self._sync_result(result, index_only=not pending)
+        return result
 
     def set_archived(self, mid, archived):
         return self._metadata(mid, "archived_at", flag(archived, "archived"))

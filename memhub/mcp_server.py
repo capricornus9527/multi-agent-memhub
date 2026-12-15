@@ -46,6 +46,9 @@ def _tools(agent, *, readonly=False):
                               "[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
     visibility = dict(text, enum=["shareable", "private"])
     tags = dict(type="array", items=dict(text, minLength=1, maxLength=64), maxItems=32)
+    tasks = dict(type="array", items=dict(text, minLength=1), maxItems=32)
+    version = dict(expected_vid=vid, expected_vuid=vuid)
+    expected = [{"required": ["expected_vid"]}, {"required": ["expected_vuid"]}]
     flag = dict(type="boolean", default=False)
     write = dict(title=dict(text, minLength=1, maxLength=512), body=text, tags=tags,
                  importance=dict(type="number", minimum=0, maximum=1),
@@ -72,13 +75,17 @@ def _tools(agent, *, readonly=False):
                   force=flag, visibility=visibility, pinned=flag),
              **{"if": {"properties": {"kind": {"enum": sorted(REQUIRED_SLOT)}}},
                 "then": {"required": ["slot"]}}),
-        tool("supersede", "按当前 expected_vid 或 expected_vuid 追加新版。未提供的字段沿用旧值。",
-             ["mid"], dict(write, mid=mid, expected_vid=vid, expected_vuid=vuid),
-             anyOf=[{"required": ["expected_vid"]}, {"required": ["expected_vuid"]}]),
+        tool("supersede", "按当前版本追加新版。省略字段沿用旧值，隐私只能收紧。",
+             ["mid"], dict(write, mid=mid, **version, pinned={"type": "boolean"}, visibility=visibility),
+             anyOf=expected),
+        tool("archive", "按当前版本软归档或恢复。状态改变且有理由时留痕。",
+             ["mid", "archived"], dict(mid=mid, archived={"type": "boolean"}, **version,
+                                       actor=dict(name, default="agent"), reason=write["reason"]), anyOf=expected),
         tool("handoff", "按 scope 或 workspace_path 新建交接。接续时传当前 expected_vid 或 expected_vuid。"
+             "must_do 仅列用户确认的必做事项，optional_suggestions 是助手可选建议（非承诺），分栏时 body 可为空串。"
              "返回 scope_archived=true 表示交接已保存，项目仍归档，不进日常待办。",
              ["task", "title", "body"],
-             dict(write, scope=name, task=dict(name, maxLength=200), expected_vid=vid, expected_vuid=vuid,
+             dict(write, scope=name, task=dict(name, maxLength=200), **version, must_do=tasks, optional_suggestions=tasks,
                   visibility=visibility, pinned={"type": "boolean"})),
         tool("timeline", "指定 mid 获取单条演进链，或按 scope 或 workspace_path 获取项目版本流。",
              [], dict(mid=mid, scope=name, kind=kind,
@@ -179,9 +186,9 @@ def _invoke(hub, tools, params, *, agent, watcher, readonly=False):
         if "actor" in props and "actor" not in args:
             args = dict(args, actor=props["actor"]["default"])
         op = tool.name.removeprefix("memory_")
-        if op == "supersede" and "expected_vid" not in args and "expected_vuid" not in args:
+        if op in ("supersede", "archive") and "expected_vid" not in args and "expected_vuid" not in args:
             invalid("至少提供 expected_vid 或 expected_vuid")
-        operation = hub.sync if op == "sync_md" else getattr(hub, op)
+        operation = getattr(hub, {"sync_md": "sync", "archive": "archive_memory"}.get(op, op))
         result = operation(**args)
         if op == "meta" and not readonly:
             drift = watcher.check_for_meta(hub.root, agent=agent)

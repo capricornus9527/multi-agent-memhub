@@ -71,17 +71,23 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
     if report is None:
         report = dict(warnings=[])
     action = item["action"]
+    # move_scope 仅供服务内部调用，不扩展 JSON 导入的动作白名单。
+    copying = action in ("promote", "move_scope")
     expected = item.get("expected_vuid")
     archive_mid = source = None
     visibility = visibility_value(item.get("visibility", "shareable"))
-    if action in ("supersede", "promote"):
-        mid = _check_mid(item.get("source_mid" if action == "promote" else "mid"))
+    if action == "supersede" or copying:
+        mid = _check_mid(item.get("source_mid" if copying else "mid"))
         source = conn.execute(_CURRENT + "m.mid=?", (mid,)).fetchone()
         _check_current(source, expected, report, applying)
-        if action == "promote":
+        if copying:
             _promotion_options(item)
             scope = line(item.get("target_scope"), "target_scope")
-            if not is_reserved_scope(scope) or scope == "domain:":
+            if action == "move_scope":
+                scope = resolve_scope(conn, {}, explicit_scope=scope, workspace_path=None)["scope"]
+                if scope == "domain:" or scope == source["scope"]:
+                    invalid("目标作用域必须有效且不同于源作用域")
+            elif not is_reserved_scope(scope) or scope == "domain:":
                 invalid("升格目标必须是 global 或非空的 domain:*")
             if type(item.get("archive_source", False)) is not bool:
                 invalid("archive_source 必须是布尔值")
@@ -106,7 +112,7 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
     if source:
         if source["visibility"] == "private" and item.get("visibility") == "shareable":
             report["warnings"].append("源记忆为 private，禁止改为 shareable，强制继承 private")
-        if action == "promote":
+        if copying:
             visibility = source["visibility"]
         else:
             # 元数据变更不会推进 vuid。续写取预览约束、实时值与本次建议中的最严值。
@@ -121,16 +127,19 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
         return item.get(key, default)
 
     tags = validate_tags(item.get("tags"))
-    if source and (action == "promote" or item.get("tags") is None):
+    if source and (copying or item.get("tags") is None):
         tags = validate_tags(list(dict.fromkeys(json.loads(source["tags_json"]) + tags)))
     reason = item.get("reason", "")
     if action == "promote" and reason is None:
         reason = "升格自 " + source["mid"]
+    if action == "move_scope" and reason is None:
+        reason = f"调整范围自 {source['scope']}（{source['mid']}）"
     if not isinstance(reason, str):
         invalid("reason 必须为文本")
     fields = dict(title=line(field("title"), "title", 512), body=validate_body(field("body")),
                   tags=tags, actor=line(item.get("actor", "user"), "actor"), reason=reason,
-                  importance=weight(field("importance", 0.5)), expires_at=expiration(item.get("expires_at")))
+                  importance=weight(field("importance", 0.5)),
+                  expires_at=source["expires_at"] if action == "move_scope" else expiration(item.get("expires_at")))
 
     if action == "supersede" or (action == "handoff" and source):
         # 交接槽位已按规范化 task 定位。续写仅允许收紧隐私，绝不自动公开。

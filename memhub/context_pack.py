@@ -282,6 +282,8 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
                 {_CARD} DESC, (m.kind='handoff'), {_LATEST}"""
     titles = dict(coding="写代码", cold_review="独立冷审", quick_handoff="快速交接 & 接力棒")
     heading = "# " + titles[preset]
+    if preset == "quick_handoff":
+        heading += "\n\n仅用户确认的事项为必做，助手的可选建议不因转述成为未完成任务。"
     if include_portfolio:
         heading += "\n\n" + _EVIDENCE
     state = LocalState(db.directory.parent).project_snapshot()

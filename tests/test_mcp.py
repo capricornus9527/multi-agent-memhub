@@ -17,7 +17,7 @@ from memhub.models import KINDS, REQUIRED_SLOT, compact
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
 TOOLS = {
-    "memory_recall", "memory_record", "memory_supersede",
+    "memory_recall", "memory_record", "memory_supersede", "memory_archive",
     "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
     "roundtable_read", "roundtable_act",
 }
@@ -95,7 +95,7 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
-        self.case.assertEqual(len(tools), 9)
+        self.case.assertEqual(len(tools), 10)
         self.case.assertCountEqual([t["name"] for t in tools], TOOLS)
         return {t["name"]: t["inputSchema"] for t in tools}
 
@@ -467,7 +467,7 @@ class MCPTests(HubCase):
                 self.assertEqual(conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0], 1)
             for peer in (a, b):
                 tools = (await peer.list_tools()).tools
-                self.assertEqual(len(tools), 9)
+                self.assertEqual(len(tools), 10)
                 self.assertCountEqual([t.name for t in tools], TOOLS)
                 self.assertTrue(all(t.output_schema is None for t in tools))
                 await call(peer, "memory_sync_md", check_only=True, error="INVALID_ARGUMENT")

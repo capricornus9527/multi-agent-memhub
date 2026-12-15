@@ -840,11 +840,19 @@ def _write(server, route, key, body):
                                 on_conflict=body.get("on_conflict", "error"))
     if route == "import_apply":
         return hub.apply_import(body)
-    if route == "promote":
+    if route in ("promote", "move-scope"):
         required = {"expected_vuid", "target_scope"}
         optional = {"kind", "slot", "title", "body", "tags", "importance", "pinned", "archive_source"}
+        if route == "move-scope":
+            optional.update(("actor", "reason", "request_id"))
         if body.keys() - optional != required or not is_uuid4(body["expected_vuid"]):
             invalid("须提供 UUID4 格式的 expected_vuid 和 target_scope，不接受其他未声明字段")
+        if route == "move-scope":
+            if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", body["expected_vuid"], re.I):
+                invalid("expected_vuid 必须使用标准 UUID4 格式")
+            if any(value is None for value in body.values()):
+                invalid("调整范围的字段不能为 null")
+            return hub.move_scope(key, **body)
         return hub.promote_memory(key, **body)
     if route == "airdrop":
         if body.keys() - {"target_dir", "scope", "preset", "playbooks"} - _PACK_FLAGS:
@@ -1054,6 +1062,7 @@ _DYNAMIC = (
     (r"/api/cloud/conflicts/([0-9]+)/resolve", "cloud_resolve", "POST"),
     (r"/api/memories/([^/]+)/timeline", "timeline", "GET"),
     (r"/api/memories/([^/]+)/promote", "promote", "POST"),
+    (r"/api/memories/([^/]+)/move-scope", "move-scope", "POST"),
     (r"/api/memories/([^/]+)/archive", "archive", "POST"),
     (r"/api/memories/([^/]+)/pin", "pin", "POST"),
     (r"/api/memories/([^/]+)/visibility", "visibility", "POST"),
