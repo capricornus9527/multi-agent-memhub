@@ -11,6 +11,7 @@ import stat
 import uuid
 
 from .catalog import Catalog, check_limit, open_file, plain_directory, plain_file, verified_info
+from .config import is_protected, overlaps, protected_storage, test_host
 from .db import file_lock
 from .models import HubError, invalid, is_uuid4, now
 
@@ -24,13 +25,19 @@ _CATEGORIES = {
 _HIDDEN = stat.FILE_ATTRIBUTE_HIDDEN | stat.FILE_ATTRIBUTE_SYSTEM | stat.FILE_ATTRIBUTE_REPARSE_POINT
 
 
-def resolve_desktop_dir(override=None):
+def resolve_desktop_dir(override=None, *, paths=None):
     if override is None:
+        if (paths is not None and paths.isolated) or test_host() is not None:
+            raise HubError("FORBIDDEN", "隔离模式须提供模拟桌面")
         # CSIDL_DESKTOPDIRECTORY | CSIDL_FLAG_DONT_VERIFY，遵循系统重定向且不创建桌面。
         buffer = ctypes.create_unicode_buffer(32768)
         if ctypes.windll.shell32.SHGetFolderPathW(None, 0x4010, None, 0, buffer) != 0:
             invalid("无法定位当前用户桌面")
         override = buffer.value
+    else:
+        if paths is None or not paths.isolated or not isinstance(override, (str, Path)):
+            invalid("仅隔离模式可指定模拟桌面")
+        override = paths.external(override)
     return plain_directory(override)
 
 
@@ -41,26 +48,36 @@ def _eligible(path, info):
             and name not in ("desktop.ini", "zotero.sqlite"))
 
 
-def _protected(root, cloud):
-    protected = [root / "data", root / "views", root / ".git"]
+def _protected(paths, cloud):
+    protected = [paths.install_root, *protected_storage(paths)]
     if cloud:
         protected.append(Path(cloud))
     return protected
 
 
-def _check_restore(root, desktop, path, cloud):
+def _check_restore(paths, desktop, path, cloud):
     if (path.parent != desktop or desktop.drive.casefold() == "g:" or ":" in path.name
-            or any(desktop.is_relative_to(p) or path == p for p in _protected(root, cloud))):
+            or any(desktop.is_relative_to(p) or path == p for p in _protected(paths, cloud))):
         invalid("原位置必须在锁定桌面，且不能位于 G 盘或受保护目录")
 
 
-def _destination(root, raw, cloud):
+def _destination(paths, raw, cloud):
     if not isinstance(raw, (str, Path)) or Path(raw).drive.casefold() == "g:":
         invalid("请指定非 G 盘的本机目标目录")
-    directory = plain_directory(raw)
+    directory = plain_directory(paths.external(raw))
     if (directory.drive.casefold() == "g:" or ".git" in (p.casefold() for p in directory.parts)
-            or any(directory.is_relative_to(p) or p.is_relative_to(directory) for p in _protected(root, cloud))):
-        invalid("目标目录不能与云盘、数据库、视图或 Git 目录重叠")
+            or is_protected(paths, directory) or overlaps(directory, paths.install_root)
+            or cloud and overlaps(directory, Path(cloud))):
+        invalid("目标目录不能与程序、用户数据、云盘或 Git 目录重叠")
+    for parent in (directory, *directory.parents):
+        # 隔离时不能向上探测夹具外的项目，夹具本身也可能由模拟版本库包围。
+        if paths.isolated and paths.user_root.is_relative_to(parent):
+            break
+        try:
+            (parent / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        invalid("目标目录不能位于 Git 工作树内")
     return directory
 
 
@@ -105,9 +122,11 @@ def _error(exc):
 
 
 def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
-    desktop = resolve_desktop_dir(desktop_dir)
     catalog = Catalog(root)
+    desktop = resolve_desktop_dir(desktop_dir, paths=catalog.runtime)
     state = catalog.state.read_readonly()
+    if any(desktop.is_relative_to(p) for p in _protected(catalog.runtime, state["cloud_dir"])):
+        invalid("不能扫描受保护目录")
     if rules is None:
         rules = {}
     if not isinstance(rules, dict):
@@ -128,7 +147,7 @@ def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
                     category=category, sha256=None, occupied=False, suggested_dst_dir=str(target),
                     conflict=False, error=None)
         try:
-            directory = _destination(catalog.root, target, state["cloud_dir"])
+            directory = _destination(catalog.runtime, target, state["cloud_dir"])
             item["conflict"] = os.path.lexists(directory / path.name)
         except (HubError, OSError) as exc:
             item["target_warning"] = str(exc)
@@ -176,7 +195,7 @@ def _cross_volume(src, stream, dest, policy, digest, original, prepare):
             output.seek(0)
             if _digest(output) != digest:
                 invalid("跨盘副本 SHA256 校验失败")
-            placed = _place(output, dest, policy, prepare)
+            placed = _place(output, dest, policy, lambda candidate, actual: prepare(candidate, actual, temp))
             if placed is None:
                 return None
             if not os.path.samestat(plain_file(placed), created):
@@ -196,17 +215,21 @@ def _identity(info):
 
 
 def _transfer(catalog, log, src, dest, policy, move_op, info, expected_hash, *, restoring=False):
-    def prepare(candidate, actual):
+    def prepare(candidate, actual, temp=None):
         # 先提交本次占名的精确路径和文件身份。重名改道或跨盘发布时须刷新意图。
+        intent = _identity(actual)
         if restoring:
-            _check_restore(catalog.root, dest.parent, candidate, catalog.state.read_readonly()["cloud_dir"])
+            _check_restore(catalog.runtime, dest.parent, candidate, catalog.state.read_readonly()["cloud_dir"])
+            if temp is not None:
+                # 跨卷撤销的原件与已刷盘副本同时存在。重启时须能分别证明其身份。
+                intent = f"{_identity(info)}|{intent}|{temp.name}"
         else:
             log["dst_path"] = str(candidate)
         with catalog.write() as conn:
             conn.execute("""UPDATE inbox_move_log SET status=?,dst_path=?,restored_path=?,
                 file_size=?,sha256=?,intent_id=?,error=NULL WHERE batch_id=? AND seq=?""",
                 ("undoing" if restoring else "pending", log["dst_path"], str(candidate) if restoring else None,
-                 info.st_size, digest, _identity(actual), log["batch_id"], log["seq"]))
+                 info.st_size, digest, intent, log["batch_id"], log["seq"]))
 
     with open_file(src, delete=True) as stream:
         verified_info(stream, info)
@@ -246,7 +269,7 @@ def _apply_one(catalog, desktop, move, move_op, log):
         invalid("on_conflict 必须为 rename 或 skip")
     src = Path(log["src_path"])
     cloud = catalog.state.read_readonly()["cloud_dir"]
-    _check_restore(catalog.root, desktop, src, cloud)
+    _check_restore(catalog.runtime, desktop, src, cloud)
     info = plain_file(src)
     log["file_size"] = info.st_size
     if not _eligible(src, info):
@@ -255,7 +278,7 @@ def _apply_one(catalog, desktop, move, move_op, log):
     if (type(size) is not int or type(mtime) is not int or
             (size, mtime) != (info.st_size, info.st_mtime_ns)):
         invalid("源文件大小或修改时间与确认时不一致，请重新扫描")
-    directory = _destination(catalog.root, move.get("dst_dir"), cloud)
+    directory = _destination(catalog.runtime, move.get("dst_dir"), cloud)
     if directory == desktop:
         invalid("目标目录不能是原桌面")
     dest = directory / src.name
@@ -267,16 +290,27 @@ def _apply_one(catalog, desktop, move, move_op, log):
         log.update(status="moved", dst_path=str(placed))
 
 
+def _batch_offset(batch):
+    # 0 是目录写锁，1 是撤销锁。每个移动批次另持一个锁位直到最后一次提交。
+    return 2 + uuid.UUID(batch).int % (2**30)
+
+
 def apply_inbox_moves(root, moves, *, desktop_dir=None, move_op=None):
-    desktop = resolve_desktop_dir(desktop_dir)
+    catalog = Catalog(root)
+    desktop = resolve_desktop_dir(desktop_dir, paths=catalog.runtime)
     if not isinstance(moves, list) or not all(isinstance(m, dict) for m in moves):
         invalid("moves 必须是移动确认列表")
-    catalog = Catalog(root)
     batch = str(uuid.uuid4())
     result = dict(batch_id=batch, moved=0, skipped=0, failed=0, items=[])
     confirmed = [(seq, m) for seq, m in enumerate(moves, 1) if m.get("confirmed") is True]
     if not confirmed:
         return result
+    catalog.initialize()
+    with file_lock(catalog.lock, offset=_batch_offset(batch)):
+        return _apply_batch(catalog, desktop, batch, confirmed, result, move_op)
+
+
+def _apply_batch(catalog, desktop, batch, confirmed, result, move_op):
     with catalog.write() as conn:
         conn.execute("INSERT INTO inbox_batch VALUES(?,'running',?,NULL)", (batch, now()))
     try:
@@ -293,7 +327,9 @@ def apply_inbox_moves(root, moves, *, desktop_dir=None, move_op=None):
                 log.update(status="failed", error=_error(exc))
             with catalog.write() as conn:
                 conn.execute("""UPDATE inbox_move_log SET status=:status,error=:error,dst_path=:dst_path,
-                    file_size=:file_size,sha256=:sha256,intent_id=NULL WHERE batch_id=:batch_id AND seq=:seq""", log)
+                    file_size=:file_size,sha256=:sha256,
+                    intent_id=CASE WHEN :status='moved' THEN intent_id END
+                    WHERE batch_id=:batch_id AND seq=:seq""", log)
             result[log["status"]] += 1
             result["items"].append(log)
     finally:
@@ -313,16 +349,51 @@ def inbox_history(root, *, limit=20):
         return {"items": [dict(r) for r in rows]}
 
 
+def _resume_copy(src, restored, intent, digest):
+    source_id, copy_id, temp_name = intent.groups()
+    temp = restored.with_name(temp_name)
+    try:
+        copied = plain_file(temp)
+        published = False
+    except FileNotFoundError:
+        copied = plain_file(restored)
+        published = True
+    with open_file(restored if published else temp, delete=not published) as output:
+        if _identity(verified_info(output, copied)) != copy_id or _digest(output) != digest:
+            invalid("跨卷撤销副本已被替换或修改，请核对")
+        try:
+            original = plain_file(src)
+        except FileNotFoundError:
+            if published:
+                return restored  # 删除归位原件后未能提交最终回执。
+            invalid("跨卷撤销原件缺失，保留临时副本")
+        with open_file(src, delete=True) as stream:
+            if _identity(verified_info(stream, original)) != source_id or _digest(stream) != digest:
+                invalid("跨卷撤销原件已被替换或修改，请核对")
+            # 两个句柄均禁止其他写者和重命名。只续办此次已确认的目标，绝不覆盖占位文件。
+            if not published:
+                plain_directory(restored.parent)
+                _rename_handle(output, restored)
+            if not os.path.samestat(plain_file(restored), copied) or not os.path.samestat(plain_file(src), original):
+                invalid("跨卷撤销路径已变化，请核对")
+            _delete_handle(stream)
+    return restored
+
+
 def _undo_one(catalog, desktop, log, on_conflict, move_op):
     dest, src = Path(log["src_path"]), Path(log["dst_path"])
     cloud = catalog.state.read_readonly()["cloud_dir"]
-    _check_restore(catalog.root, desktop, dest, cloud)
+    _check_restore(catalog.runtime, desktop, dest, cloud)
     if not log["sha256"]:
         invalid("移动意图缺少 SHA256，请核对文件")
-    _destination(catalog.root, src.parent, cloud)
+    _destination(catalog.runtime, src.parent, cloud)
     if log["status"] == "undoing" and log["restored_path"]:
         restored = Path(log["restored_path"])
-        _check_restore(catalog.root, desktop, restored, cloud)
+        _check_restore(catalog.runtime, desktop, restored, cloud)
+        intent = re.fullmatch(r"([0-9]+:[0-9]+)\|([0-9]+:[0-9]+)\|(\.memhub-[0-9a-f]{32}\.tmp)",
+                              log["intent_id"] or "")
+        if intent:
+            return _resume_copy(src, restored, intent, log["sha256"])
         if os.path.lexists(restored):
             if os.path.lexists(src):
                 invalid("撤销中断，两端均有文件，请核对")
@@ -333,18 +404,19 @@ def _undo_one(catalog, desktop, log, on_conflict, move_op):
                     invalid("撤销中断，恢复文件与意图不符")
             return restored
     info = plain_file(src)
-    if log["status"] in ("pending", "undoing"):
-        # 只在单端存在且身份可证实时续办。仅凭同名或同内容无法认定是本次移动。
-        if _identity(info) != log["intent_id"] or (log["status"] == "pending" and os.path.lexists(dest)):
-            invalid("移动中断，文件位置或身份不明确，请核对")
+    # 完成移动也保留发布时的身份。历史日志若只有摘要，不能据此接管同内容替换件。
+    if not log["intent_id"] or _identity(info) != log["intent_id"]:
+        invalid("原移动文件身份缺失或已变化，请手工核对")
+    if log["status"] == "pending" and os.path.lexists(dest):
+        invalid("移动中断，文件位置不明确，请核对")
     return _transfer(catalog, log, src, dest, on_conflict, move_op, info, log["sha256"], restoring=True)
 
 
 def undo_inbox_batch(root, batch_id, *, desktop_dir=None, on_conflict="error", move_op=None):
     if not is_uuid4(batch_id) or on_conflict not in ("error", "rename"):
         invalid("需要有效 batch_id，on_conflict 必须为 error 或 rename")
-    desktop = resolve_desktop_dir(desktop_dir)
     catalog = Catalog(root)
+    desktop = resolve_desktop_dir(desktop_dir, paths=catalog.runtime)
     result = dict(batch_id=batch_id, undone=0, failed=0, items=[])
     if not catalog.path.exists():
         invalid("没有可撤销的移动日志")
@@ -355,7 +427,15 @@ def undo_inbox_batch(root, batch_id, *, desktop_dir=None, on_conflict="error", m
             if not batch:
                 invalid("未找到该移动批次")
             if batch["status"] != "completed":
-                raise HubError("CONFLICT_PENDING", "移动批次尚未完成，请稍后撤销")
+                # 零等待探测。仍有持有者时立即释放目录写锁，允许它提交下一步。
+                try:
+                    with file_lock(catalog.lock, timeout=0, offset=_batch_offset(batch_id)):
+                        conn.execute("UPDATE inbox_batch SET status='completed',finished_at=? WHERE batch_id=?",
+                                     (now(), batch_id))
+                except HubError as exc:
+                    if exc.code != "LOCK_TIMEOUT":
+                        raise
+                    raise HubError("CONFLICT_PENDING", "移动批次尚未完成，请稍后撤销") from None
             rows = conn.execute("""SELECT * FROM inbox_move_log WHERE batch_id=?
                 AND status IN ('moved','pending','undoing') ORDER BY seq DESC""", (batch_id,)).fetchall()
         for row in rows:
@@ -367,7 +447,7 @@ def undo_inbox_batch(root, batch_id, *, desktop_dir=None, on_conflict="error", m
             except (OSError, HubError, ValueError) as exc:
                 log["error"] = _error(exc)
                 result["failed"] += 1
-            if log["status"] in ("moved", "undone"):
+            if log["status"] == "undone":
                 log["intent_id"] = None
             with catalog.write() as conn:
                 conn.execute("""UPDATE inbox_move_log SET status=:status,error=:error,undone_at=:undone_at,

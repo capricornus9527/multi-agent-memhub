@@ -1,0 +1,170 @@
+{
+  "styles": [
+    {
+      "id": "storybook",
+      "title": "绘本柔光 Q 版",
+      "description": "柔光绘本头像，温暖细腻"
+    },
+    {
+      "id": "sticker",
+      "title": "趴桌萌贴 Q 版",
+      "description": "探头贴纸大头风格，轻快活泼"
+    }
+  ],
+  "host": {
+    "default_name": "群主",
+    "default_avatar": "host_raiden",
+    "alias_presets": ["群主", "饲养员", "指挥官", "开拓者"],
+    "avatars": [
+      {"id": "host_raiden", "label": "雷电将军"},
+      {"id": "host_cyrene", "label": "昔涟"},
+      {"id": "host_stelle", "label": "星"},
+      {"id": "host_march7th", "label": "三月七"}
+    ]
+  },
+  "seats": [
+    {
+      "seat_id": "antigravity",
+      "stage": 1,
+      "default_name": "Antigravity",
+      "fun_name": "反重力猫猫",
+      "alias_presets": ["反重力猫猫", "星月哈基咪", "反重力(AGY)", "魔术猫娘", "Antigravity"],
+      "avatar_key": "antigravity",
+      "color": "antigravity",
+      "skins": []
+    },
+    {
+      "seat_id": "codex",
+      "stage": 1,
+      "default_name": "Codex",
+      "fun_name": "防御龙",
+      "alias_presets": ["防御龙", "星辰龙娘", "披甲龙龟", "代码龙娘", "Codex"],
+      "avatar_key": "codex",
+      "color": "codex",
+      "skins": []
+    },
+    {
+      "seat_id": "claude",
+      "stage": 1,
+      "default_name": "Claude",
+      "fun_name": "克劳德大小姐",
+      "alias_presets": ["克劳德大小姐", "圣女大小姐", "风纪委员", "大龙虾", "Claude"],
+      "avatar_key": "claude",
+      "color": "claude",
+      "skins": [
+        {"id": "claude", "label": "大小姐"},
+        {"id": "claude_saint", "label": "圣女"}
+      ]
+    },
+    {
+      "seat_id": "web_chatgpt",
+      "stage": 1,
+      "default_name": "ChatGPT",
+      "fun_name": "白龙娘",
+      "alias_presets": ["白龙娘", "小龙娘", "贪财白龙", "大姐大", "ChatGPT"],
+      "avatar_key": "web_chatgpt",
+      "color": "chatgpt",
+      "skins": []
+    },
+    {
+      "seat_id": "web_gemini",
+      "stage": 1,
+      "default_name": "Gemini",
+      "fun_name": "哈基咪",
+      "alias_presets": ["哈基咪", "极其猫", "双子猫娘", "香蕉猫猫", "Gemini"],
+      "avatar_key": "web_gemini",
+      "color": "gemini",
+      "skins": []
+    },
+    {
+      "seat_id": "deepseek",
+      "stage": 2,
+      "default_name": "DeepSeek",
+      "fun_name": "蓝色大肥鱼",
+      "alias_presets": ["蓝色大肥鱼", "大肥鱼", "鲸鱼娘", "干饭鱼", "DeepSeek"],
+      "avatar_key": "deepseek",
+      "color": "deepseek",
+      "skins": []
+    },
+    {
+      "seat_id": "qwen",
+      "stage": 2,
+      "default_name": "Qwen",
+      "fun_name": "千问娘",
+      "alias_presets": ["千问娘", "通义千金", "杭州外包", "阿里姬", "Qwen"],
+      "avatar_key": "qwen",
+      "color": "qwen",
+      "skins": []
+    },
+    {
+      "seat_id": "kimi",
+      "stage": 2,
+      "default_name": "Kimi",
+      "fun_name": "月亮娘",
+      "alias_presets": ["月亮娘", "月之暗面", "长文卷王", "Kimi 酱", "Kimi"],
+      "avatar_key": "kimi",
+      "color": "kimi",
+      "skins": []
+    },
+    {
+      "seat_id": "grok",
+      "stage": 2,
+      "default_name": "Grok",
+      "fun_name": "小恶魔",
+      "alias_presets": ["小恶魔", "乐子人", "巨斧辣妹", "马斯克嘴替", "Grok"],
+      "avatar_key": "grok",
+      "color": "grok",
+      "skins": []
+    },
+    {
+      "seat_id": "glm",
+      "stage": 2,
+      "default_name": "GLM",
+      "fun_name": "黑狐狸",
+      "alias_presets": ["黑狐狸", "心机涨价狐", "智谱娘", "清言酱", "GLM"],
+      "avatar_key": "glm",
+      "color": "glm",
+      "skins": []
+    },
+    {
+      "seat_id": "doubao",
+      "stage": 2,
+      "default_name": "豆包",
+      "fun_name": "豆包妹妹",
+      "alias_presets": ["豆包妹妹", "显眼包", "奶龙", "字节妹妹", "豆包"],
+      "avatar_key": "doubao",
+      "color": "doubao",
+      "skins": []
+    },
+    {
+      "seat_id": "minimax",
+      "stage": 2,
+      "default_name": "MiniMax",
+      "fun_name": "海螺娘",
+      "alias_presets": ["海螺娘", "片场小导演", "甜妹歌姬", "MiniMax"],
+      "avatar_key": "minimax",
+      "color": "minimax",
+      "skins": []
+    },
+    {
+      "seat_id": "hunyuan",
+      "stage": 2,
+      "default_name": "混元",
+      "fun_name": "混元娘",
+      "alias_presets": ["混元娘", "算盘娘", "鹅厂元宝", "混元"],
+      "avatar_key": "hunyuan",
+      "color": "hunyuan",
+      "skins": []
+    },
+    {
+      "seat_id": "wenxin",
+      "stage": 2,
+      "default_name": "文心一言",
+      "fun_name": "文心娘",
+      "alias_presets": ["文心娘", "方块娘", "轮椅娘", "文心一言"],
+      "avatar_key": "wenxin",
+      "color": "wenxin",
+      "skins": []
+    }
+  ]
+}

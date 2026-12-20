@@ -15,8 +15,9 @@ import tempfile
 import uuid
 import zipfile
 
-from . import platforms
-from .config import ENTRY, PYTHON, ROOT, generate, project_path
+from . import cloud_devices as devices, lineage, platforms, receipts, retention
+from .catalog import plain_file, verified_info
+from .config import ENTRY, PYTHON, checked_path, data_path, generate, overlaps, protected_storage
 from .db import SCHEMA_VERSION, _transaction, file_lock, invalid_parents
 from .markdown import digest, relative_path, render
 from .models import HubError, compact, fault, invalid, is_uuid4, now
@@ -35,9 +36,17 @@ def _digest(data):
     return sha256(data).hexdigest() if data is not None else None
 
 
+@contextmanager
+def _open_existing(path, mode="rb"):
+    info = plain_file(path)
+    with path.open(mode) as stream:
+        verified_info(stream, info)
+        yield stream
+
+
 def _hash_file(path):
     digest = sha256()
-    with path.open("rb") as stream:
+    with _open_existing(path) as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
@@ -47,19 +56,27 @@ def _load(path):
     if path.is_symlink() or path.is_junction():
         return None
     try:
-        return json.loads(path.read_bytes())
+        with _open_existing(path) as stream:
+            return json.load(stream)
     except (FileNotFoundError, ValueError):
         return None
 
 
 def _publish_json(path, value, *, replace=False):
-    # 头指针是唯一可覆盖的云盘文件，撕裂时可由伴随清单恢复。
-    if path.is_symlink() or path.is_junction():
-        invalid("云盘文件不能重定向")
-    with path.open("wb" if replace else "xb") as f:
-        f.write(compact(value).encode())
-        f.flush()
-        os.fsync(f.fileno())
+    # 头指针只发布完整新文件，绝不原地截断旧文件。
+    checked_path(path)
+    staging = path.with_name(f".{path.stem}.{uuid.uuid4().hex}.tmp") if replace else path
+    stream = staging.open("xb")
+    try:
+        with stream as f:
+            f.write(compact(value).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        if replace:
+            os.replace(staging, checked_path(path))
+    finally:
+        if replace:
+            staging.unlink(missing_ok=True)
 
 
 def _copy_new(source, destination):
@@ -83,7 +100,7 @@ def _ensure_package(stage, package, manifest):
         if package.exists():
             if not package.is_file() or package.stat().st_nlink != 1:
                 _syncing()
-            with stage.open("rb") as src, package.open("r+b") as dst:
+            with _open_existing(stage) as src, _open_existing(package, "r+b") as dst:
                 for prefix in iter(lambda: dst.read(1024 * 1024), b""):
                     if prefix != src.read(len(prefix)):
                         # 非完整前缀，使用已校验的原包从头恢复。
@@ -108,7 +125,7 @@ def _syncing():
 
 def _schema(conn):
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-        raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的 MemHub MCP 进程")
+        raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
 
 
 def _seq(conn):
@@ -218,6 +235,35 @@ def _catalog(directory):
     return snapshots, heads, warnings
 
 
+def _package_present(directory, manifest):
+    """状态查询仅核对包体存在且大小匹配，不触发云盘下载。"""
+    if not manifest:
+        return False
+    path = directory / "snapshots" / (manifest["snapshot_id"] + ".zip")
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size == manifest["zip_size"]
+    except OSError:
+        return False
+
+
+def _late_heads(directory, heads):
+    """头已同步但对应清单未就绪时，禁止退回较早的本地候选。"""
+    pending = set()
+    if directory:
+        for path in (directory / "heads").glob("*.json"):
+            if is_uuid4(path.stem) and path.stem not in heads:
+                row = _load(path)
+                if isinstance(row, dict) and is_uuid4(row.get("snapshot_id")):
+                    pending.add(path.stem)
+    return pending
+
+
+def _remote_heads(directory, heads, device):
+    roster = devices.snapshot(directory) if directory else {}
+    return {h["snapshot_id"] for key, h in heads.items()
+            if key != device and not roster.get(key, {}).get("retired")}
+
+
 def _age(stamp):
     return (datetime.fromisoformat(now()) - datetime.fromisoformat(stamp)).total_seconds()
 
@@ -249,27 +295,25 @@ class Cloud:
         self.hub = hub
         self.db = hub.db
         self.state = hub.local_state
-        self.lock = project_path(self.db.directory / "cloud.lock")
-        self.backups = project_path(self.db.directory / "backups")
-        self.stage = self.db.directory / "pending_push.zip"
-        if project_path(self.stage) != self.stage or self.backups != self.db.directory / "backups":
-            invalid("本机备份路径不能重定向")
+        self.lock = data_path(self.db.directory, "cloud.lock")
+        self.backups = data_path(self.db.directory, "backups")
+        self.stage = data_path(self.db.directory, "pending_push.zip")
 
     def _temp(self, directory):
-        # 隔离根模拟本机 TEMP，真实安装使用本机临时目录。
-        parts = self.hub.root.relative_to(ROOT).parts
-        base = self.hub.root if parts and parts[0].startswith(".test-") else Path(tempfile.gettempdir())
-        if base.resolve().is_relative_to(directory):
+        # 快照可能包含私有正文。暂存与数据库同属本机用户，绝不落入同步区。
+        base = data_path(self.hub.root, "data")
+        if overlaps(base, directory):
             invalid("本机临时目录不能位于云盘内")
         return tempfile.TemporaryDirectory(dir=base, prefix="memhub-")
 
     def _directory(self, state, *, create=False):
         if not state.get("cloud_dir"):
             raise HubError("NOT_CONFIGURED", "请先设置云盘目录")
-        directory = Path(state["cloud_dir"]).resolve()
-        for path in (self.db.directory, self.hub.root / "integrations", self.hub.root / "views"):
-            if path.is_relative_to(directory) or directory.is_relative_to(path):
-                invalid("云盘目录不能与数据库、视图或接入目录重叠")
+        paths = self.hub.runtime
+        directory = checked_path(paths.external(state["cloud_dir"]))
+        protected = (paths.install_root, *protected_storage(paths))
+        if any(overlaps(directory, path) for path in protected):
+            invalid("云盘目录不能与程序、用户资料或恢复区重叠")
         for path in (directory / "heads", directory / "snapshots"):
             if path.is_symlink() or path.is_junction():
                 invalid("云盘子目录不能重定向")
@@ -280,11 +324,15 @@ class Cloud:
     def config(self, cloud_dir):
         with file_lock(self.lock):
             state = self.state.read()
-            directory = self._directory({"cloud_dir": str(cloud_dir)}, create=True)
-            if state["cloud_dir"] != str(directory):
+            changed = not state["cloud_dir"] or Path(state["cloud_dir"]) != Path(cloud_dir)
+            if changed:
                 with self.db.read() as conn:
-                    if _get(conn, "pending_push"):
-                        raise HubError("PUSH_PENDING", "请先完成上次推送")
+                    if _get(conn, "pending_pull"):
+                        raise HubError("PULL_PENDING", "请先在原云盘完成拉取恢复")
+                    if _get(conn, "pending_push") or _get(conn, "pending_merge_parents"):
+                        raise HubError("PUSH_PENDING", "请先在原云盘推送未发布的快照或合并")
+            directory = self._directory({"cloud_dir": str(cloud_dir)}, create=True)
+            if changed:
                 self.state.update(cloud_dir=str(directory), base_snapshot_id=None, synced_change_seq=None,
                                   synced_platforms_hash=None, last_push=None, last_auto_push_at=None)
             self._repair_head()
@@ -298,10 +346,21 @@ class Cloud:
         snapshots, heads, warnings = _catalog(directory)
         device = state["device_id"]
         ordered = sorted(snapshots.values(), key=lambda m: m["created_at"], reverse=True)
-        local = next((m for m in ordered if m["device_id"] == device), None)
-        repair = device not in heads and local is not None
+        late = _late_heads(directory, heads)
+        last = state.get("last_push")
+        late.update(owner for owner, head in heads.items()
+                    if not _package_present(directory, snapshots.get(head["snapshot_id"])))
+        if last and not _package_present(directory, snapshots.get(last["snapshot_id"])):
+            late.add(device)
+        candidates = []
+        if device not in heads and device not in late:
+            try:
+                candidates = _tips(snapshots, [sid for sid, m in snapshots.items() if m["device_id"] == device])
+            except HubError:
+                warnings.append("本机快照谱系不完整，暂停头指针修复")
+        repair = len(candidates) == 1
         if repair:
-            heads[device] = _head(local)
+            heads[device] = _head(snapshots[candidates[0]])
         with (nullcontext(connection) if connection is not None else self.db.read_strict()) as conn:
             seq = _seq(conn)
             pending = _get(conn, "pending_push")
@@ -309,10 +368,17 @@ class Cloud:
             blocked = _blocked(conn)
             pending_pull = _get(conn, "pending_pull")
             dirty = _dirty(conn, state, seq, _registry(self.hub.root))
-        last = state.get("last_push")
+        try:
+            known = validate_graph(snapshots, state.get("base_snapshot_id"), *(merging or ()))
+            remote = _tips(snapshots, _remote_heads(directory, heads, device) - known)
+        except HubError:
+            late.add(device)
+            remote = []
         days = max(0, int(_age(last["time"]) // 86400)) if last else None
         return dict(device_id=device, cloud_dir=state.get("cloud_dir"), heads=heads, snapshots=ordered,
-                    needs_head_repair=repair, warnings=warnings, has_open_conflicts=blocked,
+                    needs_head_repair=repair, ambiguous_local_heads=candidates if len(candidates) > 1 else [],
+                    incomplete_heads=bool(late), remote_candidates=[] if late else remote,
+                    warnings=warnings, has_open_conflicts=blocked,
                     base_snapshot_id=state.get("base_snapshot_id"), pending_push=bool(pending),
                     pending_merge_parents=merging, change_seq=seq, synced_change_seq=state.get("synced_change_seq"),
                     dirty=dirty, pending_pull=bool(pending_pull),
@@ -320,13 +386,69 @@ class Cloud:
                     last_auto_push_at=state.get("last_auto_push_at"),
                     last_auto_skip_reason=state.get("last_auto_skip_reason"))
 
+    def _active(self, directory, state):
+        if self.hub.device_id != state["device_id"]:
+            raise HubError("DEVICE_RETIRED", "本机身份已更换，请重启当前客户端")
+        devices.ensure_active(directory, state["device_id"])
+
+    def _register(self, directory, state, inflight=False):
+        with self.db.read_strict() as db:
+            deps = devices.dependencies(state, _get(db, "pending_merge_parents"))
+            pending = inflight or bool(_get(db, "pending_push") or _get(db, "pending_pull"))
+        return devices.register(directory, state["device_id"], deps, inflight=pending)
+
+    @contextmanager
+    def _transfer(self, *, joining=False):
+        # 只下载过的设备也持有恢复依赖，必须在第一次拉取前登记。
+        state = self.state.read_readonly()
+        directory = self._directory(state)
+        self._active(directory, state)
+        registered = joining or state["device_id"] in devices.snapshot(directory)
+        if registered:
+            self._register(directory, state, True)
+        try:
+            yield
+        finally:
+            if registered:
+                self._register(directory, self.state.read_readonly())
+
+    def manage_devices(self, action, *, device_id=None, confirm=False):
+        if action == "rejoin":
+            return devices.rejoin(self, confirm=confirm)
+        with file_lock(self.lock) if action != "list" else nullcontext():
+            state = self.state.read_readonly()
+            directory = self._directory(state)
+            if action == "list":
+                return devices.snapshot(directory)
+            if not confirm:
+                invalid("变更设备登记须明确确认")
+            self._active(directory, state)
+            if action == "register":
+                return self._register(directory, state)
+            if action == "retire" and device_id:
+                return devices.retire(directory, device_id, confirm=True)
+            invalid("请核对设备操作和目标标识")
+
     def _repair_head(self):
         report = self.status()
-        if report["pending_push"]:
+        if report["pending_push"] or report["incomplete_heads"]:
             return False
+        if report["ambiguous_local_heads"]:
+            raise HubError("MULTIPLE_HEADS", "本机存在多个独立快照分支，不能自动修复头指针")
         if report["needs_head_repair"]:
             key = report["device_id"]
-            path = Path(report["cloud_dir"]) / "heads" / f"{key}.json"
+            folder = Path(report["cloud_dir"])
+            self._active(folder, report)
+            path = folder / "heads" / f"{key}.json"
+            sid = report["heads"][key]["snapshot_id"]
+            manifest = next(m for m in report["snapshots"] if m["snapshot_id"] == sid)
+            with self._temp(folder) as temp:
+                self._receive(folder, manifest, Path(temp))
+            fresh = self.status()
+            if (not fresh["needs_head_repair"] or fresh["incomplete_heads"]
+                    or fresh["heads"].get(key) != report["heads"][key]
+                    or _load(folder / "snapshots" / (sid + ".manifest.json")) != manifest):
+                _syncing()
             _publish_json(path, report["heads"][key], replace=True)
         return report["needs_head_repair"]
 
@@ -336,7 +458,7 @@ class Cloud:
 
     def reconfig(self, cloud_dir):
         report = self.config(cloud_dir)
-        files = generate(self.hub.root, all_platforms=True)["files"]
+        files = generate(self.hub.runtime, all_platforms=True)["files"]
         remote = [m for m in report["snapshots"] if m["device_id"] != report["device_id"]
                   and m["schema_version"] == SCHEMA_VERSION and not m["has_open_conflicts"]]
         return dict(device_id=report["device_id"], cloud_dir=report["cloud_dir"],
@@ -345,7 +467,7 @@ class Cloud:
     def schedule(self, action="install", *, dry_run=False, executor=None):
         name = "MemHub-AutoPush-" + _digest(str(self.hub.root).encode())[:12]
         task = subprocess.list2cmdline([str(PYTHON.with_name("pythonw.exe")), "-B", "-u", "-X", "utf8",
-                                       str(ENTRY), "--root", str(self.hub.root), "cloud", "auto-push"])
+                                       str(ENTRY), *self.hub.runtime.arguments(), "cloud", "auto-push"])
         if action == "install":
             args = ["schtasks.exe", "/Create", "/TN", name, "/TR", task, "/SC", "MINUTE", "/MO", "10", "/F"]
         elif action == "remove":
@@ -353,8 +475,10 @@ class Cloud:
         else:
             invalid("未知定时任务操作")
         if not dry_run:
-            if executor:
+            if executor is not None:
                 executor(args)
+            elif self.hub.runtime.isolated:
+                raise HubError("FORBIDDEN", "隔离模式只允许预览或模拟计划任务")
             else:
                 proc = subprocess.run(args, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
                 if proc.returncode:
@@ -366,6 +490,8 @@ class Cloud:
         sid = uuid.uuid4().hex
         with self.db.read() as live, _working_db(db_path) as copy:
             seq = _seq(live)  # 固定读事务，备份、冲突标记和水位来自同一个快照。
+            if state["synced_change_seq"] is not None and seq < state["synced_change_seq"]:
+                raise HubError("INVALID_STATE", "主库变更水位早于已同步记录，暂停推送，请核对完整备份")
             blocked = _blocked(live)
             base = state["base_snapshot_id"]
             parents = _get(live, "pending_merge_parents") or ([base] if base else [])
@@ -427,7 +553,7 @@ class Cloud:
             body = compact(m).encode()
             if sidecar.is_symlink():
                 _syncing()
-            with sidecar.open("r+b") as stream:
+            with _open_existing(sidecar, "r+b") as stream:
                 prefix = stream.read()
                 if not body.startswith(prefix):
                     _syncing()
@@ -440,6 +566,7 @@ class Cloud:
         fault(PUSH_POINTS[2])
         _ensure_package(self.stage, package, m)
         if _load(head) != _head(m):
+            self._active(directory, self.state.read_readonly())
             _publish_json(head, _head(m), replace=True)
         fault(PUSH_POINTS[3])
         if _load(head) != _head(m):
@@ -474,11 +601,21 @@ class Cloud:
         return self._finish_push(directory, pending)
 
     def push(self):
-        with file_lock(self.lock):
+        with file_lock(self.lock), self._transfer():
             self._recover_pull()
             return self._push()
 
     def auto_push(self, *, idle_seconds=None):
+        result = self._auto_push(idle_seconds)
+        # 无新增记忆也检查宽限期。整理失败不改变已提交的推送结果。
+        try:
+            if retention.enabled(self):
+                result["retention"] = retention.run(self, "scan", confirm=True)
+        except (OSError, HubError, ValueError) as exc:
+            result["retention"] = dict(status="blocked", reason=str(exc))
+        return result
+
+    def _auto_push(self, idle_seconds):
         def skip(reason):
             self.state.update(last_auto_skip_reason=reason)
             return dict(pushed=False, reason=reason)
@@ -489,6 +626,8 @@ class Cloud:
                 state = self.state.read()
                 if not state["cloud_dir"]:
                     return skip("未配置云盘")
+                if idle_seconds is None and self.hub.runtime.isolated:
+                    return skip("隔离模式未提供空闲时长")
                 if (idle_seconds if idle_seconds is not None else _idle_seconds()) < 600:
                     return skip("空闲不足 10 分钟")
                 if state["last_auto_push_at"] and _age(state["last_auto_push_at"]) < 3600 and not self._pending():
@@ -499,14 +638,29 @@ class Cloud:
                 self._repair_head()
                 with self.db.read() as conn:
                     if not _dirty(conn, state, _seq(conn), _registry(self.hub.root)):
-                        return skip("无未备份变更")
-                return dict(pushed=True, **self._push(automatic=True))
+                        last = state.get("last_push")
+                        if last and not _package_present(directory, _catalog(directory)[0].get(last["snapshot_id"])):
+                            return skip("上次快照未完整到达，请核对云盘并手动重新备份")
+                        return skip("无本地变更，包体摘要尚未核验")
+                with self._transfer():
+                    return dict(pushed=True, **self._push(automatic=True))
         except OSError:
             return skip("云盘或本地暂不可写")
         except HubError as exc:
             if exc.code == "LOCK_TIMEOUT":
                 return skip("已有任务运行中")
             raise
+
+    def _package(self, directory, m):
+        reclaimed = retention.reclaimed(directory)
+        if m["snapshot_id"] in reclaimed:
+            if reclaimed[m["snapshot_id"]] != m["zip_sha256"]:
+                _syncing()
+            raise HubError("SNAPSHOT_RECLAIMED", "该快照包体已回收，仍保留谱系")
+        source = data_path(directory, "snapshots", m["snapshot_id"] + ".zip")
+        if source.is_symlink() or not source.is_file() or source.stat().st_size < m["zip_size"]:
+            _syncing()
+        return source
 
     def _receive(self, directory, m, temp):
         if m["schema_version"] != SCHEMA_VERSION:
@@ -516,12 +670,10 @@ class Cloud:
         package = temp / "download.zip"
         db_path = temp / "snapshot.sqlite3"
         try:
-            source = directory / "snapshots" / (m["snapshot_id"] + ".zip")
-            if source.is_symlink() or not source.is_file():
-                _syncing()
+            source = self._package(directory, m)
             _copy_new(source, package)
             if package.stat().st_size != m["zip_size"] or _hash_file(package) != m["zip_sha256"]:
-                _syncing()
+                raise HubError("INVALID_SNAPSHOT", "快照包体与清单不符，请从完整副本恢复")
             with zipfile.ZipFile(package) as archive:
                 names = {"manifest.json", "memories_latest.jsonl", "snapshot.sqlite3"}
                 if m["platforms_sha256"] is not None:
@@ -552,7 +704,7 @@ class Cloud:
 
     def pull(self, snapshot_id=None, *, device_id=None):
         sync = Sync(self.hub)
-        with file_lock(self.lock), file_lock(sync.lock):
+        with file_lock(self.lock), self._transfer(joining=True), file_lock(sync.lock):
             self._recover_pull(sync)
             state = self.state.read()
             directory = self._directory(state)
@@ -569,21 +721,30 @@ class Cloud:
             snapshots, heads, warnings = _catalog(directory)
             if warnings:
                 raise HubError("CLOUD_CONFLICT_COPY", "发现云盘冲突副本 " + "、".join(warnings))
+            included = validate_graph(snapshots, local_id, *parents)
+            if snapshot_id is None and _late_heads(directory, heads):
+                _syncing()
             if device_id is not None and snapshot_id is None:
                 if device_id not in heads:
                     raise HubError("NOT_FOUND", "未找到指定设备的头指针")
                 snapshot_id = heads[device_id]["snapshot_id"]
             if snapshot_id is None:
-                others = [h for k, h in heads.items() if k != state["device_id"]]
+                others = _remote_heads(directory, heads, state["device_id"])
                 if not others:
                     raise HubError("NOT_FOUND", "未找到其他设备的头指针")
-                snapshot_id = max(others, key=lambda h: h["created_at"])["snapshot_id"]
+                choices = _tips(snapshots, others - included)
+                if len(choices) > 1:
+                    raise HubError("MULTIPLE_HEADS", "存在多个待合并的独立分支，请指定快照逐一拉取：" + "、".join(choices))
+                snapshot_id = choices[0] if choices else min(others)
             if snapshot_id not in snapshots:
                 _syncing()
+            validate_graph(snapshots, snapshot_id)
             m = snapshots[snapshot_id]
             if device_id is not None and m["device_id"] != device_id:
                 invalid("快照不属于指定设备")
-            if snapshot_id in _ancestors(snapshots, local_id, *parents):
+            if snapshot_id in included:
+                if _hash_file(self._package(directory, m)) != m["zip_sha256"]:
+                    raise HubError("INVALID_SNAPSHOT", "已合入的快照包体校验失败")
                 return dict(snapshot_id=snapshot_id, merged=False, already_included=True,
                             change_seq=seq, has_open_conflicts=False)
             with self.db.read() as conn:
@@ -614,13 +775,28 @@ class Cloud:
                         _publish_json(self.backups / f"platforms.conflict.{stamp}.json", conflicts)
                 else:
                     target = remote
-                # 在替换运行库之前拒绝无效的平台注册表。
+                # 只校验，不重写快进快照，确保同步水位对应实际落盘的原始字节。
                 if incoming is not None:
-                    _validate_registry(incoming)
+                    platforms.parse_registry(incoming)
                 fault("pull_before_replace")
+                self._active(directory, state)
                 result = self._replace(sync, old, target, seq, registry, incoming, snapshot_id, diverged)
                 report = sync.refresh_all_after_replace()
                 return dict(result, snapshot_id=snapshot_id, merged=diverged, sync=report)
+
+    @contextmanager
+    def _replacement_guard(self):
+        # 与保存收尾计划共用。查完计划到替换完成之间不得插入新的记忆写入计划。
+        from .roundtable.store import RoundtableStore
+        with file_lock(self.db.directory / "finalize.lock"):
+            rt = RoundtableStore(self.hub.runtime)
+            if rt.path.is_file():
+                with rt.read() as db:
+                    pending = db.execute("""SELECT finalize_plan_json FROM rt_meeting
+                        WHERE status IN ('active','paused') AND finalize_plan_json IS NOT NULL""")
+                    if any(json.loads(r[0]) for r in pending):
+                        raise HubError("CONFLICT_PENDING", "圆桌收尾计划尚未定案，请先核对回执或终止收尾")
+            yield
 
     def _recover_pull(self, sync=None):
         # 已持 cloud.lock。仅存在未完成意图时才需要同步锁，绝不在写锁内等待。
@@ -630,12 +806,17 @@ class Cloud:
         held = sync is not None
         sync = sync or Sync(self.hub)
         with nullcontext() if held else file_lock(sync.lock):
-            with platforms._locked(self.hub.root), file_lock(self.db.lock), self.db._writer() as live:
+            with (self._replacement_guard(), platforms._locked(self.hub.root),
+                  file_lock(self.db.lock), self.db._writer() as live):
                 _schema(live)
                 self._finish_pull(live, _get(live, "pending_pull"))
             sync.refresh_all_after_replace()
 
     def _finish_pull(self, live, intent, *, backup=None):
+        proof = intent.get("local_receipts")
+        if (not isinstance(proof, dict) or type(proof.get("last")) is not int
+                or receipts.checkpoint(live, proof["last"]) != proof.get("sha256")):
+            raise HubError("INVALID_STATE", "替换后的本机请求回执未通过核验，请保留恢复点")
         data = intent["platforms_base64"]
         incoming = b64decode(data, validate=True) if data is not None else None
         if _digest(incoming) != intent["platforms_sha256"]:
@@ -681,21 +862,46 @@ class Cloud:
     def _replace(self, sync, old, target, seq, registry, incoming, snapshot_id, diverged):
         with _working_db(target) as dest:
             _checked(dest)
+            remote_seq = _seq(dest)
+            if not diverged:
+                # 快进也可能来自不记录授权先后关系的旧客户端。保留本机收紧，并让它进入下次推送。
+                with self.db.read() as local, _transaction(dest):
+                    if _seq(local) != seq:
+                        _changed()
+                    # 快进必须包含本机头版本，或由该分支的已决记录说明它为何退出主链。
+                    for mid, tip in local.execute("SELECT mid,vuid FROM current_version"):
+                        if dest.execute("SELECT 1 FROM version WHERE mid=? AND vuid=?", (mid, tip)).fetchone():
+                            continue
+                        if not (dest.execute("SELECT 1 FROM memory WHERE mid=?", (mid,)).fetchone()
+                                and dest.execute("""SELECT 1 FROM sync_conflict c,
+                                    json_each(c.local_json, '$.versions') v
+                                    WHERE c.entity_type='version_fork' AND c.entity_key=?
+                                    AND c.resolved_at IS NOT NULL AND json_extract(v.value,'$.vuid')=?
+                                    LIMIT 1""", (mid, tip)).fetchone()):
+                            raise HubError("INVALID_SNAPSHOT", "快进快照缺少本机版本，请保留两端并核对来源")
+                    dest.executemany("""UPDATE memory SET visibility='private'
+                                     WHERE mid=? AND visibility='shareable'""",
+                                     local.execute("SELECT mid FROM memory WHERE visibility='private'"))
+                    lineage.merge(local, dest)
             result = dict(change_seq=_seq(dest), has_open_conflicts=_blocked(dest), **_counts(dest))
             # 先登记全量发布任务，进程在覆写后意外退出也能续刷。
             sync.prepare_after_replace(dest, old)
-            intent = dict(snapshot_id=snapshot_id, diverged=diverged, change_seq=result["change_seq"],
+            intent = dict(snapshot_id=snapshot_id, diverged=diverged, change_seq=remote_seq,
                           platforms_sha256=_digest(incoming), old_platforms_sha256=_digest(registry),
                           platforms_base64=b64encode(incoming).decode("ascii") if incoming is not None else None)
-            _put(dest, "pending_pull", intent)
-            with platforms._locked(self.hub.root), file_lock(self.db.lock), self.db._writer() as live:
+            with (self._replacement_guard(), platforms._locked(self.hub.root),
+                  file_lock(self.db.lock), self.db._writer() as live):
                 if (_seq(live) != seq or _blocked(live) or _registry(self.hub.root) != registry
                         or sync.clean_before_replace(live) != old):
                     _changed()
-                backup = project_path(self.backups / "hub.sqlite3.pre_pull.bak")
+                backup = data_path(self.backups, "hub.sqlite3.pre_pull.bak")
                 with _working_db(backup) as bak:
                     live.backup(bak)
                     _checked(bak)
+                    # 无内容变更的请求也会新增回执，不能仅依据早先的 change_seq。
+                    with _transaction(dest):
+                        intent["local_receipts"] = receipts.carry_over(live, dest)
+                        _put(dest, "pending_pull", intent)
                     dest.backup(live)
                     fault("pull_db")
                     self._finish_pull(live, intent, backup=bak)
@@ -752,6 +958,11 @@ class Cloud:
                     _adopt_slot(conn, current if use_local_slot else local, self.hub.device_id, aliases,
                                 active=False)
                 _adopt_slot(conn, primary, self.hub.device_id, aliases, active=resolution != "archive_both")
+                # 同槽一方可能刚由冲突记录重放，此时才能按来源核对两端的实时限制。
+                lineage.propagate(conn)
+                private = (any(p["memory"]["visibility"] == "private" for p in (local, remote))
+                           or conn.execute("SELECT 1 FROM memory WHERE mid IN (?,?) AND visibility='private'",
+                                           (mid, local["memory"]["mid"])).fetchone() is not None)
                 if use_local_slot and resolution == "merged":
                     mid = primary_mid
                     current = _payload(conn, mid)  # 重放后须使用目标库重新分配的 vid。
@@ -761,11 +972,15 @@ class Cloud:
                     use_local = resolution == "keep_local"
                     self.hub._append(conn, "supersede", mid=mid, expected_vid=parent["vid"],
                                      expected_vuid=parent["vuid"], actor="user", reason="云盘冲突裁决",
+                                     visibility="private" if private else None,
                                      title=tip["title"] if use_local else title,
                                      body=tip["body"] if use_local else body,
                                      tags=json.loads(tip["tags_json"]) if use_local else tags,
                                      importance=tip["importance"] if use_local else None,
                                      expires_at=(tip["expires_at"] or "") if use_local else None)
+                    if slot:
+                        source = remote if use_local_slot else local
+                        lineage.link(conn, mid, source["memory"]["mid"], source["versions"][-1]["vuid"])
                 conn.execute("UPDATE sync_conflict SET resolution=?,resolved_at=? WHERE id=?",
                              (resolution, now(), conflict_id))
             try:
@@ -784,6 +999,30 @@ def _changed():
     raise HubError("VERSION_CONFLICT", "拉取期间本机发生变化，已停止替换，请重试")
 
 
+def validate_graph(snapshots, *tips):
+    """遍历可达祖先，缺清单或出现环时，不能作包含、修复和回收决定。"""
+    stack = [(sid, False) for sid in tips if sid]
+    visiting, seen = set(), set()
+    while stack:
+        sid, done = stack.pop()
+        if done:
+            visiting.remove(sid)
+            seen.add(sid)
+        elif sid not in seen:
+            if sid not in snapshots or sid in visiting:
+                _syncing()
+            visiting.add(sid)
+            stack.append((sid, True))
+            stack.extend((parent, False) for parent in snapshots[sid]["parent_snapshot_ids"])
+    return seen
+
+
+def _tips(snapshots, candidates):
+    reachable = validate_graph(snapshots, *candidates)
+    covered = {parent for sid in reachable for parent in snapshots[sid]["parent_snapshot_ids"]}
+    return sorted(set(candidates) - covered)
+
+
 def _ancestors(snapshots, *tips):
     seen, pending = set(), [sid for sid in tips if sid]
     while pending:
@@ -796,45 +1035,15 @@ def _ancestors(snapshots, *tips):
     return seen
 
 
-def _validate_registry(raw):
-    try:
-        data = json.loads(raw.decode("utf-8-sig"))
-        if not isinstance(data, dict) or data.keys() - {"overrides", "custom"}:
-            invalid("平台配置格式错误")
-        overrides, custom = data.get("overrides", {}), data.get("custom", [])
-        if not isinstance(overrides, dict) or not isinstance(custom, list):
-            invalid("平台配置格式错误")
-        for key, settings in overrides.items():
-            if (key not in platforms.BUILTIN_PLATFORMS or not isinstance(settings, dict)
-                    or settings.keys() - set(platforms._SETTINGS)):
-                invalid("内置平台覆盖项错误")
-            platforms._platform(dict(settings, id=key))
-        items = {}
-        for item in custom:
-            if not isinstance(item, dict):
-                invalid("自定义平台格式错误")
-            key = platforms._platform(item)["id"]
-            if key in items or key in platforms.BUILTIN_PLATFORMS:
-                invalid("平台 ID 重复")
-            items[key] = item
-        return overrides, items
-    except ValueError as exc:
-        raise HubError("INVALID_ARGUMENT", "无法解析平台注册表") from exc
-
-
 def _merge_registry(local, remote):
     if local is None or local == remote:
         return remote, {}
     if remote is None:
         return local, {}
-    conflicts = {}
-    merged = []
-    for a, b in zip(_validate_registry(local), _validate_registry(remote)):
-        for key in a.keys() & b.keys():
-            if a[key] != b[key]:
-                conflicts[key] = dict(local=a[key], remote=b[key])
-        merged.append(a | b)
-    return compact(dict(overrides=merged[0], custom=list(merged[1].values()))).encode(), conflicts
+    a, b = platforms.parse_registry(local), platforms.parse_registry(remote)
+    conflicts = {key: dict(local=a[key], remote=b[key])
+                 for key in a.keys() & b.keys() if a[key] != b[key]}
+    return compact(platforms.registry_data(a | b)).encode(), conflicts
 
 
 def _payload(conn, mid):
@@ -870,9 +1079,9 @@ def _decided(conn, kind, key, fp, branch):
             LIMIT 1""", (key, branch["versions"][-1]["vuid"])).fetchone() is not None
 
 
-def _conflict(conn, kind, key, local, remote):
+def _conflict(conn, kind, key, local, remote, *, reopen=False):
     fp = _fingerprint(kind, key, local, remote)
-    if _decided(conn, kind, key, fp, local):
+    if not reopen and _decided(conn, kind, key, fp, local):
         return
     conn.execute("""
         INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,local_json,remote_json,created_at)
@@ -986,10 +1195,27 @@ def _occupied_slot(conn, m):
                                AND slot=:slot AND mid<>:mid AND archived_at IS NULL""", m).fetchone()
 
 
+def _reopen_slot_disagreements(local, dest):
+    """同一槽位双方均已裁决却保留不同条目时，暂留远端槽位并交回人工选择。"""
+    query = """SELECT DISTINCT entity_key,fingerprint FROM sync_conflict
+               WHERE entity_type='slot_collision' AND resolved_at IS NOT NULL"""
+    shared = {tuple(r) for r in local.execute(query)} & {tuple(r) for r in dest.execute(query)}
+    pending = set()
+    for key in sorted({key for key, _ in shared}):
+        slot = json.loads(key)
+        active = "SELECT mid FROM memory WHERE scope=? AND kind=? AND slot=? AND archived_at IS NULL"
+        a, b = local.execute(active, slot).fetchone(), dest.execute(active, slot).fetchone()
+        if not a or not b or a[0] == b[0]:
+            continue
+        _conflict(dest, "slot_collision", key, _payload(local, a[0]), _payload(dest, b[0]), reopen=True)
+        pending.update((a[0], b[0]))
+    return pending
+
+
 def _restore_forks(local, dest):
     """仅在隔离的合并副本事务内替换败方后缀，保留公共前缀和双方裁决记录。"""
     query = "SELECT DISTINCT entity_key FROM sync_conflict WHERE entity_type='version_fork' AND resolved_at IS NOT NULL"
-    winners = {}
+    winners, opposed = {}, set()
     for mid in sorted({r[0] for db in (local, dest) for r in db.execute(query)}):
         a, b = _payload(local, mid), _payload(dest, mid)
         if not a or not b:
@@ -999,7 +1225,12 @@ def _restore_forks(local, dest):
         if fork is None:
             continue
         fp = _fingerprint("version_fork", mid, a, b)
-        if _decided(local, "version_fork", mid, fp, b):
+        local_won = _decided(local, "version_fork", mid, fp, b)
+        remote_won = _decided(dest, "version_fork", mid, fp, a)
+        if local_won and remote_won:
+            # 相同分叉指纹只标明曾经裁决。主链仍分叉时双方结论不能互相替代。
+            opposed.add(mid)
+        elif local_won:
             guard = dest.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' "
                                  "AND name='version_immutable_delete'").fetchone()[0]
             dest.execute("DROP TRIGGER version_immutable_delete")
@@ -1007,9 +1238,9 @@ def _restore_forks(local, dest):
             dest.execute(guard)
             _replay(dest, a["versions"][fork:])
             winners[mid] = "local"
-        elif _decided(dest, "version_fork", mid, fp, a):
+        elif remote_won:
             winners[mid] = "remote"
-    return winners
+    return winners, opposed
 
 
 def _merge(local, dest, parents, old):
@@ -1018,7 +1249,8 @@ def _merge(local, dest, parents, old):
     log = []
     dest.execute("BEGIN IMMEDIATE")
     aliases = _merge_scopes(local, dest, log)
-    winners = _restore_forks(local, dest)
+    pending_slots = _reopen_slot_disagreements(local, dest)
+    winners, opposed = _restore_forks(local, dest)
     for row in local.execute("SELECT * FROM sync_conflict WHERE resolved_at IS NOT NULL"):
         dest.execute("""INSERT INTO sync_conflict(fingerprint,entity_type,entity_key,local_json,remote_json,
                             created_at,resolved_at,resolution)
@@ -1035,14 +1267,19 @@ def _merge(local, dest, parents, old):
             added.append(a)
             continue
         latest = (a["meta_updated_at"], a["meta_device"]) > (b["meta_updated_at"], b["meta_device"])
-        if a["mid"] in winners:
+        if a["mid"] in pending_slots:
+            latest = False
+        elif a["mid"] in winners:
             latest = winners[a["mid"]] == "local"
         if any(a[k] != b[k] for k in _META):
             log.append(dict(mid=a["mid"], local={k: a[k] for k in _META}, remote={k: b[k] for k in _META},
                             chosen="local" if latest else "remote"))
         if latest and (a["archived_at"] or a["scope"] != b["scope"]):
             dest.execute("UPDATE memory SET archived_at='moving' WHERE mid=?", (a["mid"],))
-        shared.append(a if latest else dict(b))
+        chosen = dict(a if latest else b)
+        if "private" in (a["visibility"], b["visibility"]):
+            chosen["visibility"] = "private"
+        shared.append(chosen)
 
     for m in shared + added:
         mid = m["mid"]
@@ -1063,7 +1300,7 @@ def _merge(local, dest, parents, old):
             _update_memory(dest, m)
             chain = b["versions"]
             if any(x["vuid"] != y["vuid"] for x, y in zip(a["versions"], chain)):
-                _conflict(dest, "version_fork", mid, a, _payload(dest, mid))
+                _conflict(dest, "version_fork", mid, a, _payload(dest, mid), reopen=mid in opposed)
                 continue
             _replay(dest, a["versions"][len(chain):])
         else:
@@ -1090,6 +1327,7 @@ def _merge(local, dest, parents, old):
         dest.execute(f"DELETE FROM {name}")
     for row in dest.execute("SELECT * FROM current_version"):
         index_version(dest, row)
+    lineage.merge(local, dest)
     dest.execute("UPDATE hub_meta SET int_val=? WHERE key='change_seq'", (final_seq,))
     _put(dest, "pending_merge_parents", parents)
     _checked(dest)

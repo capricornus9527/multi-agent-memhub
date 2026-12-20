@@ -1,23 +1,19 @@
 """仅供 MCP 的轻提醒与显式检查时的本机回执清理。"""
 import os
-from pathlib import Path
 import re
 
 from .catalog import open_file, plain_file, verified_info
 from .inbox import _delete_handle
-from .models import HubError, invalid
-from .prompts import (HOST_LAYOUTS, _affected, _local_dir, _overlap, _pinned_dir, evaluate_prompts,
-                      get_prompt_roots, validate_host_id)
+from .models import HubError
+from .prompts import (HOST_ID_PATTERN, HOST_LAYOUTS, _affected, _local_dir, _pinned_dir,
+                      evaluate_prompts, get_prompt_roots, resolve_host_root_dir, validate_host_id)
 
-_RECEIPT = re.compile(r"([0-9a-f]{16})\.[a-z][a-z0-9_-]*\.seen")
+_RECEIPT = re.compile(r"([0-9a-f]{16})\." + HOST_ID_PATTERN + r"\.seen")
 
 
 def _seen_dir(root, roots, *, create):
-    data = _local_dir(root)
     for raw in roots.values():
-        path = Path(raw)
-        if _overlap(path, data) or _overlap(path.resolve(), data):
-            invalid("回执目录不能与宿主目录重叠")
+        resolve_host_root_dir(raw, hub_root=root)
     return _pinned_dir(root, "drift_seen", create=create)
 
 
@@ -77,9 +73,9 @@ class PromptDriftWatcher:
     def check_for_meta(self, root, *, agent, layouts=HOST_LAYOUTS):
         try:
             host = agent.strip().lower()
-            if host == "user" or host not in layouts:
+            if host == "user":
                 return None
-            validate_host_id(host, layouts=layouts)
+            validate_host_id(host)
             roots = get_prompt_roots(root, layouts=layouts)["host_roots"]
             if len(roots) < 2 or host not in roots:
                 return None

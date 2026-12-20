@@ -1,5 +1,5 @@
 """所有人工和自动写入共用的事务边界。"""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import logging
@@ -9,12 +9,13 @@ import sqlite3
 import unicodedata
 import uuid
 
-from .config import ROOT, project_path
+from . import lineage, receipts
+from .config import checked_path, overlaps, runtime
 from .db import SCHEMA_VERSION, Database, file_lock, invalid_parents
-from .local_state import LocalState
+from .local_state import LocalState, project_binding, project_stamp
 from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, fault, flag,
-                     invalid, is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
-from .scope import is_reserved_scope, resolve_scope
+                     invalid, is_uuid4, line, meta_revision, now, validate_body, validate_tags, visibility_value, weight)
+from .scope import is_reserved_scope, project_path_key, resolve_scope, validate_project_path
 
 
 def _alignment(resolution):
@@ -32,12 +33,73 @@ def _check_mid(mid):
     return mid
 
 
+def _check_version(old, expected_vid, expected_vuid):
+    if expected_vid is None and expected_vuid is None:
+        invalid("至少提供 expected_vid 或 expected_vuid")
+    if expected_vid is not None:
+        _check_vid(expected_vid)
+    if expected_vuid is not None and not is_uuid4(expected_vuid):
+        invalid("expected_vuid 必须是 UUID4")
+    if old is None:
+        raise HubError("NOT_FOUND", "记忆不存在")
+    if ((expected_vid is not None and old["vid"] != expected_vid)
+            or (expected_vuid is not None and old["vuid"] != expected_vuid)):
+        raise HubError("VERSION_CONFLICT", f"当前 vid 为 {old['vid']}，请先重读")
+
+
 def _handoff_slot(task):
     slug = unicodedata.normalize("NFKC", line(task, "task", 200)).casefold()
     slug = re.sub(r"[\W_]+", "-", slug).strip("-")
     if not slug:
         invalid("task 需要字母、汉字或数字")
     return line("task:" + slug, "slot")
+
+
+def _handoff_body(body, must_do, optional_suggestions):
+    headings = ("## 必做事项", "## 可选建议（非承诺）")
+    sections = {heading: [] for heading in headings}
+    main = []
+    section = main
+    fence = None
+    for raw in validate_body(body).split("\n"):
+        # 仅接管同名二级章节，保留其他章节及代码示例中的标题。
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{fence}{fence[0]}*\s*", raw):
+                fence = None
+        elif match := re.match(r" {0,3}(`{3,}|~{3,})", raw):
+            fence = match[1]
+        elif re.match(r" {0,3}#{1,2}(?:\s|$)", raw):
+            section = sections.get(raw.strip(), main)
+            if section is not main:
+                continue
+        section.append(raw)
+
+    if fence is not None:
+        raise HubError("INVALID_ARGUMENT", "正文存在未闭合代码块，无法自动拼接交接分栏")
+
+    def retained(lines):
+        start, end = 0, len(lines)
+        while start < end and not lines[start].strip():
+            start += 1
+        while end > start and not lines[end - 1].strip():
+            end -= 1
+        return "\n".join(lines[start:end])
+
+    blocks = [retained(main)]
+    for heading, key, items in zip(headings, ("must_do", "optional_suggestions"), (must_do, optional_suggestions)):
+        if items is None:
+            content = retained(sections[heading])
+        else:
+            if not isinstance(items, list) or len(items) > 32:
+                invalid(f"{key} 必须是最多 32 项的字符串数组")
+            bullets = []
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    invalid(f"{key} 条目必须是非空文本")
+                bullets.append("- " + validate_body(item).strip().replace("\n", "\n    "))
+            content = "\n".join(bullets)
+        blocks.append(heading + ("\n" + content if content else ""))
+    return "\n\n".join(block for block in blocks if block)
 
 
 def _unique_keys(pairs):
@@ -49,14 +111,98 @@ def _unique_keys(pairs):
     return result
 
 
+def _pending_scopes(conn):
+    rows = conn.execute("""
+        SELECT entity_key, CASE WHEN json_valid(entity_key) THEN json_extract(entity_key,'$[0]') END,
+               json_extract(local_json,'$.memory.scope'), json_extract(remote_json,'$.memory.scope')
+        FROM sync_conflict WHERE resolved_at IS NULL
+    """)
+    return {name for row in rows for name in row if isinstance(name, str)}
+
+
+def _project_names(conn, snapshot):
+    return snapshot["paths_by_scope"].keys() | {r[0] for r in conn.execute(
+        "SELECT scope FROM memory UNION SELECT scope FROM scope_meta")}
+
+
+def _require_project(conn, snapshot, scope):
+    from .cloud import _aliases
+
+    if is_reserved_scope(scope) or scope in _aliases(conn):
+        raise HubError("CONFLICT", "请使用非保留的规范项目名称")
+    if scope not in _project_names(conn, snapshot):
+        raise HubError("NOT_FOUND", "项目不存在")
+
+
+def _binding_check(conn, snapshot, scope, path, paths):
+    if path is None:
+        return None
+    result = resolve_scope(conn, snapshot, explicit_scope=scope, workspace_path=path, binding_check=True, paths=paths)
+    if result["alignment"]:
+        raise HubError("CONFLICT", f"目录与 {result['alignment']['source']} 的项目归属冲突")
+    if result["workspace_dir"] != path or snapshot["path_to_scope"].get(path) not in (None, scope):
+        raise HubError("CONFLICT", "目录已变化或被其他项目占用")
+    return result["binding_context"]
+
+
+def _removal_blockers(conn):
+    from .cloud import _aliases
+
+    aliases = _aliases(conn)
+    return aliases.keys() | set(aliases.values()) | _pending_scopes(conn)
+
+
+def _can_remove(scope, has_memory, blockers):
+    return not is_reserved_scope(scope) and not has_memory and scope not in blockers
+
+
+def project_actors(conn, scope=None):
+    """首页、按需状态和善后回执共用版本历史口径。"""
+    sql = """
+        SELECT m.scope, v.actor, CASE WHEN v.actor IN ('user','human') THEN 'human' ELSE 'agent' END AS kind,
+               max(v.created_at) AS last_active_at
+        FROM version v JOIN memory m USING(mid)
+    """
+    if scope is not None:
+        sql += " WHERE m.scope=?"
+    sql += " GROUP BY m.scope,v.actor ORDER BY last_active_at DESC,v.actor"
+    actors = {}
+    for row in conn.execute(sql, () if scope is None else (scope,)):
+        item = dict(row)
+        actors.setdefault(item.pop("scope"), []).append(item)
+    return actors
+
+
+def _removal_state(conn, scope):
+    row = conn.execute("SELECT updated_at,updated_device FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+    has_memory = conn.execute("SELECT 1 FROM memory WHERE scope=? LIMIT 1", (scope,)).fetchone()
+    return row, _can_remove(scope, has_memory, _removal_blockers(conn))
+
+
 class Service:
-    def __init__(self, root=ROOT, *, initialize=True):
-        self.root = project_path(root)
-        self.db = Database(self.root)
-        self.local_state = LocalState(self.root)
+    def __init__(self, root=None, *, initialize=True):
+        self.runtime = runtime(root)
+        self.root = self.runtime.user_root
+        self.db = Database(self.runtime)
+        self.local_state = LocalState(self.root, paths=self.runtime)
         self._device_id = None
         if initialize:
+            from .installation import create_layout, read_layout
+
+            layout = read_layout(self.root)
+            if layout and layout.get("has_main", True) and (not self.db.path.is_file() or not self.db.path.stat().st_size):
+                raise HubError("RECOVERY_REQUIRED", "缺少现有主库，不能重新初始化")
             self.db.initialize()
+            if not layout or not layout.get("has_main", True):
+                from .coordination import save_state
+                from .installation import layout_path
+
+                with file_lock(self.db.lock):
+                    layout = read_layout(self.root)
+                    if not layout:
+                        create_layout(self.root)
+                    elif not layout.get("has_main", True):
+                        save_state(layout_path(self.root), dict(layout, has_main=True))
             self._device_id = self.local_state.read()["device_id"]
 
     @property
@@ -68,30 +214,38 @@ class Service:
 
     def record(self, scope=None, kind=None, title=None, body=None, *, slot=None, tags=None, importance=0.5,
                actor="user", reason="", expires_at=None, request_id=None, sync=True,
-               visibility="shareable", pinned=0, force=False, workspace_path=None):
+               visibility="shareable", pinned=0, force=False, workspace_path=None, finalize_token=None):
         if type(force) is not bool:
             invalid("force 必须为布尔值")
         return self._write("record", request_id=request_id, sync=sync, scope=scope, kind=kind,
-                           force=force, workspace_path=workspace_path,
+                           force=force, workspace_path=workspace_path, finalize_token=finalize_token,
                            title=title, body=body, slot=slot, tags=tags, importance=importance,
                            actor=actor, reason=reason, expires_at=expires_at,
                            visibility=visibility_value(visibility), pinned=flag(pinned, "pinned"))
 
     def supersede(self, mid, expected_vid=None, *, title=None, body=None, tags=None, actor="user",
                   reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                  expected_vuid=None, workspace_path=None):
-        return self._write("supersede", request_id=request_id, sync=sync, mid=mid,
+                  expected_vuid=None, workspace_path=None, pinned=None, visibility=None, expected_meta=None,
+                  finalize_token=None, _required_edges=None):
+        if pinned is not None and type(pinned) is not bool:
+            invalid("pinned 必须为布尔值")
+        if visibility is not None:
+            visibility_value(visibility)
+        return self._write("supersede", request_id=request_id, sync=sync, mid=mid, _required_edges=_required_edges,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
-                           expected_vuid=expected_vuid, workspace_path=workspace_path)
+                           expected_vuid=expected_vuid, workspace_path=workspace_path,
+                           pinned=pinned, visibility=visibility, expected_meta=expected_meta, finalize_token=finalize_token)
 
     def handoff(self, scope=None, task=None, title=None, body=None, *, expected_vid=None, tags=None, actor="user",
                 reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                expected_vuid=None, visibility=None, pinned=None, workspace_path=None):
+                expected_vuid=None, visibility=None, pinned=None, workspace_path=None,
+                must_do=None, optional_suggestions=None):
         if expected_vid is None and expected_vuid is None:
             visibility = "shareable" if visibility is None else visibility
             pinned = 0 if pinned is None else pinned
         return self._write("handoff", request_id=request_id, sync=sync, scope=scope, task=task,
+                           must_do=must_do, optional_suggestions=optional_suggestions,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
                            expected_vuid=expected_vuid, workspace_path=workspace_path,
@@ -100,85 +254,130 @@ class Service:
 
     def promote_memory(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
                        body=None, tags=None, importance=None, pinned=None, actor="user", reason=None,
-                       archive_source=False, request_id=None, sync=True):
+                       archive_source=False, request_id=None, sync=True, expected_visibility=None):
         item = dict(action="promote", source_mid=source_mid, expected_vuid=expected_vuid,
                     target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
                     tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
                     archive_source=archive_source)
+        if expected_visibility is not None:
+            item["expected_visibility"] = visibility_value(expected_visibility)
         return self._write("promote", item=item, request_id=request_id, sync=sync)
+
+    def move_scope(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
+                   body=None, tags=None, importance=None, pinned=None, actor="human", reason=None,
+                   archive_source=True, request_id=None, sync=True, expected_visibility=None):
+        if pinned is not None and type(pinned) is not bool:
+            invalid("pinned 必须为布尔值")
+        item = dict(action="move_scope", source_mid=source_mid, expected_vuid=expected_vuid,
+                    target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
+                    tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
+                    archive_source=archive_source)
+        if expected_visibility is not None:
+            item["expected_visibility"] = visibility_value(expected_visibility)
+        return self._write("move_scope", item=item, request_id=request_id, sync=sync)
 
     def preview_import(self, raw_payload, **options):
         from .importer import preview_import
         return preview_import(self.db, raw_payload, **options)
 
-    def apply_import(self, items):
+    def apply_import(self, items, *, request_id=None):
         from .importer import apply_import
-        return apply_import(self, items)
+        return apply_import(self, items, request_id=request_id)
 
     def _scope(self, conn, scope, workspace_path):
         state = self.local_state.read_readonly() if workspace_path is not None else {}
-        return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+        return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
 
     def _bind(self, resolution):
         if resolution["should_persist"]:
             self.local_state.record_scope_binding(resolution["workspace_dir"], resolution["scope"],
                                                   expected=resolution["binding_basis"])
 
-    def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, **payload):
+    @contextmanager
+    def _request_writer(self, key, digest, force, token):
+        # 普通记忆无需启动圆桌或等待它的锁。只有命中预留时才退出主库事务，再按收尾顺序取锁。
+        if token is None:
+            with self.db.write() as conn:
+                if key is None or not receipts.reservation(conn, key):
+                    yield conn, None
+                    return
+        from .roundtable.store import claim_memory
+        with claim_memory(self, key, digest, force, token) as writer:
+            yield writer
+
+    def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, expected_meta=None,
+               finalize_token=None, _required_edges=None, **payload):
         # 延迟初始化的实例也必须在写锁外取得设备身份。
         if self._device_id is None:
             self._device_id = self.local_state.read()["device_id"]
         lock = nullcontext()
+        digest = None
+        if finalize_token is not None and request_id is None:
+            invalid("执行收尾计划需要原请求标识")
         if request_id is not None:
             request_id = line(request_id, "request_id")
-            try:
-                # 未用新增参数时保持 v3 request_log 的签名与重试语义。
-                defaults = dict(expected_vuid=None, visibility="shareable", pinned=0)
-                if operation == "handoff" and (payload["expected_vid"] is not None or payload["expected_vuid"] is not None):
-                    defaults.update(visibility=None, pinned=None)
-                params = {k: v for k, v in payload.items() if k not in defaults or v != defaults[k]}
-                # force 仅控制预检。工作区在隐式解析时才是写入目标的一部分。
-                if operation in ("record", "handoff") and payload["scope"] is None:
-                    params["workspace_path"] = workspace_path
-                digest = hashlib.sha256(compact([operation, params]).encode()).hexdigest()
-            except (TypeError, ValueError):
-                invalid("参数必须可编码为 JSON")
+            digest = receipts.request_digest(operation, payload, workspace_path, expected_meta=expected_meta)
             # 同一请求的并发调用等待首次同步结果。锁不占用 SQLite 写者。
             offset = int(hashlib.sha256(request_id.encode()).hexdigest()[:6], 16)
             lock = file_lock(self.db.directory / "request.lock", offset=offset)
         with lock:
-            with self.db.write() as conn:
-                if request_id is not None:
-                    replay = conn.execute("SELECT payload_hash,result_json FROM request_log "
-                                          "WHERE request_id=?", (request_id,)).fetchone()
-                    if replay:
-                        if replay[0] != digest:
-                            raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他参数")
-                        return json.loads(replay[1])
-                if operation in ("import", "promote"):
+            # 与拉取、改计划、接替互斥到主库提交为止。视图同步绝不占用收尾锁。
+            with self._request_writer(request_id, digest, force, finalize_token) as (conn, sources):
+                if request_id is not None and sources is None:
+                    saved = receipts.lookup(conn, request_id, digest)
+                    if saved is not None:
+                        result = receipts.replay(conn, saved)
+                        if workspace_path and (saved.get("_alignment") or saved.get("scope_alignment")):
+                            current = conn.execute("""SELECT scope FROM memory WHERE mid=?
+                                AND archived_at IS NULL AND visibility='shareable'""", (result["mid"],)).fetchone()
+                            if current:
+                                result.update(_alignment(self._scope(conn, current[0], workspace_path)))
+                        return result
+                if expected_meta is not None:
+                    current = conn.execute("SELECT * FROM memory WHERE mid=?", (_check_mid(payload["mid"]),)).fetchone()
+                    if not current or meta_revision(current) != expected_meta:
+                        raise HubError("VERSION_CONFLICT", "记忆范围或属性已变更，请刷新后重新确认")
+                if _required_edges and not _required_edges <= lineage.source_edges(conn, payload["mid"]):
+                    raise HubError("VERSION_CONFLICT", "派生来源已变化，请先核对快照")
+                index_only = False
+                effects = None
+                if operation == "archive":
+                    result, index_only = self._archive(conn, workspace_path=workspace_path, **payload)
+                    resolution = None
+                elif operation in ("import", "promote", "move_scope"):
                     # 预览不参与写入决策。版本、可见性、占槽、源归档均在这一事务内处理。
                     from .importer import prepare_item
-                    action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True)
+                    report = dict(warnings=[])
+                    action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True, report=report)
+                    # 导入会补齐继承的可见性，不能把它误作显式调权并推进元数据时钟。
+                    if action == "supersede" and fields["visibility"] == report["current_visibility"]:
+                        del fields["visibility"]
                     result = self._append(conn, action, **fields)
-                    if action == "supersede":
-                        conn.execute("""UPDATE memory SET visibility=:visibility,pinned=coalesce(:pinned,pinned),
-                                        meta_updated_at=:stamp,meta_device=:device
-                                        WHERE mid=:mid AND (visibility<>:visibility OR :pinned IS NOT NULL)""",
-                                     dict(mid=result["mid"], visibility=fields["visibility"],
-                                          pinned=fields.get("pinned"), stamp=now(), device=self.device_id))
+                    effects = []
+                    if payload["item"]["action"] in ("promote", "move_scope"):
+                        effects.append(dict(mid=payload["item"]["source_mid"], vuid=payload["item"]["expected_vuid"]))
+                        lineage.link(conn, result["mid"], **effects[-1])
                     if archive_mid:
                         stamp = now()
                         conn.execute("""UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
                                         WHERE mid=?""", (stamp, stamp, self.device_id, archive_mid))
-                    result["visibility"] = fields["visibility"]
+                        effects[-1].update(archived_at=stamp, meta_updated_at=stamp, meta_device=self.device_id)
+                    result["visibility"] = report["effective_visibility"]
                     resolution = None
                 else:
                     result, resolution = self._write_scoped(conn, operation, payload, workspace_path, force)
                 if result.get("status") == "near_duplicate":
                     return result
                 if request_id is not None:
-                    conn.execute("INSERT INTO request_log VALUES(?,?,?,?)",
-                                 (request_id, digest, compact(result), now()))
+                    if sources is not None:
+                        for mid, vuid in sources:
+                            lineage.link(conn, result["mid"], mid, vuid)
+                        if any(mid == result["mid"] for mid, _ in sources):
+                            # 计划自身续写背景后，仅允许同一组来源按本次确切的新版本继续。
+                            effects = [dict(mid=mid, vuid=result["vuid"] if mid == result["mid"] else vuid)
+                                       for mid, vuid in sources]
+                        conn.execute("DELETE FROM request_log WHERE request_id=? AND payload_hash='reserved'", (request_id,))
+                    receipts.save(conn, request_id, digest, result, effects=effects)
             fault("committed")
             try:
                 if resolution:
@@ -187,20 +386,35 @@ class Service:
                 logging.exception("记忆已提交，工作区绑定待重试")
                 result["binding_status"] = "pending"
             if sync:
-                try:
-                    report = self.sync(mid=result["mid"])
-                    if not (report["pending"] or report["conflicts"] or report["errors"]):
-                        result["sync_status"] = "synced"
-                except Exception:
-                    logging.exception("记忆已提交，Markdown 同步待重试")
+                self._sync_result(result, index_only=index_only)
             if request_id is not None and ("binding_status" in result or result["sync_status"] == "synced"):
                 try:
                     with self.db.write() as conn:
-                        conn.execute("UPDATE request_log SET result_json=? WHERE request_id=?",
-                                     (compact(result), request_id))
+                        # 同步期间云盘可能重排 vid，不能把旧版号或待核状态整份覆盖。
+                        changes = {k: result[k] for k in ("binding_status", "sync_status") if k in result}
+                        row = conn.execute("""UPDATE request_log SET result_json=json_patch(result_json,?)
+                            WHERE request_id=? AND payload_hash=? AND json_extract(result_json,'$._unverified') IS NULL
+                            RETURNING json_extract(result_json,'$.vid')""",
+                                           (compact(changes), request_id, digest)).fetchone()
+                        if row:
+                            result["vid"] = row[0]
                 except (HubError, OSError, sqlite3.Error):
                     logging.exception("记忆已提交，未能更新请求回放状态")
             return result
+
+    def _sync_result(self, result, *, index_only=False):
+        from .sync import Sync
+
+        try:
+            if index_only:
+                Sync(self).refresh_index()
+            else:
+                report = self.sync(mid=result["mid"])
+                if report["pending"] or report["conflicts"] or report["errors"]:
+                    return
+            result["sync_status"] = "synced"
+        except Exception:
+            logging.exception("记忆已提交，Markdown 同步待重试")
 
     def _write_scoped(self, conn, operation, payload, workspace_path, force):
         if operation == "supersede":
@@ -210,25 +424,23 @@ class Service:
             scope = row["scope"]
         else:
             scope = payload["scope"]
-        resolution = self._scope(conn, scope, workspace_path)
+        state = self.local_state.project_snapshot() if operation == "handoff" or workspace_path is not None else {}
+        resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
         if operation != "supersede":
             payload["scope"] = line(resolution["scope"], "scope")
         result = self._append(conn, operation, check_duplicates=operation == "record" and not force, **payload)
+        if operation == "handoff" and resolution["scope"] in state["archived_scopes"]:
+            result["scope_archived"] = True
         return result | _alignment(resolution), resolution
 
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
                 scope=None, kind=None, slot=None, task=None, mid=None, expected_vid=None,
-                expected_vuid=None, visibility="shareable", pinned=0, archived_at=None, check_duplicates=False):
+                expected_vuid=None, visibility=None, pinned=None, archived_at=None, check_duplicates=False,
+                must_do=None, optional_suggestions=None):
         from .search import find_near_duplicates, index_version
 
         created = now()
         parent_vuid = None
-        if operation == "supersede" and expected_vid is None and expected_vuid is None:
-            invalid("至少提供 expected_vid 或 expected_vuid")
-        if expected_vid is not None:
-            _check_vid(expected_vid)
-        if expected_vuid is not None and not is_uuid4(expected_vuid):
-            invalid("expected_vuid 必须是 UUID4")
         continuing = expected_vid is not None or expected_vuid is not None
         if operation != "supersede":
             scope = line(scope, "scope")
@@ -238,23 +450,23 @@ class Service:
                 row = conn.execute("SELECT mid FROM memory WHERE scope=? AND kind=? AND slot=? "
                                    "AND archived_at IS NULL",
                                    (scope, kind, slot)).fetchone()
-                if not row:
-                    raise HubError("NOT_FOUND", "未找到交接任务")
-                mid = row[0]
+                mid = row[0] if row else None
 
         if operation == "supersede" or continuing:
-            _check_mid(mid)
-            old = conn.execute("SELECT * FROM current_version WHERE mid=?", (mid,)).fetchone()
-            if old is None:
-                raise HubError("NOT_FOUND", "记忆不存在")
-            if ((expected_vid is not None and old["vid"] != expected_vid)
-                    or (expected_vuid is not None and old["vuid"] != expected_vuid)):
-                raise HubError("VERSION_CONFLICT", f"当前 vid 为 {old['vid']}，请先重读")
+            if operation == "supersede":
+                _check_mid(mid)
+            old = conn.execute("SELECT v.*,m.visibility,m.pinned FROM current_version v JOIN memory m USING(mid) "
+                               "WHERE mid=?", (mid,)).fetchone()
+            _check_version(old, expected_vid, expected_vuid)
             expected_vid, parent_vuid = old["vid"], old["vuid"]
-            if operation == "handoff" and (visibility is not None or pinned is not None):
+            if old["visibility"] == "private" and visibility == "shareable":
+                invalid("续写不能将 private 放宽为 shareable")
+            if visibility is not None or pinned is not None:
                 conn.execute("""UPDATE memory SET visibility=coalesce(?,visibility), pinned=coalesce(?,pinned),
                                 meta_updated_at=?,meta_device=? WHERE mid=?""",
                              (visibility, pinned, created, self.device_id, mid))
+                if visibility == "private" and old["visibility"] != "private":
+                    lineage.propagate(conn)
             rev = old["rev"] + 1
             if title is None:
                 title = old["title"]
@@ -276,6 +488,13 @@ class Service:
                 importance = 0.5
         if not isinstance(reason, str):
             invalid("reason 必须为文本")
+        if operation == "handoff" and (must_do is not None or optional_suggestions is not None):
+            if continuing and body == "":
+                body = old["body"]
+            body = _handoff_body(body, must_do, optional_suggestions)
+        if operation == "supersede" and pinned is not None and pinned != old["pinned"]:
+            marker = "[高权重共识：置顶]" if pinned else "[高权重共识：取消置顶]"
+            reason = f"{reason} {marker}" if reason else marker
         version = dict(mid=mid, rev=rev, supersedes=expected_vid, title=line(title, "title", 512),
                        body=validate_body(body), tags_json=compact(validate_tags(tags)),
                        importance=weight(importance), actor=line(actor, "actor"), reason=reason,
@@ -308,21 +527,74 @@ class Service:
         return dict(mid=mid, vid=vid, rev=rev, vuid=version["vuid"], parent_vuid=parent_vuid,
                     origin_device=self.device_id, sync_status="pending")
 
+    def archive_memory(self, mid, archived, *, expected_vid=None, expected_vuid=None, actor="agent",
+                       reason="", workspace_path=None, request_id=None, sync=True, expected_meta=None):
+        _check_mid(mid)
+        if type(archived) is not bool:
+            invalid("archived 必须为布尔值")
+        actor = line(actor, "actor")
+        if not isinstance(reason, str):
+            invalid("reason 必须为文本")
+        return self._write("archive", request_id=request_id, sync=sync, workspace_path=workspace_path,
+                           mid=mid, archived=archived, expected_vid=expected_vid, expected_vuid=expected_vuid,
+                           actor=actor, reason=reason, expected_meta=expected_meta)
+
+    def _archive(self, conn, *, mid, archived, expected_vid, expected_vuid, actor, reason, workspace_path):
+        old = conn.execute("""SELECT m.scope,m.archived_at,m.meta_updated_at,m.meta_device,m.visibility,
+                              v.vid,v.vuid,v.rev,v.parent_vuid,v.origin_device
+                              FROM memory m JOIN current_version v USING(mid) WHERE mid=?""", (mid,)).fetchone()
+        _check_version(old, expected_vid, expected_vuid)
+        resolution = self._scope(conn, old["scope"], workspace_path)
+        changed = (old["archived_at"] is not None) != archived
+        result = dict(old, mid=mid, sync_status="pending", **_alignment(resolution))
+        if result.pop("visibility") == "private":
+            result.pop("scope")
+            result.pop("scope_alignment", None)
+        if changed:
+            stamp = now()
+            result.update(archived_at=stamp if archived else None, meta_updated_at=stamp, meta_device=self.device_id)
+            try:
+                conn.execute("""UPDATE memory SET archived_at=:archived_at,meta_updated_at=:meta_updated_at,
+                                meta_device=:meta_device WHERE mid=:mid""", result)
+            except sqlite3.IntegrityError as exc:
+                if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                    raise HubError("SLOT_CONFLICT", "无法恢复，活跃槽位已被占用") from exc
+                raise
+            if reason.strip():
+                result.update(self._append(conn, "supersede", mid=mid, expected_vid=old["vid"],
+                                           title=None, body=None, tags=None, importance=None,
+                                           expires_at=None, actor=actor, reason=reason))
+        # 无 request_id 的重试也要消费上次同步失败的待办。
+        pending = conn.execute("SELECT 1 FROM md_outbox WHERE mid=?", (mid,)).fetchone()
+        return result, pending is None
+
     def set_archived(self, mid, archived):
         return self._metadata(mid, "archived_at", flag(archived, "archived"))
 
     def set_pinned(self, mid, pinned):
         return self._metadata(mid, "pinned", flag(pinned, "pinned"))
 
-    def set_visibility(self, mid, visibility):
-        return self._metadata(mid, "visibility", visibility_value(visibility))
+    def set_visibility(self, mid, visibility, *, expected_vuid=None, expected_meta=None):
+        visibility = visibility_value(visibility)
+        if visibility == "shareable" or expected_meta is not None or expected_vuid is not None:
+            if not is_uuid4(expected_vuid) or not isinstance(expected_meta, str) or not expected_meta:
+                invalid("更改共享需要当前正文和元数据修订，请刷新后确认")
+        return self._metadata(mid, "visibility", visibility, expected_vuid, expected_meta)
 
-    def _metadata(self, mid, column, value):
+    def _metadata(self, mid, column, value, expected_vuid=None, expected_meta=None):
         from .sync import Sync
 
         _check_mid(mid)
         device = self.device_id
         with self.db.write() as conn:
+            if expected_vuid is not None:
+                current = conn.execute("""SELECT m.*,v.vid,v.vuid FROM memory m
+                    JOIN current_version v USING(mid) WHERE m.mid=?""", (mid,)).fetchone()
+                _check_version(current, None, expected_vuid)
+                if meta_revision(current) != expected_meta:
+                    raise HubError("VERSION_CONFLICT", "可见性或其他属性已变更，请刷新后重新确认")
+                if column == "visibility" and value == "shareable":
+                    lineage.check_share(conn, mid)
             stamp = now()
             if column == "archived_at":
                 value = stamp if value else None
@@ -337,6 +609,8 @@ class Service:
                 raise
             if row is None:
                 raise HubError("NOT_FOUND", "记忆不存在")
+            if column == "visibility" and value == "private":
+                lineage.propagate(conn)
         # 元数据由检索时的 JOIN 读取。只刷新目录，不回写或覆盖 Markdown 手改。
         try:
             Sync(self).refresh_index()
@@ -345,9 +619,17 @@ class Service:
             return dict(row, sync_status="pending")
         return dict(row, sync_status="synced")
 
+    def _transfer_file(self, path):
+        path = checked_path(self.runtime.external(path))
+        if (not self.runtime.isolated and not path.is_relative_to(self.root)
+                or overlaps(path, self.runtime.install_root)
+                or any(path.is_relative_to(self.root / name) for name in ("data", "views", "integrations"))):
+            invalid("本机迁移文件须在用户目录内，不能写入程序或活数据区")
+        return path
+
     def export_jsonl(self, path):
         """本地迁移文件保留全部记忆的当前版，含私有、过期和归档项。"""
-        path = project_path(Path(path))
+        path = self._transfer_file(path)
         count = 0
         with self.db.read() as conn, path.open("x", encoding="utf-8", newline="\n") as stream:
             for row in conn.execute("""
@@ -361,14 +643,24 @@ class Service:
                 count += 1
         return {"exported": count, "path": str(path)}
 
-    def import_jsonl(self, path):
-        """整批提交。仅接收内容和治理字段，源库的标识和父链不参与本库写入。"""
+    def import_jsonl(self, path, *, request_id=None):
+        """整批提交。为新记录独立分配标识，旧标识仅用于核对本机来源与共享限制。"""
+        from .catalog import open_file
         from .cloud import _aliases
         from .sync import Sync
 
-        path = project_path(Path(path))
-        mids, collisions = [], []
-        with path.open("rb") as stream, self.db.write() as conn:
+        path = self._transfer_file(path)
+        mids, collisions, effects = [], [], []
+        with open_file(path) as stream, self.db.write() as conn:
+            if request_id is not None:
+                request_id = line(request_id, "request_id")
+                digest = receipts.request_digest("import_jsonl", {"sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+                stream.seek(0)
+                saved = receipts.lookup(conn, request_id, digest)
+                if saved is not None:
+                    # 回放只报告本批结果，不返回旧槽位名称或同步异常中的路径。
+                    return dict(imported=saved["imported"], slot_conflicts=[
+                        dict(line=row["line"], mid=row["mid"]) for row in saved["slot_conflicts"]])
             aliases = _aliases(conn)
             for number, raw in enumerate(stream, 1):
                 try:
@@ -383,6 +675,9 @@ class Service:
                                   archived_at=expiration(item.get("archived_at")),
                                   visibility=visibility_value(item.get("visibility", "shareable")),
                                   pinned=flag(item.get("pinned", 0), "pinned"))
+                    source = lineage.import_source(conn, item)
+                    if source == "private":
+                        params["visibility"] = "private"
                     try:
                         result = self._append(conn, "record", **params)
                     except HubError as exc:
@@ -391,11 +686,22 @@ class Service:
                         params["archived_at"] = now()
                         result = self._append(conn, "record", **params)
                         collisions.append(dict(line=number, mid=result["mid"], slot=params["slot"]))
+                    if source is not None:
+                        lineage.link(conn, result["mid"], item["mid"], item["vuid"])
                     mids.append(result["mid"])
+                    if request_id is not None:
+                        effect = dict(mid=result["mid"], vuid=result["vuid"])
+                        if params["archived_at"] is not None:
+                            effect.update(conn.execute("""SELECT archived_at,meta_updated_at,meta_device
+                                FROM memory WHERE mid=?""", (result["mid"],)).fetchone())
+                        effects.append(effect)
                 except (KeyError, ValueError, OverflowError, HubError) as exc:
                     if isinstance(exc, HubError) and exc.code != "INVALID_ARGUMENT":
                         raise
                     invalid(f"JSONL 第 {number} 行无效，{exc}")
+            if request_id is not None:
+                receipts.save(conn, request_id, digest, dict(imported=len(mids), slot_conflicts=collisions),
+                              effects=effects)
         # 只发布本批记忆，避免顺带导入目标库其他文件的未提交手改。
         report = dict(imported=len(mids), slot_conflicts=collisions)
         if mids:
@@ -431,20 +737,25 @@ class Service:
 
     def recall(self, scope=None, query="", *, workspace_path=None, **options):
         from .search import recall
+        state = self.local_state.project_snapshot()
         with self.db.read_strict() as conn:
-            resolution = self._scope(conn, scope, workspace_path)
-            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution), **options)
+            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
+            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution),
+                          archived_scopes=state["archived_scopes"], **options)
 
     def browse(self, *, scope=None, workspace_path=None, query="", kinds=None, actor=None, status=None, limit=50,
-               include_expired=False, include_archived=False, reference_time=None, strict=True):
+               include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
+               reference_time=None, strict=True):
         from .search import browse
+        state = self.local_state.project_snapshot()
         with (self.db.read_strict() if strict else self.db.read()) as conn:
-            state = self.local_state.read_readonly()
-            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
+            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
+                                  paths=self.runtime)["scope"]
             if workspace_path is not None:
                 scope = line(scope, "工作区作用域")
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
                           actor=actor, status=status, reference_time=reference_time,
+                          include_archived_scopes=include_archived_scopes, archived_scopes=state["archived_scopes"],
                           include_expired=include_expired, include_archived=include_archived)
 
     def timeline(self, *, mid=None, scope=None, kind=None, limit=50, workspace_path=None):
@@ -474,13 +785,194 @@ class Service:
                 ORDER BY v.vid DESC LIMIT ?
                 """, (*args, limit)):
                 item = dict(row)
+                item["meta_revision"] = meta_revision(row)
                 item["tags"] = json.loads(item.pop("tags_json"))
                 item["is_superseded"] = row["superseded_by_vid"] is not None
                 items.append(item)
         return {"items": items, **_alignment(resolution)}
 
+    def create_project(self, display_name, workspace_path=None):
+        from .cloud import _aliases
+
+        name = line(display_name, "display_name")
+        if is_reserved_scope(name):
+            invalid("项目不能使用保留作用域名称")
+        path = validate_project_path(workspace_path, paths=self.runtime) if workspace_path is not None else None
+        device = self.device_id
+        snapshot = self.local_state.project_snapshot()
+        with self.db.write() as conn:
+            used = _project_names(conn, snapshot) | _aliases(conn).keys()
+            scope = name
+            number = 1
+            while scope in used:
+                number += 1
+                suffix = f"-{number}"
+                scope = name[:256 - len(suffix)] + suffix
+            context = _binding_check(conn, snapshot, scope, path, self.runtime)
+            stamp = project_stamp(snapshot)
+            conn.execute("INSERT INTO scope_meta(scope,display_name,updated_at,updated_device) VALUES(?,?,?,?)",
+                         (scope, name, stamp, device))
+        receipt = dict(scope=scope, workspace_path=path, updated_at=stamp, updated_device=device)
+        try:
+            applied = self.local_state.change_project_binding(scope, snapshot, path=path, context=context,
+                                                              created_at=stamp)
+        except (HubError, OSError):
+            applied = False
+        return dict(scope=scope, receipt=receipt, status="ok" if applied else "pending")
+
+    def update_project_prefs(self, scope, **changes):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+        return self.local_state.update_project_prefs(scope, **changes)
+
+    def archive_project(self, scope):
+        """归档只改变本机偏好，回执包含历史参与者和归档前的全部绑定。"""
+        scope = line(scope, "scope")
+        state = self.local_state.project_snapshot()
+        with self.db.read_strict() as conn:
+            _require_project(conn, state, scope)
+            name = conn.execute("SELECT display_name FROM scope_meta WHERE scope=?", (scope,)).fetchone()
+            actors = project_actors(conn, scope).get(scope, [])
+        paths = project_binding(state, scope)["paths"]
+        result = self.local_state.update_project_prefs(scope, archived=True)
+        return dict(result, former_name=(name and name[0]) or scope, old_paths=paths, new_paths=paths.copy(),
+                    actors=actors)
+
+    def active_handoffs(self, scope):
+        """恢复弹窗读取整个项目的当前交接，不受首页分页限制。"""
+        scope = line(scope, "scope")
+        state = self.local_state.project_snapshot()
+        with self.db.read_strict() as conn:
+            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=None)["scope"]
+            archived = scope in state["archived_scopes"]
+            return [dict(row, scope_archived=archived) for row in conn.execute("""
+                SELECT m.mid,m.scope,m.slot,v.title,v.vuid,v.created_at
+                FROM memory m JOIN current_version v USING(mid)
+                WHERE m.scope=? AND m.kind='handoff' AND m.archived_at IS NULL
+                  AND (v.expires_at IS NULL OR v.expires_at>?)
+                ORDER BY v.created_at DESC,v.vid DESC
+            """, (scope, now()))]
+
+    def undo_project_archive(self, scope, *, expected_archived_at):
+        """即时撤销只比较本机凭证，绝不修改交接。"""
+        line(expected_archived_at, "expected_archived_at")
+        return self.local_state.update_project_prefs(scope, archived=False,
+                                                     expected_archived_at=expected_archived_at)
+
+    def restore_project(self, scope, *, expected_archived_at, archive_handoffs=None):
+        """pending 后仅携带原 expected_archived_at 重试，不再提交交接名单。"""
+        from .sync import Sync
+
+        scope = line(scope, "scope")
+        line(expected_archived_at, "expected_archived_at")
+        if is_reserved_scope(scope):
+            invalid("保留作用域不能恢复归档")
+        if archive_handoffs is not None and not isinstance(archive_handoffs, list):
+            invalid("archive_handoffs 必须为列表")
+        selected = {}
+        for item in archive_handoffs or ():
+            if (not isinstance(item, dict) or item.keys() != {"mid", "expected_vuid"}
+                    or not is_uuid4(item["expected_vuid"])):
+                invalid("每项须提供 mid 和 expected_vuid")
+            mid = _check_mid(item["mid"])
+            if mid in selected:
+                invalid("重复的交接 mid")
+            selected[mid] = item["expected_vuid"]
+
+        archived, skipped = [], []
+        result = dict(scope=scope, archived_handoffs=archived, skipped_handoffs=skipped)
+        if selected:
+            device = self.device_id
+            with self.db.write() as conn:
+                # 等到写锁后再取无锁快照，拒绝排队期间已失效的归档凭证。
+                state = self.local_state.project_snapshot()
+                if state["project_prefs"].get(scope, {}).get("archived_at") != expected_archived_at:
+                    return dict(result, status="skipped", skipped_handoffs=list(selected))
+                _require_project(conn, state, scope)
+                stamp = now()
+                for mid, vuid in selected.items():
+                    changed = conn.execute("""
+                        UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
+                        WHERE mid=? AND scope=? AND kind='handoff' AND archived_at IS NULL
+                          AND EXISTS (SELECT 1 FROM current_version v WHERE v.mid=memory.mid AND v.vuid=?)
+                    """, (stamp, stamp, device, mid, scope, vuid))
+                    (archived if changed.rowcount else skipped).append(mid)
+            if archived:
+                try:
+                    Sync(self).refresh_index()
+                    result["sync_status"] = "synced"
+                except (HubError, OSError, UnicodeError, sqlite3.Error):
+                    logging.exception("交接已收起，Markdown 目录待刷新")
+                    result["sync_status"] = "pending"
+
+        try:
+            local = self.undo_project_archive(scope, expected_archived_at=expected_archived_at)
+        except (HubError, OSError):
+            local = None
+        if local is None or (archived and local["status"] != "ok"):
+            return dict(result, status="pending", archived_at=expected_archived_at)
+        return result | local
+
+    def rebind_project(self, scope, old_path, workspace_path):
+        """old_path 为空表示增绑，workspace_path 为空表示仅解绑指定路径。"""
+        scope = line(scope, "scope")
+        old = project_path_key(old_path) if old_path is not None else None
+        path = validate_project_path(workspace_path, paths=self.runtime) if workspace_path is not None else None
+        if not old and not path:
+            invalid("须指定旧路径或新路径")
+        snapshot = self.local_state.project_snapshot()
+        if old and old not in project_binding(snapshot, scope)["paths"]:
+            raise HubError("CONFLICT", "旧目录已不属于此项目")
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+            context = _binding_check(conn, snapshot, scope, path, self.runtime)
+        if not self.local_state.change_project_binding(scope, snapshot, old_path=old, path=path, context=context):
+            raise HubError("CONFLICT", "目录归属或配置已变化")
+        return dict(status="ok", scope=scope)
+
+    def unbind_project(self, scope):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.read() as conn:
+            _require_project(conn, snapshot, scope)
+        if not self.local_state.change_project_binding(scope, snapshot, unbind_all=True):
+            raise HubError("CONFLICT", "项目目录绑定已变化")
+        return dict(status="ok", scope=scope)
+
+    def can_remove(self, scope):
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        with self.db.write() as conn:
+            row, allowed = _removal_state(conn, scope)
+            return allowed and (row is not None or scope in snapshot["paths_by_scope"])
+
+    def remove_project(self, scope, *, receipt=None):
+        """手动移出不传凭证。批量撤销逐项调用，任何过期凭证都不能退化为手动移出。"""
+        scope = line(scope, "scope")
+        snapshot = self.local_state.project_snapshot()
+        binding = project_binding(snapshot, scope)
+        with self.db.write() as conn:
+            row, allowed = _removal_state(conn, scope)
+            if receipt is not None:
+                path = binding["workspace_path"]
+                if (not allowed or not row or (binding["paths"] and not path)
+                        or receipt != dict(scope=scope, workspace_path=path, **row)):
+                    return dict(scope=scope, status="skipped")
+            elif not allowed:
+                raise HubError("CONFLICT", "保留作用域、含记忆、有效别名或未决冲突的项目不能移出")
+            elif not row and scope not in snapshot["paths_by_scope"]:
+                return dict(scope=scope, status="skipped")
+            conn.execute("DELETE FROM scope_meta WHERE scope=?", (scope,))
+        try:
+            applied = self.local_state.change_project_binding(scope, snapshot, remove=True)
+        except (HubError, OSError):
+            applied = False
+        return dict(scope=scope, status="ok" if applied else "pending")
+
     def meta(self, *, scope=None, workspace_path=None):
-        state = self.local_state.read_readonly()
+        state = self.local_state.project_snapshot()
         clock = now()
         with self.db.read_strict() as conn:
             stats = {r["scope"]: dict(r) for r in conn.execute("""
@@ -491,17 +983,20 @@ class Service:
             metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
             hints = state["dir_hints"]
             scopes = []
-            for name in sorted(stats.keys() | metadata.keys() | hints.keys()):
+            blockers = _removal_blockers(conn)
+            for name in sorted(stats.keys() | metadata.keys() | state["paths_by_scope"].keys()):
                 info = metadata.get(name)
                 scopes.append(dict(stats.get(name, dict(scope=name, total=0, active=0)),
                                    display_name=info["display_name"] if info else "",
                                    aliases=json.loads(info["aliases_json"]) if info else [],
-                                   dir_hints=hints.get(name, [])))
+                                   dir_hints=list(hints.get(name, ())),
+                                   can_remove=_can_remove(name, name in stats, blockers),
+                                   **project_binding(state, name)))
             result = dict(schema_version=SCHEMA_VERSION, kinds=list(KINDS),
                           required_slot_kinds=sorted(REQUIRED_SLOT), scopes=scopes)
             if scope is None and workspace_path is None:
                 return result
-            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
             resolution.pop("binding_basis", None)
             name = resolution["scope"]
             counts = dict.fromkeys(KINDS, 0)
@@ -516,7 +1011,7 @@ class Service:
                 if row["expires_at"] is None or row["expires_at"] > clock:
                     counts[row["kind"]] += 1
                     if row["kind"] == "handoff":
-                        handoffs.append(dict(row))
+                        handoffs.append(dict(row, scope_archived=name in state["archived_scopes"]))
             return dict(result, resolved_scope=name, scope_resolution=resolution, kind_counts=counts,
                         active_handoffs=handoffs, slots=slots, **_alignment(resolution))
 
@@ -529,27 +1024,22 @@ class Service:
         if source == target or is_reserved_scope(source) or type(dry_run) is not bool:
             invalid("源作用域不能是保留名称或等于目标，dry_run 必须为布尔值")
         sync = Sync(self)
+        device = None if dry_run else self.device_id
+        state = self.local_state.project_snapshot()
 
         def preview(conn):
             aliases = _aliases(conn)
             if source in aliases or (target in aliases and not is_reserved_scope(target)):
                 invalid("请使用合并后的规范作用域名称")
             count = conn.execute("SELECT count(*) FROM memory WHERE scope=?", (source,)).fetchone()[0]
-            if conn.execute("""
-                    SELECT 1 FROM sync_conflict WHERE resolved_at IS NULL AND (
-                        entity_key=:scope OR (CASE WHEN json_valid(entity_key)
-                            THEN json_extract(entity_key,'$[0]') END)=:scope
-                        OR json_extract(local_json,'$.memory.scope')=:scope
-                        OR json_extract(remote_json,'$.memory.scope')=:scope)
-                    LIMIT 1""", {"scope": source}).fetchone():
+            if source in _pending_scopes(conn):
                 error = HubError("CONFLICT_PENDING", "存在涉及该作用域的未决同步冲突，请先处理冲突")
                 if not dry_run:
                     raise error
                 return dict(dry_run=True, source_scope=source, target_scope=target,
                             move_count=count, conflicts=[error.as_dict()["error"]], can_merge=False)
             if not count and not conn.execute("SELECT 1 FROM scope_meta WHERE scope=?", (source,)).fetchone():
-                state = self.local_state.read_readonly()
-                if source not in state["path_to_scope"].values() and source not in state["dir_hints"]:
+                if source not in state["paths_by_scope"]:
                     error = HubError("NOT_FOUND", "源作用域不存在")
                     if not dry_run:
                         raise error
@@ -577,7 +1067,6 @@ class Service:
         with file_lock(sync.lock):
             with self.db.read() as conn:
                 old = sync.clean_before_replace(conn, scope=source, target=target)
-            device = self.device_id
             with self.db.write() as conn:
                 report = preview(conn)
                 if report["conflicts"]:
@@ -598,13 +1087,13 @@ class Service:
                         updated_at=excluded.updated_at, updated_device=excluded.updated_device
                 """, (target, compact(sorted(names)), stamp, device))
             report["sync"] = sync.refresh_all_after_replace(mids=mids)
-            try:
-                self.local_state.remap_scope(source, target)
-                report["local_state_status"] = "synced"
-            except (HubError, OSError):
-                logging.exception("作用域已合并，本机映射待重试")
-                report["local_state_status"] = "pending"
-            return report
+        try:
+            self.local_state.remap_scope(source, target)
+            report["local_state_status"] = "synced"
+        except (HubError, OSError):
+            logging.exception("作用域已合并，本机映射待重试")
+            report["local_state_status"] = "pending"
+        return report
 
     def sync(self, *, check=False, limit=None, mid=None, workspace_path=None):
         from .sync import Sync

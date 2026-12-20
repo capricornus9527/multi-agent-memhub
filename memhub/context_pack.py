@@ -1,5 +1,6 @@
 """本机唤醒卡与共用同一出站边界的 Markdown 包。"""
 from collections import Counter
+from datetime import date
 import hashlib
 import json
 import os
@@ -9,9 +10,9 @@ import stat
 import subprocess
 import tempfile
 
-from .config import ROOT
+from .config import overlaps
 from .local_state import LocalState
-from .models import expiration, invalid, line, now
+from .models import HubError, expiration, invalid, is_uuid4, line, now
 from .scope import _plain, _strip_prefix, normalize_workspace_path, resolve_scope
 from .search import PINNED_HEADING
 
@@ -78,6 +79,7 @@ _CURRENT = "FROM memory m JOIN current_version v USING(mid)"
 _FIELDS = """m.mid,m.scope,m.kind,m.slot,m.pinned,m.visibility,v.vid,v.vuid,v.rev,
              v.created_at,v.actor,v.title,v.body"""
 _ACTIVE = "m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at > :clock)"
+_VISIBLE = "(m.scope=:scope OR m.scope NOT IN (SELECT value FROM json_each(:archived_scopes)))"
 _CARD = "(m.scope='global' AND m.slot IS 'user_card')"
 _PORTFOLIO = "coalesce(m.slot IN (SELECT value FROM json_each(:slots)), 0)"
 _LATEST = "v.created_at DESC, v.vid DESC"
@@ -97,14 +99,16 @@ def _params(scope, reference_time):
 
 def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, workspace_path=None):
     """本机卡片可以展示私有记忆。出站包不从这里取材。"""
-    state = local_state.read_readonly()
+    state = local_state.project_snapshot()
+    archived = state["archived_scopes"]
     with db.read_strict() as conn:
-        scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
-        params = _params(scope, reference_time)
+        scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
+                              paths=db.runtime)["scope"]
+        params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(archived)))
 
         def rows(where, order=_LATEST):
-            return [dict(row) for row in conn.execute(
-                f"SELECT {_FIELDS} {_CURRENT} WHERE {_ACTIVE} AND {where} ORDER BY {order}", params)]
+            return [dict(row, scope_archived=row["scope"] in archived) for row in conn.execute(
+                f"SELECT {_FIELDS} {_CURRENT} WHERE {_ACTIVE} AND {_VISIBLE} AND {where} ORDER BY {order}", params)]
 
         selected = "(:scope IS NULL OR m.scope=:scope)"
         pins = rows("m.pinned=1 AND (:scope IS NULL OR m.scope IN (:scope,'global'))",
@@ -115,7 +119,7 @@ def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, works
         summary = {}
         for name, slot in conn.execute(f"""
                 SELECT DISTINCT m.scope,m.slot {_CURRENT}
-                WHERE {_ACTIVE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
+                WHERE {_ACTIVE} AND {_VISIBLE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
             summary.setdefault(name, []).append(slot)
         card = conn.execute(f"SELECT m.visibility {_CURRENT} WHERE {_ACTIVE} AND {_CARD} "
                             f"ORDER BY {_LATEST} LIMIT 1", params).fetchone()
@@ -137,8 +141,16 @@ def _clip(text, limit):
     return text[:limit]
 
 
+def _revision(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def _changed():
+    raise HubError("VERSION_CONFLICT", "材料、范围或授权已变，请刷新预览并重新选择")
+
+
 def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
-              group=None, group_by_scope=False):
+              group=None, group_by_scope=False, archived_scopes=()):
     # 计数与正文使用同一读快照、同一筛选范围。私有条目仅作计数，不读取其正文。
     query = f"{_CURRENT} WHERE {_ACTIVE} AND ({where})"
     private = conn.execute(f"SELECT count(*) {query} AND m.visibility<>'shareable'", params).fetchone()[0]
@@ -146,12 +158,15 @@ def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_c
         # 即使只计字段名，每条也至少占用这些字符。多取一条判断截断，避免加载整个库的正文。
         limit = max_chars // sum(map(len, _TRACE)) + 1
     rows, rejected = filter_outbound_rows(conn.execute(f"""
-        SELECT {_FIELDS} {query} AND m.visibility='shareable' ORDER BY {order} LIMIT :limit
+        SELECT {_FIELDS},m.meta_updated_at,m.meta_device {query}
+        AND m.visibility='shareable' ORDER BY {order} LIMIT :limit
     """, dict(params, limit=limit)))
-    items, counts = [], Counter()
+    items, counts, sources = [], Counter(), []
     markdown, section, truncated = heading, None, False
     for row in rows:
         hits = Counter()
+        if row["scope"] in archived_scopes:
+            row["scope_archived"] = True
         if group_by_scope:
             row["scope_key"] = hashlib.sha256(row["scope"].encode()).hexdigest()
         for field in ("title", "body", "scope", "slot", "actor"):
@@ -177,12 +192,28 @@ def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_c
                 truncated = exhausted = True
         section = key
         markdown += block + row["body"]
+        sources.append((row["mid"], row["vuid"], row.pop("meta_updated_at"), row.pop("meta_device"),
+                        row["scope"], row.get("scope_archived", False)))
         counts.update(hits)
         items.append(row)
         if exhausted:
             break
-    return dict(markdown=markdown.strip(), items=items, redactions=dict(counts),
+    return dict(markdown=markdown.strip(), items=items, redactions=dict(counts), source_revision=_revision(sources),
                 excluded_private_count=private + rejected, truncated=truncated)
+
+
+def pet_topics(root, *, scope="global"):
+    """仅给已确认目的端的桌宠调用提供有限摘要，不导出工作区、口令或设备路径。"""
+    from .db import Database
+
+    db = Database(root)
+    if not db.path.is_file() or scope != "global":
+        return []
+    with db.read_strict() as conn:
+        pack = _outbound(conn, _params(scope, None),
+                         "m.scope=:scope AND coalesce(m.slot,'') NOT GLOB 'prompt.*' "
+                         "AND m.kind IN ('fact','preference','decision')", limit=5)
+    return [dict(title=_clip(item["title"], 96), summary=_clip(item["body"], 160)) for item in pack["items"]]
 
 
 def build_user_card(db, *, reference_time=None):
@@ -193,16 +224,16 @@ def build_user_card(db, *, reference_time=None):
     return dict(pack, excluded_private=bool(pack["excluded_private_count"]))
 
 
-def _pack_scope(db, conn, scope, workspace_path):
-    state = LocalState(db.directory.parent).read_readonly()
-    name = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
+def _pack_scope(conn, state, scope, workspace_path, paths):
+    name = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=paths)["scope"]
     # 显式指定了工作区却无法解析时，不能退回全部项目。
     return line(name, "工作区作用域") if workspace_path is not None else name
 
 
 def build_portfolio_pack(db, *, scope=None, reference_time=None, workspace_path=None):
+    state = LocalState(db.directory.parent).project_snapshot()
     with db.read_strict() as conn:
-        scope = _pack_scope(db, conn, scope, workspace_path)
+        scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
         return _outbound(conn, _params(scope, reference_time), f"(:scope IS NULL OR m.scope=:scope) AND {_PORTFOLIO}",
                          heading="# 成果证据账本 / 履历素材包\n\n" + _EVIDENCE,
                          order=f"m.scope,m.slot,{_LATEST}", group_by_scope=True)
@@ -225,8 +256,9 @@ _DISTILL = """# 待提纯包
 def build_distill_pack(db, *, scope=None, limit=30, reference_time=None, workspace_path=None):
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
+    state = LocalState(db.directory.parent).project_snapshot()
     with db.read_strict() as conn:
-        scope = _pack_scope(db, conn, scope, workspace_path)
+        scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
         return _outbound(conn, _params(scope, reference_time),
                          f"(:scope IS NULL OR m.scope=:scope) AND (NOT {_CARD} OR {_CURRENT_CARD})",
                          heading=_DISTILL, limit=limit)
@@ -244,7 +276,7 @@ def _section(row):
 
 def build_context_pack(db, *, scope=None, preset="coding", include_global=None, include_user_card=None,
                        playbooks=None, include_portfolio=False, max_chars=24000, reference_time=None,
-                       workspace_path=None):
+                       workspace_path=None, _source_ids=None):
     if preset not in PRESETS:
         invalid("未知的场景预设")
     if type(max_chars) is not int or not 1 <= max_chars < 2**63:
@@ -273,17 +305,262 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
             OR (:globals AND m.scope='global') OR m.scope IN (SELECT value FROM json_each(:books))
         ) AND (:portfolio OR NOT {_PORTFOLIO})
           AND (NOT :cold OR m.pinned=1 OR m.kind<>'handoff'))"""
+    if _source_ids is not None:
+        # 仅供服务内部重验已冻结的选材，仍走当前范围、版本和共享权限。
+        params["source_ids"] = json.dumps(_source_ids)
+        where = f"({where}) AND m.mid IN (SELECT value FROM json_each(:source_ids))"
     order = f"""m.pinned DESC, {_PORTFOLIO}, (:quick AND m.kind='handoff') DESC,
                 {_CARD} DESC, (m.kind='handoff'), {_LATEST}"""
     titles = dict(coding="写代码", cold_review="独立冷审", quick_handoff="快速交接 & 接力棒")
     heading = "# " + titles[preset]
+    if preset == "quick_handoff":
+        heading += "\n\n仅用户确认的事项为必做，助手的可选建议不因转述成为未完成任务。"
     if include_portfolio:
         heading += "\n\n" + _EVIDENCE
+    state = LocalState(db.directory.parent).project_snapshot()
+    archived = state["archived_scopes"]
+    params["archived_scopes"] = json.dumps(list(archived))
     with db.read_strict() as conn:
-        params["scope"] = _pack_scope(db, conn, scope, workspace_path)
-        pack = _outbound(conn, params, where, heading=heading[:max_chars], group=_section,
-                         order=order, max_chars=max_chars)
+        params["scope"] = _pack_scope(conn, state, scope, workspace_path, db.runtime)
+        pack = _outbound(conn, params, f"{_VISIBLE} AND ({where})", heading=heading[:max_chars],
+                         group=_section, order=order, max_chars=max_chars, archived_scopes=archived)
     return dict(pack, preset=preset)
+
+
+_BRIEFS = {"personal": "个人基础", "recent": "最近在做什么", "project": "项目变化"}
+
+
+def _brief_entry(row, purpose):
+    if purpose == "personal":
+        return row["body"]
+    title = _clip(row["title"], 55)
+    heading = f"{row['created_at'][:10]} · {title}"
+    if purpose == "recent":
+        return heading + "\n" + _clip(" ".join(row["body"].split()), 120)
+    summary, evidence, pending = [], [], []
+    for part in row["body"].splitlines():
+        match = re.match(r"^[\s#*-]*(依据|证据|来源|验证结果|待决|未决|待确认|待核实)(?:问题|项)?[：:]\s*(.+)", part)
+        if not match:
+            summary.append(part)
+        elif match[1] in ("依据", "证据", "来源", "验证结果"):
+            evidence.append(match[2])
+        else:
+            pending.append(match[2])
+    return (heading + "\n" + _clip(" ".join(summary).strip(), 180)
+            + "\n依据：" + _clip("；".join(evidence) or "记录中未单列", 90)
+            + "\n待决：" + _clip("；".join(pending) or "记录中未注明", 90))
+
+
+def web_brief(db, *, purpose, recipient, scope="global", expected=None, confirm=False):
+    """每个接收方、用途及精确范围独立编号。只保存已确认送达的引用，撤回后保留空号。"""
+    from .platforms import validate_platform_id
+
+    recipient = validate_platform_id(recipient)
+    scope = line(scope, "scope")
+    if (not isinstance(purpose, str) or purpose not in _BRIEFS
+            or purpose == "personal" and scope != "global"
+            or purpose == "project" and (scope == "global" or scope.startswith("domain:"))
+            or type(confirm) is not bool or confirm and not expected):
+        invalid("请选择简报用途、接收平台与对应范围，确认时须提供当前预览")
+    local = LocalState(db.directory.parent)
+    state = local.read_readonly()
+    key = _revision([recipient, purpose, scope])
+    saved = state["web_briefs"]
+    prior = saved.get(key, []) if isinstance(saved, dict) else None
+    if (not isinstance(prior, list) or not all(isinstance(r, list) and len(r) == 2 and is_uuid4(r[0])
+            and (r[1] is None or is_uuid4(r[1])) for r in prior) or len(dict(prior)) != len(prior)):
+        raise HubError("INVALID_STATE", "简报确认记录异常，已保留原文件")
+    versions = dict(prior)
+    numbers = {mid: i for i, mid in enumerate(versions, 1)}
+    where = _CURRENT_CARD if purpose == "personal" else (
+        f"m.scope=:scope AND NOT {_CARD} AND coalesce(m.slot,'') NOT GLOB 'prompt.*'")
+    if state["project_prefs"].get(scope, {}).get("archived_at"):
+        where = "0"
+    params = _params(scope, None)
+    params.update(known=json.dumps(list(versions)), sent=json.dumps([v for v in versions.values() if v]))
+    with db.read_strict() as conn:
+        # 已提供的条目退出本次长度预算不代表撤回。只用当前身份和权限判断是否仍然有效。
+        active = {r[0] for r in conn.execute(f"""SELECT m.mid {_CURRENT}
+            WHERE {_ACTIVE} AND ({where}) AND m.visibility='shareable'
+            AND m.mid IN (SELECT value FROM json_each(:known))""", params)}
+        if purpose == "recent":
+            # 先界定最近的简版，确认后不能把更久远的旧记录当成近况继续翻出。
+            order = ("substr(v.created_at,1,10) DESC,m.pinned DESC,(m.kind IN ('handoff','decision','pitfall')) DESC,"
+                     f"v.importance DESC,{_LATEST}")
+            pack = _outbound(conn, params, where, order=order, limit=6)
+        else:
+            pack = _outbound(conn, params, f"({where}) AND v.vuid NOT IN (SELECT value FROM json_each(:sent))",
+                             limit=6)
+    blocks = []
+    budget = 950 if recipient == "gemini" else 1900
+    for mid, version in versions.items():
+        if version and mid not in active:
+            blocks.append(f"撤回第 {numbers[mid]} 条，此前内容不再适用。")
+            versions[mid] = None
+            if len(blocks) == 6:
+                break
+    for row in pack["items"]:
+        mid = row["mid"]
+        if purpose == "recent" and versions.get(mid) == row["vuid"]:
+            continue
+        number = numbers.get(mid, len(versions) + 1)
+        label = "更正" if mid in versions else ""
+        block = f"{label}第 {number} 条 · " + _brief_entry(row, purpose)
+        if len(blocks) == 6 or sum(map(len, blocks)) + len(block) > budget:
+            break
+        blocks.append(block)
+        versions[mid] = row["vuid"]
+    heading = _BRIEFS[purpose] + (f" · 范围 {key[:10]}" if purpose != "personal" else "")
+    text = "\n\n".join([heading, *blocks]) if blocks else ""
+    revision = _revision([key, prior, pack["source_revision"], text])
+    if expected is not None and revision != expected:
+        _changed()
+    if confirm:
+        if not blocks:
+            invalid("当前没有可确认的变化")
+
+        def advance(records):
+            if records.get(key, []) != prior:
+                _changed()
+            records[key] = [[mid, vuid] for mid, vuid in versions.items()]
+            return records
+
+        local.edit_web_briefs(advance)
+        return dict(confirmed=True)
+    return dict(markdown=text, revision=revision, count=len(blocks), incremental=bool(prior))
+
+
+def attachment_revision(row):
+    # SQLite 行号可能复用，目录重扫后不能单凭 id 选中另一份材料。
+    return _revision([row[k] for k in ("source_id", "id", "path", "mtime_ns", "file_size", "title", "summary")])
+
+
+def _attachment(db, ref, *, local=False):
+    from .catalog import Catalog
+
+    if (not isinstance(ref, dict) or ref.keys() != {"source_id", "id", "revision"}
+            or type(ref["id"]) is not int or not 0 < ref["id"] < 2**63):
+        invalid("附件须来自当前资料检索结果")
+    catalog = Catalog(db.runtime)
+    with catalog.read_strict() as conn:
+        row = conn and conn.execute("""
+            SELECT i.*,m.mtime_ns,m.file_size FROM catalog_item i JOIN catalog_meta m USING(source_id,path)
+            WHERE i.id=?""", (ref["id"],)).fetchone()
+    if not row or row["source_id"] != ref["source_id"] or attachment_revision(row) != ref["revision"]:
+        _changed()
+    source = next((s for s in catalog.list_sources()["sources"] if s["id"] == row["source_id"]), None)
+    if not source:
+        _changed()
+    if not source.get("api_url"):
+        try:
+            path = catalog.resolve_open_target(ref["id"])
+            info = path.stat()
+        except (HubError, OSError):
+            _changed()
+        if path != Path(row["path"]) or (info.st_mtime_ns, info.st_size) != (row["mtime_ns"], row["file_size"]):
+            _changed()
+    elif local or source["api_url"] != row["path"]:
+        _changed()
+    if local:
+        return redact_outbound_text(row["title"])[0], str(path)
+    return "- " + row["title"] + "\n  " + " ".join(row["summary"].split())[:120]
+
+
+def _prompt(db, purpose, recipient, params, custom, desktop):
+    scope = line(params.get("scope", "global"), "scope")
+    state = LocalState(db.directory.parent).project_snapshot()
+    if scope in state["archived_scopes"]:
+        _changed()
+    if purpose in ("read_file", "path"):
+        if recipient != "local" or params.keys() - {"attachment", "scope"}:
+            invalid("本机资料须先明确选择")
+        title, path = _attachment(db, params.get("attachment"), local=True)
+        if purpose == "path":
+            return path, []
+        return f"请读取这份本机资料并提炼关键结论，核实后再写入项目 {scope}。\n{title}\n路径：{path}", []
+    if params.keys() - {"scope", "mid", "vuid", "custom_id", "directory"}:
+        invalid("口令仅接受来源引用")
+    revisions, values = [], {"日期": date.today().isoformat(), "项目": scope}
+    with db.read_strict() as conn:
+        def select(where, limit=1):
+            pack = _outbound(conn, query, where, limit=limit)
+            revisions.append(pack["source_revision"])
+            return pack["items"]
+
+        query = _params(scope, None)
+        if purpose == "prompt" and "custom_id" in params:
+            if "mid" in params or "vuid" in params:
+                invalid("口令来源冲突")
+            template = next((p["template"] for p in custom() if p["id"] == params["custom_id"]), None)
+            if template is None:
+                _changed()
+        else:
+            query.update(mid=line(params.get("mid"), "mid"), vuid=line(params.get("vuid"), "vuid"))
+            where = "m.mid=:mid AND v.vuid=:vuid AND "
+            where += ("m.scope='global' AND m.slot GLOB 'prompt.*'" if purpose == "prompt"
+                      else f"m.scope=:scope AND (NOT {_CARD} OR {_CURRENT_CARD})")
+            rows = select(where)
+            if not rows:
+                _changed()
+            item = rows[0]
+            if purpose == "update":
+                return (f"请结合最新情况检查并修订忆桥记忆（mid={item['mid']}，vuid={item['vuid']}）。"
+                        f"\n标题：{item['title']}\n正文：\n{item['body']}"), revisions
+            template = item["body"]
+        if "{记忆摘要}" in template:
+            rows = select(f"m.scope=:scope AND (NOT {_CARD} OR {_CURRENT_CARD})", 15)
+            values["记忆摘要"] = "\n".join("- " + r["title"] for r in rows) or "（当前暂无可共享记录）"
+        if "{画像摘要}" in template:
+            rows = select(_CURRENT_CARD)
+            values["画像摘要"] = rows[0]["body"] if rows else "（暂无可共享的个人说明书）"
+    if recipient == "web" and ("{目录}" in template or "{桌面清单}" in template):
+        invalid("此口令包含本机资料，请选择本机用途")
+    if "{目录}" in template:
+        paths = state["paths_by_scope"].get(scope, ())
+        directory = params.get("directory")
+        if paths or directory:
+            if directory not in paths or not normalize_workspace_path(directory, paths=db.runtime):
+                _changed()
+        values["目录"] = directory or "当前工作区目录"
+    if "{桌面清单}" in template:
+        scan = desktop()
+        values["桌面清单"] = "\n".join([scan["desktop_dir"], *(Path(i["src_path"]).name for i in scan["items"])])
+    # 单次展开，不能把用户资料里的占位符再当成指令。
+    text = re.sub(r"\{([^{}]+)\}", lambda m: values.get(m[1], m[0]), redact_outbound_text(template)[0])
+    return text, revisions
+
+
+def prepare_outbound(db, request, *, custom=None, desktop=None):
+    """预览和复制按同样的引用取材。复制只接收预览摘要，不接收浏览器缓存的材料正文。"""
+    params = dict(request)
+    expected = params.pop("expected", None)
+    purpose, recipient = params.pop("purpose", None), params.pop("recipient", None)
+    if purpose in ("prompt", "read_file", "path", "update") and recipient in ("web", "local"):
+        text, sources = _prompt(db, purpose, recipient, params, custom, desktop)
+        if recipient == "web":
+            text = redact_outbound_text(text)[0]
+        revision = _revision([purpose, recipient, params, sources, text])
+        if expected is not None and expected != revision:
+            _changed()
+        return dict(markdown=text, revision=revision)
+    if purpose != "context" or recipient != "web":
+        invalid("未知的交付用途或接收方")
+    refs, task = params.pop("attachments", []), params.pop("task", "")
+    if (not isinstance(refs, list) or not isinstance(task, str) or len(task) > 500
+            or params.keys() - {"scope", "preset", "include_global", "include_user_card", "playbooks", "include_portfolio"}):
+        invalid("上下文材料参数无效")
+    additions = []
+    if refs:
+        additions.append("## 参考资料\n" + "\n".join(_attachment(db, ref) for ref in refs))
+    if task.strip():
+        additions.append("## 本次请你帮我做的事\n" + task.strip())
+    pack = build_context_pack(db, **params)
+    markdown, counts = redact_outbound_text("\n\n".join([pack["markdown"], *additions]))
+    revision = _revision([purpose, recipient, params, refs, pack["source_revision"], markdown])
+    if expected is not None and expected != revision:
+        _changed()
+    return dict(pack, markdown=markdown, revision=revision,
+                redactions=dict(Counter(pack["redactions"]) + Counter(counts)))
 
 
 def _exists_plain(path, mode):
@@ -304,7 +581,7 @@ def _directory(raw):
     return Path(os.path.normpath(_strip_prefix(raw)))
 
 
-def _git_pointer(path, prefix=""):
+def _git_pointer(path, ceiling, prefix=""):
     if path.stat().st_size > 32768:
         invalid("Git 指针文件过长")
     try:
@@ -314,7 +591,10 @@ def _git_pointer(path, prefix=""):
     if not value.startswith(prefix):
         invalid("Git 指针文件无效")
     target = line(value[len(prefix):], "Git 目录", 32768)
-    return _directory(path.parent / target)
+    raw = path.parent / target
+    if ceiling and not Path(os.path.normpath(raw)).is_relative_to(ceiling):
+        invalid("Git 指针超出隔离目录")
+    return _directory(raw)
 
 
 def _git(repo, *args):
@@ -330,9 +610,7 @@ def _git(repo, *args):
     return result.stdout
 
 
-def _git_exclude(target, path, hub_root):
-    # 嵌套的独立数据根也是隔离边界，不能误写外层 MemHub 开发仓库。
-    ceiling = hub_root if hub_root != ROOT and target.is_relative_to(hub_root) else None
+def _git_exclude(target, path, ceiling):
     folder = path.parent
     for repo in (folder, target, *target.parents):
         marker = repo / ".git"
@@ -348,11 +626,9 @@ def _git_exclude(target, path, hub_root):
             git_dir = _directory(marker)
         else:
             _exists_plain(marker, stat.S_ISREG)
-            git_dir = _git_pointer(marker, "gitdir: ")
+            git_dir = _git_pointer(marker, ceiling, "gitdir: ")
         pointer = git_dir / "commondir"
-        common = _git_pointer(pointer) if _exists_plain(pointer, stat.S_ISREG) else git_dir
-        if ceiling and not common.is_relative_to(ceiling):
-            invalid("Git 公共目录超出独立数据根")
+        common = _git_pointer(pointer, ceiling) if _exists_plain(pointer, stat.S_ISREG) else git_dir
         info = common / "info"
         exclude = info / "exclude"
         _exists_plain(info, stat.S_ISDIR)
@@ -398,11 +674,16 @@ def _update_exclude(path, rule):
 
 def airdrop_active_brief(db, target_dir, *, scope=None, preset="quick_handoff", include_global=False,
                          include_user_card=False, playbooks=None, include_portfolio=False, reference_time=None,
-                         workspace_path=None):
-    target = _directory(target_dir)
+                         workspace_path=None, preview=None):
+    root = db.directory.parent
+    paths = db.runtime
+    target = _directory(paths.external(target_dir))
+    if (overlaps(target, paths.install_root)
+            or any(target.is_relative_to(root / part) for part in ("data", "views", "integrations"))
+            or not paths.isolated and overlaps(target, root)):
+        invalid("不能向程序或用户资料目录空投简报")
     if target.drive.upper() == "G:":
         invalid("禁止向流式盘空投")
-    root = db.directory.parent
     cloud_dir = LocalState(root).read_readonly()["cloud_dir"]
     if cloud_dir:
         cloud = Path(os.path.normpath(_strip_prefix(cloud_dir)))
@@ -414,19 +695,28 @@ def airdrop_active_brief(db, target_dir, *, scope=None, preset="quick_handoff", 
     path = folder / "ACTIVE_BRIEF.md"
     _exists_plain(folder, stat.S_ISDIR)
     _exists_plain(path, stat.S_ISREG)
-    repo, exclude, rule = _git_exclude(target, path, root)
+    ceiling = paths.ceiling(target)
+    repo, exclude, rule = _git_exclude(target, path, ceiling)
 
     def recheck():
         _directory(folder)
         _exists_plain(path, stat.S_ISREG)
         # 重新检查索引与 HEAD，同时拒绝并发切换仓库或公共目录。
-        if _git_exclude(target, path, root) != (repo, exclude, rule):
+        if _git_exclude(target, path, ceiling) != (repo, exclude, rule):
             invalid("Git 归属已变化，拒绝写入简报")
 
-    pack = build_context_pack(db, scope=scope, preset=preset, include_global=include_global,
-                              include_user_card=include_user_card, playbooks=playbooks,
-                              include_portfolio=include_portfolio, reference_time=reference_time,
-                              workspace_path=workspace_path)
+    def material():
+        if preview is not None:
+            if (not isinstance(preview, dict) or preview.get("purpose") != "context"
+                    or not isinstance(preview.get("expected"), str)):
+                invalid("空投需要已核对的上下文预览")
+            return prepare_outbound(db, preview)
+        return build_context_pack(db, scope=scope, preset=preset, include_global=include_global,
+                                  include_user_card=include_user_card, playbooks=playbooks,
+                                  include_portfolio=include_portfolio, reference_time=reference_time,
+                                  workspace_path=workspace_path)
+
+    pack = material()
     folder.mkdir(exist_ok=True)
     _directory(folder)
     updated = False
@@ -441,6 +731,9 @@ def airdrop_active_brief(db, target_dir, *, scope=None, preset="quick_handoff", 
         with stream:
             stream.write((pack["markdown"] + "\n").encode("utf-8"))
         recheck()
+        current = material()
+        if current["source_revision"] != pack["source_revision"] or current["markdown"] != pack["markdown"]:
+            _changed()
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)

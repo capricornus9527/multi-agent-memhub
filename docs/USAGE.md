@@ -2,31 +2,35 @@
 
 ## 接入前
 
+先阅读 [V1 安装与迁出指南](V1-GUIDE.md)。下文数据路径相对用户根。
+
 在项目根目录用 PowerShell 设置本页示例所用的解释器。
 
 ```powershell
-$py = 'e:\codex\多智能体记忆协同\.venv\Scripts\python.exe'
+$py = '.\.venv\Scripts\python.exe'
+& $py -B -u -X utf8 hub.py preflight --json
+# 确认 empty 或 ready 后继续
 & $py -B -u -X utf8 hub.py init
 & $py -B -u -X utf8 hub.py doctor --json
 & $py -B -u -X utf8 hub.py config generate
 ```
 
-`init` 可重复执行。命令默认以 `hub.py` 所在目录为根，可在子命令前加 `--root <项目内目录>`。无选项的 `config generate` 固定按原始定义生成 [antigravity.json](../integrations/antigravity.json) 和 [codex.toml](../integrations/codex.toml)，忽略平台偏好。此时 `--root` 仅改变导出位置，生成的命令仍指向默认库。**隔离实例请使用管理台或指定平台导出**，片段会显式带上数据根目录。
+`init` 可重复执行。默认使用系统用户的本地应用数据目录下的 MemHub，`--root <用户目录绝对路径>` 放在子命令前。程序与用户根不能互相包含。`config generate` 生成两个内置接入片段，`--all` 使用登记的偏好，均携带实际用户根。
 
-**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** v3 没有架构守卫，继续写入会触发 SQL 错误。运行 `init` 时，v1/v2 会先升至 v3，再通过 SQLite 热备生成 `data/hub.sqlite3.v3.bak` 后升级到 v4。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的 MemHub MCP。
+**首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** v3 没有架构守卫，继续写入会触发 SQL 错误。V1 在迁移暂存副本逐级升级并核验恢复点。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的忆桥 MCP。
 
-自 v4 起，常驻进程检测到架构版本不匹配时会拒绝写入并返回 `SCHEMA_MISMATCH`。遇到此提示，请核对客户端版本并重启对应的 MemHub MCP 进程。
+自 v4 起，常驻进程检测到架构版本不匹配时会拒绝写入并返回 `SCHEMA_MISMATCH`。遇到此提示，请核对客户端版本并重启对应的忆桥 MCP 进程。
 
 ### 平台接入
 
-在「平台接入」中选择 Antigravity、Codex 或预留的 DSH、WorkBuddy，也可以新增平台。切换 MCP JSON、MCP TOML 或通用 CLI 预览，复制到对应客户端或导出到项目内 `integrations/`。CLI 示例只启用检索，写命令默认注释。导出会替换同名片段，不修改客户端全局配置。展开「协作规则模板」可一键复制该平台的查阅、续写和隐私约定，按需粘贴到客户端规则中。
+新接入默认服务键为 `capricornus_memobridge`。旧服务先核对来源再切换，第三方同名段保持原样。在「平台接入」中可直接使用内置的 Antigravity、Codex 模板，或自由新增任意自定义 AI 平台（支持 MCP JSON、MCP TOML 或通用 CLI 预览）。复制配置到对应客户端，或导出到程序内 `integrations/generated/`。同名内容不同会停下供核对，绝不修改客户端全局配置。展开「协作规则模板」可一键复制通用的查阅、续写和隐私约定，按需粘贴到客户端规则中。
 
 ```powershell
-& $py -B -u -X utf8 hub.py config generate --platform codex --platform dsh
+& $py -B -u -X utf8 hub.py config generate --platform codex
 & $py -B -u -X utf8 hub.py config generate --all
 ```
 
-`--platform` 可重复，与 `--all` 互斥。两者都使用当前平台设置。展开「调整平台设置」可保存偏好、恢复预置平台或删除自定义平台。仅差异和自定义项写入 `integrations/platforms.json`，重置或删除不会清理已导出文件。
+`--platform` 可重复，与 `--all` 互斥。两者都使用当前平台设置。展开「调整平台设置」可保存偏好、恢复预置平台或删除自定义平台。仅差异和自定义项写入用户根 `integrations/platforms.json`，重置或删除不会清理已导出文件。
 
 `hub.py mcp --agent <name>` 设置该服务进程的默认操作者，缺省为 `user`。生成的两个片段分别附带 `--agent antigravity` 和 `--agent codex`。写工具显式提供的 `actor` 优先，Markdown 人工导入仍记为 `human`。这个名字只标记来源，不提供身份认证。跨进程重试若默认身份不同，须显式沿用首次写入的 `actor`。
 
@@ -99,7 +103,7 @@ Context Pack、个人说明书、履历素材包、待提纯包和空投简报�
 
 ## 本地资料总目录与桌面收件口
 
-Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，切到「本地资料目录」后可独立查资料。核心库 `data/hub.sqlite3` 与本机目录库 `data/catalog.sqlite3` 物理分开。白名单仅保存在 `data/local_state.json` 的 `catalog_sources` 中。索引、来源配置和桌面移动日志均不进入云盘快照，换机需重新授权来源并扫描。`memory_recall` 不返回目录条目或相关提示，MCP 仍为 7 个工具。
+Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，切到「本地资料目录」后可独立查资料。核心库 `data/hub.sqlite3` 与本机目录库 `data/catalog.sqlite3` 物理分开。白名单仅保存在 `data/local_state.json` 的 `catalog_sources` 中。索引、来源配置和桌面移动日志均不进入云盘快照，换机需重新授权来源并扫描。`memory_recall` 不返回目录条目或相关提示，不额外注册目录类 MCP 工具。
 
 ### 管理白名单与检索
 
@@ -164,7 +168,9 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 移动和撤销始终使用服务端锁定的桌面。批次请求成功时仍需检查 `data.failed` 与 `data.items` 中每一项的 `status` 和 `error`。已成功的文件不会因后续项目失败而回滚。
 
-## MCP 7 个工具
+## MCP 工具
+
+默认可写连接含 8 个记忆和 2 个圆桌工具。获准接力的主聊可额外使用 `memory_relay`。只读连接只保留 recall、meta、timeline 和 roundtable_read。专用 Work 连接只有 `work_read` 与 `work_post`。
 
 每次调用都返回一个 `TextContent`，其 `text` 可直接解析为 JSON。参数错误、未知工具及业务失败统一标记 `is_error=true`，例如 `{"error":{"code":"VERSION_CONFLICT","message":"当前 vid 为 2，请先重读"}}`。连接使用官方 SDK 的 stdio 协商。启动时限量处理 16 条待同步记忆，后续写入自动同步对应记忆。人工编辑完成后显式调用同步。
 
@@ -179,6 +185,10 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 | `memory_recall` | 作用域 | `query, include_global, kinds, tags, include_superseded, limit, token_budget, budget_mode`。返回 `items` 和预算统计 |
 | `memory_timeline` | `mid` 与作用域二选一 | `kind` 仅配合作用域，`limit` 默认 50，范围 1..1000。按 vid 降序返回 `items`，保留过期和被替代版本 |
 | `memory_sync_md` | 无 | `check=false` 默认应用，同步单条传 `mid`，仅处理待发布队列传 `limit`，未指定时全量检查视图 |
+
+| `memory_archive` | `mid, archived` 及当前版本 | 软归档或恢复，可带理由和请求号 |
+| `roundtable_read` | `action` | 主聊列出或查看会议。参会只取当前修订 |
+| `roundtable_act` | `action, request_id` | 建会、发言、准备收尾、保存计划和定案。发言要带任务、代次、尝试和提示修订。非空计划的后续操作需当前认领令牌 |
 
 ### 作用域对齐
 
@@ -209,7 +219,7 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 & $py -B -u -X utf8 hub.py web --app
 ```
 
-第一条命令在指定根目录生成 **MemHub 管理台.lnk**，可用 `--name` 自定名称。双击快捷方式与第二条命令效果相同，自动初始化数据库并优先使用 Edge 或 Chrome 独立窗口，找不到时回退到默认浏览器。最后一个窗口关闭后默认等待 3 秒，刷新重连可继续使用。启动后 30 秒未连接会自动退出，正在执行的写入会先完成。
+第一条命令在指定根目录生成 **MemoBridge 管理台.lnk**，可用 `--name` 自定名称。双击快捷方式与第二条命令效果相同，自动初始化数据库并优先使用 Edge 或 Chrome 独立窗口，找不到时回退到默认浏览器。最后一个窗口关闭后默认等待 3 秒，刷新重连可继续使用。启动后 30 秒未连接会自动退出，正在执行的写入会先完成。
 
 普通 `web` 需先执行 `init`，手动打开终端显示的地址。加 `--open` 可自动打开默认浏览器。两者均按 Ctrl+C 停止。服务只监听 `127.0.0.1`，启动地址可换取本机整个库的管理会话，请勿转发。作用域筛选影响浏览和打包范围，不提供访问隔离。
 
@@ -243,7 +253,7 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 ## 全局规则与 Skill 治理（Wave 5 阶段 1）
 
-入口为 `hub.py [--root ROOT] prompts <子命令> [--json]`。整组命令不打开 `hub.sqlite3`，也不写宿主目录。未配置宿主时功能关闭。只配置一个宿主时可清点、检查篇幅和冷备，至少两个宿主才比较共享内容。将下列示例替换为**实际全局配置目录**，不要选择项目仓库。
+入口为 `hub.py [--root ROOT] prompts <子命令> [--json]`。只读检查不依赖主库，不写宿主目录。未配置宿主时功能关闭。只配置一个宿主时可清点、检查篇幅和冷备，至少两个宿主才比较共享内容。将下列示例替换为**实际全局配置目录**，不要选择项目仓库。
 
 ```powershell
 & $py -B -u -X utf8 hub.py prompts set-root --host antigravity --path 'D:\AI\Antigravity配置'
@@ -276,20 +286,20 @@ Wave 4 的入口在「记忆浏览」顶栏。默认打开「核心记忆」，�
 
 ```powershell
 # 源机，替换为实际目录
-& $py -B -u -X utf8 hub.py cloud config --cloud-dir 'G:\我的云端硬盘\MemHub'
+& $py -B -u -X utf8 hub.py cloud config --cloud-dir 'G:\我的云端硬盘\MemoBridge'
 & $py -B -u -X utf8 hub.py cloud push
 & $py -B -u -X utf8 hub.py cloud status --json
 
 # 新机，先完成本机 init，等云盘同步后再拉取
-& $py -B -u -X utf8 hub.py cloud reconfig --cloud-dir 'G:\我的云端硬盘\MemHub'
+& $py -B -u -X utf8 hub.py cloud reconfig --cloud-dir 'G:\我的云端硬盘\MemoBridge'
 & $py -B -u -X utf8 hub.py cloud pull
 & $py -B -u -X utf8 hub.py verify
 ```
 
 - `reconfig` 保留本机独立设备标识，在项目内重新生成接入片段并列出可拉取快照。若拉取改变了平台设置，再执行 `config generate --all` 更新片段。全局客户端配置保持原样。
 - 推送只追加不可变快照。**已写入本地云盘目录，待 Google Drive 同步**。卡片上的天数按本机上次成功写入计算，无法证明云端已上传。`status` 仅读头指针和伴随清单等轻量信息，不下载 ZIP。中断后再次 `push` 可续完，期间的新改动仍待下一次推送。
-- `pull` 默认取另一台设备的最新头指针，可用 `cloud pull --snapshot-id <快照ID>` 指定快照。遇到 `CLOUD_SYNCING` 请等待云盘同步完成。云盘根目录直接子项、`snapshots/` 和 `heads/` 中的 `* (1).*` 冲突副本需先处理，`portable/` 不参与该检查。拉取前本机未备份改动会先生成检查点，原库热备保存在 `data/backups/hub.sqlite3.pre_pull.bak`。
-- 合并以远端为底，按 `vuid` 接入本地版本。可变元数据按更新时间和设备标识决胜，详见 `data/backups/merge_log.*.json`。同 ID 的平台配置冲突保留远端，两份内容另存于 `platforms.conflict.*.json`。拉取后重新读取本库的 `vid`，CLI 续写可再传 `--expected-vuid`。
+- `pull` 按谱系排除已合入和被覆盖的分支，多条独立分支需逐一选择，可用 `cloud pull --snapshot-id <快照ID>` 指定快照。遇到 `CLOUD_SYNCING` 请等待云盘同步完成。云盘根目录直接子项、`snapshots/` 和 `heads/` 中的 `* (1).*` 冲突副本需先处理，`portable/` 不参与该检查。拉取前本机未备份改动会先生成检查点，原库热备保存在 `data/backups/hub.sqlite3.pre_pull.bak`。
+- 合并以远端为底，按 `vuid` 接入本地版本。可见性取较严限制，其他元数据按更新时间和设备标识处理，详见 `data/backups/merge_log.*.json`。同 ID 的平台配置冲突保留远端，两份内容另存于 `platforms.conflict.*.json`。拉取后重新读取本库的 `vid`，CLI 续写可再传 `--expected-vuid`。
 
 ### 裁决与自动备份
 

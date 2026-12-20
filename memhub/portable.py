@@ -16,11 +16,11 @@ import _winapi
 
 from .catalog import open_file, plain_directory, plain_file, verified_info
 from .cloud import _copy_new, _hash_file, _publish_json
-from .config import ROOT, project_path
+from .config import overlaps, runtime
 from .context_pack import _CREDENTIAL, _KEY, _PRIVATE, redact_outbound_text
 from .models import HubError, compact, invalid, is_uuid4, now
-from .prompts import (HOST_LAYOUTS, MAX_FILE_BYTES, _ignored, _local_state, _overlap, _pinned_dir,
-                      _read_bytes, is_reparse_or_link, resolve_host_root_dir)
+from .prompts import (HOST_LAYOUTS, MAX_FILE_BYTES, _ignored, _local_state, _pinned_dir,
+                      _read_bytes, is_reparse_or_link, resolve_host_layout, resolve_host_root_dir)
 
 PORTABLE_SCHEMA_VERSION = 1
 MAX_TOTAL_BYTES = 64 * 1024**2
@@ -79,7 +79,8 @@ def _config(root, layouts):
         raise HubError("INVALID_STATE", "本机设备标识无效")
     cloud = resolve_host_root_dir(state["cloud_dir"], hub_root=root)
     directory = cloud / "portable"
-    if is_reparse_or_link(directory) or any(_overlap(directory, path) for path in hosts.values()):
+    if (is_reparse_or_link(directory) or overlaps(cloud, root.install_root)
+            or any(overlaps(directory, path) for path in hosts.values())):
         invalid("冷备目录不能重定向或与宿主目录重叠")
     if directory.exists():
         plain_directory(directory)
@@ -92,11 +93,11 @@ def _excluded(name):
 
 def _member_parts(name, layouts):
     parts = name.split("/")
-    if (not 2 <= len(parts) <= 64 or parts[0] not in layouts or any(
+    if (not 2 <= len(parts) <= 64 or any(
             not part or len(part) > 255 or _excluded(part) or part.endswith((".", " ")) or Path(part).is_reserved()
             or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)):
         invalid("冷备文件路径或宿主标识无效")
-    layout = layouts[parts[0]]
+    layout = resolve_host_layout(parts[0], layouts=layouts)
     rel = Path(*parts[1:])
     extra = layout.extra_host_rules_glob
     if not (rel == Path(layout.rules_file)
@@ -160,7 +161,8 @@ def _collect(hosts, layouts):
     total = 0
     seen = set()
     for host, base in sorted(hosts.items()):
-        for path in _sources(base, layouts[host], skipped):
+        layout = resolve_host_layout(host, layouts=layouts)
+        for path in _sources(base, layout, skipped):
             name = f"{host}/{path.relative_to(base).as_posix()}"
             _member_parts(name, layouts)
             if name.casefold() in seen:
@@ -188,7 +190,7 @@ def _collect(hosts, layouts):
 
 
 def collect_portable_plan(root, *, layouts=HOST_LAYOUTS):
-    _, hosts = _hosts(project_path(root), layouts)
+    _, hosts = _hosts(runtime(root), layouts)
     return _collect(hosts, layouts)[0]
 
 
@@ -246,7 +248,7 @@ def _bundles(directory):
 
 
 def list_portable_bundles(root, *, layouts=HOST_LAYOUTS):
-    _, _, directory = _config(project_path(root), layouts)
+    _, _, directory = _config(runtime(root), layouts)
     return dict(bundles=_bundles(directory))
 
 
@@ -262,14 +264,12 @@ def _pin(path):
         _winapi.CloseHandle(handle)
 
 
-def _temp_base(root, directory, hosts):
-    parts = root.relative_to(ROOT).parts
+def _temp_base(paths, directory, hosts):
     protected = (directory.parent, *hosts.values())
-    if parts and parts[0].startswith(".test-"):
-        # 隔离根本身包含模拟云盘和宿主，临时目录与它们同级。
-        if any(root.is_relative_to(path) for path in protected):
+    if paths.isolated:
+        if any(paths.sandbox.is_relative_to(path) for path in protected):
             invalid("隔离临时区不能位于云盘或宿主目录内")
-        return plain_directory(root)
+        return plain_directory(paths.sandbox)
     # tempfile 的默认目录探测会试写。逐个只读核验，交给 TemporaryDirectory 显式创建。
     candidates = [os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")]
     if local := os.environ.get("LOCALAPPDATA"):
@@ -281,13 +281,13 @@ def _temp_base(root, directory, hosts):
             base = plain_directory(candidate)
         except (HubError, OSError):
             continue
-        if not any(_overlap(base, path) for path in protected):
+        if not any(overlaps(base, path) for path in (*protected, paths.user_root, paths.install_root)):
             return base
     invalid("未找到与云盘和宿主目录隔离的本机临时目录")
 
 
 def export_portable(root, *, force=False, dry_run=False, layouts=HOST_LAYOUTS):
-    root = project_path(root)
+    root = runtime(root)
     device, hosts, directory = _config(root, layouts)
     plan, payload = _collect(hosts, layouts)
     latest = next((m for m in _bundles(directory) if m["device_id"] == device), None)
@@ -495,7 +495,7 @@ def _markdown(brief):
 
 
 def build_restore_brief(root, *, bundle_id=None, layouts=HOST_LAYOUTS):
-    root = project_path(root)
+    root = runtime(root)
     _, hosts, directory = _config(root, layouts)
     manifest = next((m for m in _bundles(directory) if bundle_id is None or m["bundle_id"] == bundle_id), None)
     if not manifest:

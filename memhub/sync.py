@@ -11,6 +11,7 @@ import stat
 import time
 import uuid
 
+from .config import data_path
 from .db import file_lock
 from .markdown import BEGIN, digest, fields, header, parse, relative_path, render, render_index
 from .models import HubError, compact, fault, now
@@ -116,12 +117,10 @@ class Sync:
         self.report = {"imported": 0, "new_conflicts": 0}
 
     def _safe(self, rel):
-        path = self.views.parent
-        for part in (self.views.name, *rel.parts):
-            path /= part
-            if path.is_symlink() or path.is_junction():
-                raise HubError("INVALID_MD", f"拒绝链接或连接点 {rel}")
-        return path
+        try:
+            return data_path(self.views, rel)
+        except HubError as exc:
+            raise HubError("INVALID_MD", f"拒绝越界路径、链接或连接点 {rel}") from exc
 
     def _row(self, mid):
         with self.db.read() as conn:
@@ -175,8 +174,8 @@ class Sync:
         if not re.fullmatch("[0-9a-f]{32}", nonce):
             raise HubError("INVALID_MD", "非法发布意图")
         slots = tuple(path.with_name(f".{path.stem}.{nonce}.{s}") for s in ("tmp", "recovery"))
-        if any(p.is_symlink() or p.is_junction() for p in slots):
-            raise HubError("INVALID_MD", "发布槽不能是链接")
+        for slot in slots:
+            data_path(path.parent, slot.name)
         return slots
 
     def _finish(self, row, intent):

@@ -4,18 +4,35 @@ from pathlib import Path
 import logging
 import msvcrt
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 import weakref
 
-from .config import LOCK_TIMEOUT, WAL_LIMIT, project_path
+from .config import LOCK_TIMEOUT, WAL_LIMIT, checked_path, data_path, runtime
 from .models import HubError, fault
 
 SCHEMA_VERSION = 4
 
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
+
+
+def check_database(path):
+    # 服务可能长期驻留，启动时检查过的目录或边车仍可能被替换。
+    checked_path(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        sibling = path.with_name(path.name + suffix)
+        try:
+            info = sibling.lstat()
+        except FileNotFoundError:
+            continue
+        # 连接关闭时 SQLite 会删除边车。父目录已随主文件校验，不能再对
+        # 正在消失的文件做第二次 realpath 并把路径解析失败误判成重定向。
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise HubError("INVALID_ARGUMENT", "SQLite 边车必须是普通文件")
 
 
 @contextmanager
@@ -28,7 +45,7 @@ def file_lock(path, timeout=LOCK_TIMEOUT, *, offset=0):
     if not mutex.acquire(timeout=timeout):
         raise error
     try:
-        with path.open("a+b", buffering=0) as handle:
+        with checked_path(path).open("a+b", buffering=0) as handle:
             handle.seek(offset)
             delay = 0.001
             while True:
@@ -164,16 +181,18 @@ def invalid_parents(conn):
 
 class Database:
     def __init__(self, root):
-        self.directory = project_path(Path(root) / "data")
-        self.path = project_path(self.directory / "hub.sqlite3")
-        self.lock = project_path(self.directory / "write.lock")
-        for name in ("hub.sqlite3-wal", "hub.sqlite3-shm", "hub.sqlite3-journal",
-                     "sync.lock", "request.lock"):
-            project_path(self.directory / name)
+        self.runtime = runtime(root)
+        self.directory = data_path(self.runtime.user_root, "data")
+        self.path = self.directory / "hub.sqlite3"
+        check_database(self.path)
+        self.lock = data_path(self.directory, "write.lock")
+        for name in ("sync.lock", "request.lock"):
+            data_path(self.directory, name)
 
     @contextmanager
     def _writer(self):
         # 调用者持有 write.lock，覆盖连接创建、检查点和关闭。
+        check_database(self.path)
         with closing(sqlite3.connect(self.path, autocommit=True)) as conn:
             _setup(conn)
             yield conn
@@ -188,7 +207,7 @@ class Database:
                 logging.exception("WAL 检查点推迟至下次写入")
 
     def initialize(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
+        checked_path(self.directory).mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock), _busy_errors():
             with self._writer() as src:
                 version = src.execute("PRAGMA user_version").fetchone()[0]
@@ -208,7 +227,7 @@ class Database:
                             src.execute("ALTER TABLE md_state ADD COLUMN header_vid INTEGER REFERENCES version(vid)")
                         _upgrade_v3(src)
                         src.execute("PRAGMA user_version=3")
-                backup = project_path(self.directory / "hub.sqlite3.v3.bak")
+                backup = data_path(self.directory, "hub.sqlite3.v3.bak")
                 if backup.exists() and backup.samefile(self.path):
                     raise HubError("MIGRATION_FAILED", "备份路径指向原库")
                 with closing(sqlite3.connect(backup, autocommit=True)) as bak_conn:
@@ -227,6 +246,7 @@ class Database:
 
     @contextmanager
     def read(self):
+        check_database(self.path)
         uri = self.path.as_uri() + "?mode=ro"
         with _busy_errors(), closing(sqlite3.connect(uri, uri=True, autocommit=True)) as conn:
             _setup(conn, readonly=True)
@@ -236,6 +256,7 @@ class Database:
     @contextmanager
     def read_strict(self):
         # mode=ro 仍可能新建 WAL 边车。仅空闲时直读主文件，复核期间是否有写入。
+        check_database(self.path)
         wal = self.path.with_name(self.path.name + "-wal")
 
         def has_frames():
@@ -275,5 +296,5 @@ class Database:
     def write(self, timeout=LOCK_TIMEOUT):
         with file_lock(self.lock, timeout), _busy_errors(), self._writer() as conn, _transaction(conn):
             if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的 MemHub MCP 进程")
+                raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
             yield conn

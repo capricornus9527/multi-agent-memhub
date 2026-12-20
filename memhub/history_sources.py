@@ -1,0 +1,288 @@
+"""本机历史只读适配器。来源授权与项目绑定由调用入口核实。"""
+from contextlib import contextmanager
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import threading
+from urllib.parse import unquote
+
+from .config import checked_path, fixture_root, test_host
+from .models import HubError, compact, invalid
+from .roundtable.win_job import WinJobObject
+from .scope import _strip_prefix
+
+_CLIENT = {"name": "memhub_history", "version": "1"}
+_CODEX = ("app-server", "-c", "analytics.enabled=false", "-c", 'model_provider="ollama"',
+          "-c", "mcp_servers={}")
+_AGY = ("acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false",
+        "--gemini-dir=.gemini", "--app-data-dir=antigravity-cli",
+        "--cloud_code_endpoint=http://127.0.0.1:1")
+_TIMEOUT = 20
+_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _digest(value):
+    return hashlib.sha256(compact(value).encode()).hexdigest()
+
+
+def _unavailable():
+    raise HubError("NOT_CONFIGURED", "本机历史来源不可用或返回格式不受支持，请重新验证连接")
+
+
+def _workspace(raw, codex):
+    # ACP 在 Windows 也可能返回 URI 路径。普通绝对路径中的百分号必须原样保留。
+    if not codex and re.match(r"^/[A-Za-z](?::|%3[aA])/", raw):
+        if re.search(r"%(?:2f|5c)|%(?![0-9a-f]{2})|[?#\\]", raw, re.I):
+            return None
+        try:
+            raw = unquote(raw[1:], errors="strict")
+        except UnicodeError:
+            return None
+    path = Path(_strip_prefix(raw))
+    return path if path.is_absolute() and ".." not in path.parts else None
+
+
+def _environment(profile, temp, codex):
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+                                           "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE") if key in os.environ}
+    system = Path(env["SYSTEMROOT"])
+    home = temp if codex else profile
+    env.update(PATH=os.pathsep.join(map(str, (system / "System32", system))),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="NUL", GIT_TERMINAL_PROMPT="0",
+               HOME=str(home), USERPROFILE=str(home), HOMEDRIVE=home.drive, HOMEPATH=str(home)[2:],
+               LOCALAPPDATA=str(home), APPDATA=str(home), XDG_CONFIG_HOME=str(home),
+               TMP=str(temp), TEMP=str(temp), TMPDIR=str(temp))
+    env["CODEX_HOME" if codex else "GEMINI_HOME"] = str(profile)
+    return env
+
+
+class _History:
+    def __init__(self, codex, profile, workspace, binary, proc, job, *, desktop=False):
+        self.desktop = desktop
+        self.codex, self.profile, self.workspace, self.binary = codex, profile, workspace, binary
+        self.proc, self.job, self.serial = proc, job, 0
+        self.cancelled = threading.Event()
+        if codex:
+            self._call("initialize", dict(clientInfo=_CLIENT))
+            self._send(dict(method="initialized", params={}))
+        else:
+            result = self._call("initialize", dict(protocolVersion=1, clientCapabilities={}, clientInfo=_CLIENT))
+            caps = result.get("agentCapabilities")
+            if (not isinstance(caps, dict) or caps.get("loadSession") is not True
+                    or "list" not in (caps.get("sessionCapabilities") or {})):
+                _unavailable()
+        self.connection = self.identity()
+
+    def identity(self):
+        """仅比较目录、程序与连接标志的文件身份和修订，不打开账号文件。"""
+        signals = ("config.toml", "auth.json") if self.codex else (
+            ".gemini/google_accounts.json", ".gemini/antigravity-cli/settings.json",
+            ".gemini/antigravity-cli/auth.json")
+        parts = [self.codex]
+        if self.desktop:
+            signals = (".gemini/google_accounts.json", ".gemini/antigravity",
+                       ".gemini/antigravity/settings.json", ".gemini/antigravity/auth.json")
+            parts.append("antigravity-desktop")
+        try:
+            for path in (self.profile, self.binary, *(self.profile / name for name in signals)):
+                try:
+                    info = checked_path(path).stat()
+                except FileNotFoundError:
+                    if path == self.profile or path == self.binary:
+                        _unavailable()
+                    continue
+                parts.append((os.path.normcase(path), info.st_dev, info.st_ino,
+                              None if path == self.profile or path.is_dir() else (info.st_mtime_ns, info.st_size)))
+        except OSError:
+            _unavailable()
+        return _digest(parts)
+
+    def cancel(self):
+        self.cancelled.set()
+        self.job.terminate()
+
+    def _send(self, frame):
+        self.proc.stdin.write((compact(dict(jsonrpc="2.0", **frame)) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def _call(self, method, params, update=None):
+        self.serial += 1
+        timer = threading.Timer(_TIMEOUT, self.cancel)
+        timer.start()
+        try:
+            self._send(dict(id=self.serial, method=method, params=params))
+            left = _MAX_BYTES
+            for _ in range(8192):
+                raw = self.proc.stdout.readline(left + 1)
+                left -= len(raw)
+                if not raw or left < 0 or self.cancelled.is_set():
+                    break
+                frame = json.loads(raw)
+                if not isinstance(frame, dict):
+                    break
+                if "method" in frame:
+                    if "id" in frame:
+                        raise HubError("FORBIDDEN", "只读历史连接拒绝宿主回调")
+                    if update is not None and frame["method"] == "session/update":
+                        update(frame["params"])
+                    continue
+                if (frame.get("id") != self.serial or "error" in frame
+                        or not isinstance(frame.get("result"), dict)):
+                    break
+                return frame["result"]
+        except (OSError, ValueError, RecursionError, KeyError, TypeError):
+            pass
+        finally:
+            timer.cancel()
+            timer.join()
+        if self.cancelled.is_set():
+            raise HubError("CANCELLED", "历史读取已取消或超时")
+        _unavailable()
+
+    def recent(self, limit=5):
+        if type(limit) is not int or not 1 <= limit <= 5:
+            invalid("历史目录每次仅可取 1 至 5 条")
+        if self.identity() != self.connection:
+            raise HubError("FORBIDDEN", "历史来源身份已改变，请重新授权")
+        cwd = str(self.workspace)
+        if self.codex:
+            rows = self._call("thread/list", dict(cwd=cwd, modelProviders=[], limit=limit)).get("data")
+        else:
+            rows = self._call("session/list", dict(cwd=cwd)).get("sessions")
+        if not isinstance(rows, list):
+            _unavailable()
+        found, seen = [], set()
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("cwd"), str):
+                continue
+            key = row.get("id" if self.codex else "sessionId")
+            if not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,128}", key):
+                continue
+            if key in seen:
+                raise HubError("FORBIDDEN", "来源返回重复的会话引用，无法核验项目归属")
+            seen.add(key)
+            if _workspace(row["cwd"], self.codex) != self.workspace:
+                continue
+            title = row.get("name" if self.codex else "title") or ""
+            updated = row.get("updatedAt")
+            if not isinstance(title, str) or type(updated) not in (int, str) or not updated:
+                continue
+            if isinstance(updated, int):
+                try:
+                    updated = datetime.fromtimestamp(updated, UTC).isoformat()
+                except (ValueError, OSError, OverflowError):
+                    _unavailable()
+            if len(updated) > 64:
+                _unavailable()
+            revision = _digest([self.connection, key, cwd, title, updated])
+            found.append(dict(id=key, title=title[:256], title_digest=_digest(title),
+                              updated=updated, cwd=cwd, revision=revision))
+        return sorted(found, key=lambda item: item["updated"], reverse=True)[:limit]
+
+    def _verify(self, candidate):
+        if (not isinstance(candidate, dict) or candidate.get("cwd") != str(self.workspace)
+                or not checked_path(self.workspace).is_dir()):
+            raise HubError("FORBIDDEN", "历史会话与项目不匹配")
+        matched = [row for row in self.recent() if row["id"] == candidate.get("id")]
+        if len(matched) != 1 or matched[0]["revision"] != candidate.get("revision"):
+            raise HubError("VERSION_CONFLICT", "会话已变化或已离开近期目录，请重新定位")
+
+    def read(self, candidate, limit=4000, *, before_read=None):
+        if type(limit) is not int or not 1 <= limit <= 24000:
+            invalid("历史片段长度须为 1 至 24000 字符")
+        self._verify(candidate)
+        if before_read is not None:
+            before_read()
+        key, messages, truncated = candidate["id"], [], False
+        if self.codex:
+            result = self._call("thread/items/list", dict(threadId=key, limit=32, sortDirection="desc"))
+            if result.get("threadId", key) != key:
+                raise HubError("FORBIDDEN", "历史结果与获准会话不匹配")
+            rows = result.get("data")
+            if not isinstance(rows, list):
+                _unavailable()
+            truncated = bool(result.get("nextCursor"))
+            for row in reversed(rows):
+                item = row.get("item") if isinstance(row, dict) else None
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "userMessage" and isinstance(item.get("content"), list):
+                    text = "\n".join(c["text"] for c in item["content"] if isinstance(c, dict)
+                                     and c.get("type") == "text" and isinstance(c.get("text"), str))
+                    if text:
+                        messages.append(dict(role="user", text=text))
+                elif item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
+                    messages.append(dict(role="assistant", text=item["text"]))
+        else:
+            def update(event):
+                nonlocal truncated
+                if event["sessionId"] != key:
+                    raise HubError("FORBIDDEN", "历史通知与获准会话不匹配")
+                change = event["update"]
+                role = {"user_message_chunk": "user", "agent_message_chunk": "assistant"}.get(change["sessionUpdate"])
+                if not role:
+                    return
+                content = change["content"]
+                if content["type"] == "text" and isinstance(content["text"], str):
+                    if messages and messages[-1]["role"] == role:
+                        text = messages[-1]["text"] + content["text"]
+                        truncated |= len(text) > limit
+                        messages[-1]["text"] = text[-limit:]
+                    else:
+                        messages.append(dict(role=role, text=content["text"]))
+
+            self._call("session/load", dict(sessionId=key, cwd=str(self.workspace), mcpServers=[]), update)
+        self._verify(candidate)
+        kept = []
+        for msg in reversed(messages):
+            if not limit:
+                truncated = True
+                break
+            text = msg["text"]
+            if len(text) > limit:
+                truncated = True
+                msg["text"] = text[-limit:]
+            kept.append(msg)
+            limit -= len(msg["text"])
+        return dict(messages=kept[::-1], truncated=truncated)
+
+
+@contextmanager
+def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isolated: bool, scratch_root=None,
+                desktop=False):
+    if platform not in ("codex", "antigravity", "agy"):
+        invalid("未知的历史来源")
+    if type(desktop) is not bool or desktop and platform != "antigravity":
+        invalid("桌面来源仅适用于 Antigravity")
+    codex = platform == "codex"
+    options = _CODEX if codex else _AGY
+    if desktop:
+        options = tuple("--app-data-dir=antigravity" if v == "--app-data-dir=antigravity-cli" else v
+                        for v in options)
+    host = test_host()
+    if isolated or host is not None:
+        if not isolated or host is None:
+            invalid("历史来源缺少隔离标志或模拟宿主")
+        root = fixture_root(profile, host)
+        scratch_root = scratch_root or Path(profile).parent
+        if any(fixture_root(p, host) != root for p in (workspace, scratch_root)):
+            invalid("历史来源跨越隔离夹具")
+    profile, workspace, binary = map(checked_path, (profile, workspace, binary))
+    if not profile.is_dir() or not workspace.is_dir() or not binary.is_file():
+        _unavailable()
+    if scratch_root is not None:
+        scratch_root = checked_path(scratch_root)
+    with tempfile.TemporaryDirectory(dir=scratch_root, prefix=".history-") as folder, WinJobObject() as job:
+        temp = Path(folder)
+        (temp / ".git").mkdir()
+        with job.spawn([str(binary), *options], cwd=temp, env=_environment(profile, temp, codex),
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                yield _History(codex, profile, workspace, binary, proc, job, desktop=desktop)
+            finally:
+                job.terminate()

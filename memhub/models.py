@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+import hashlib
 import json
 import math
 from typing import Callable
@@ -42,6 +43,11 @@ class HubError(Exception):
 
 def compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def meta_revision(row):
+    fields = ("mid", "scope", "visibility", "pinned", "archived_at", "meta_updated_at", "meta_device")
+    return hashlib.sha256(compact([row[k] for k in fields]).encode()).hexdigest()
 
 
 def now() -> str:

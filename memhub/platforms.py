@@ -1,5 +1,6 @@
-"""项目内的接入片段。读者直接读取原子发布的注册表，写者共用独立文件锁。"""
+"""用户目录持有平台登记，程序目录只生成可重建的接入片段。"""
 from contextlib import contextmanager
+from hashlib import sha256
 import json
 import os
 import re
@@ -8,11 +9,13 @@ from types import MappingProxyType
 import unicodedata
 import uuid
 
-from .config import ENTRY, PYTHON, ROOT, project_path
+from .config import ENTRY, PYTHON, checked_path, data_path, project_path, runtime
 from .db import file_lock
-from .models import HubError, invalid, line
+from .models import HubError, invalid, is_uuid4, line
 
 FORMATS = ("mcp_json", "mcp_toml", "cli")
+DEFAULT_SERVER_NAME = "capricornus_memobridge"
+LEGACY_SERVER_NAME = "memhub"
 RESERVED_NAMES = frozenset({"platforms", "con", "prn", "aux", "nul"} |
                            {f"{prefix}{i}" for prefix in ("com", "lpt") for i in range(1, 10)})
 _REGISTRY = "platforms.json"
@@ -20,18 +23,21 @@ _LOCK = ".platforms.lock"
 _SETTINGS = ("name", "format", "server_name", "agent", "notes")
 
 
-def _builtin(key, name, fmt="mcp_json", category="builtin"):
-    notes = "预留接入槽位，可切换模板或按平台要求适配。" if category == "reserved" else ""
-    return MappingProxyType(dict(id=key, name=name, category=category, format=fmt,
-                                 server_name="memhub", agent=key, notes=notes))
+def _builtin(key, name, fmt="mcp_json"):
+    return MappingProxyType(dict(id=key, name=name, category="builtin", format=fmt,
+                                 server_name=DEFAULT_SERVER_NAME, agent=key, notes=""))
 
 
 BUILTIN_PLATFORMS = MappingProxyType({
     "antigravity": _builtin("antigravity", "Antigravity"),
     "codex": _builtin("codex", "Codex", "mcp_toml"),
-    "dsh": _builtin("dsh", "DSH", category="reserved"),
-    "workbuddy": _builtin("workbuddy", "WorkBuddy", category="reserved"),
 })
+# 仅用于还原旧版差量，不参与新建平台的默认值或内置列表。
+_RETIRED_DEFAULTS = {
+    key: dict(name=name, format="mcp_json", server_name=LEGACY_SERVER_NAME, agent=key,
+              notes="预留接入槽位，可切换模板或按平台要求适配。")
+    for key, name in (("dsh", "DSH"), ("workbuddy", "WorkBuddy"))
+}
 
 
 def validate_platform_id(value):
@@ -51,7 +57,7 @@ def validate_agent(value):
 def _platform(data, previous=None):
     key = validate_platform_id(data.get("id"))
     default = BUILTIN_PLATFORMS.get(key)
-    base = previous or default or dict(format="mcp_json", agent=key, server_name="memhub", notes="")
+    base = previous or default or dict(format="mcp_json", agent=key, server_name=DEFAULT_SERVER_NAME, notes="")
     item = {**base, **data}
     fmt, server, notes = item["format"], item["server_name"], item["notes"]
     if fmt not in FORMATS:
@@ -66,37 +72,63 @@ def _platform(data, previous=None):
 
 
 def _path(root, name):
-    path = root / "integrations" / name
-    if project_path(path) != path:
-        invalid("接入目录和文件不能重定向")
-    return path
+    return data_path(root, "integrations", name)
 
 
-def _read(root):
-    items = {key: dict(item) for key, item in BUILTIN_PLATFORMS.items()}
+def _output(paths, name):
+    return project_path(checked_path(paths.integration_output / name))
+
+
+def _unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        invalid("平台注册表含重复键")
+    return obj
+
+
+def parse_registry(raw):
+    """仅返回文件中显式配置的平台，补齐旧差量但不改动快照原始字节。"""
     try:
-        data = json.loads(_path(root, _REGISTRY).read_text("utf-8-sig"))
-    except FileNotFoundError:
-        return items
-    except (UnicodeError, json.JSONDecodeError) as exc:
+        data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError) as exc:
         raise HubError("INVALID_ARGUMENT", "无法解析平台注册表") from exc
     if not isinstance(data, dict) or data.keys() - {"overrides", "custom"}:
         invalid("平台注册表结构无效")
     overrides, custom = data.get("overrides", {}), data.get("custom", [])
     if not isinstance(overrides, dict) or not isinstance(custom, list):
         invalid("平台覆盖项须为对象，自定义平台须为列表")
+    items = {}
     for key, settings in overrides.items():
-        if key not in BUILTIN_PLATFORMS or not isinstance(settings, dict) or settings.keys() - set(_SETTINGS):
+        if (key not in BUILTIN_PLATFORMS and key not in _RETIRED_DEFAULTS
+                or not isinstance(settings, dict) or settings.keys() - _SETTINGS):
             invalid("无效的内置平台覆盖项")
-        items[key] = _platform(dict(settings, id=key))
+        items[key] = _platform(dict(settings, id=key), _RETIRED_DEFAULTS.get(key))
     for item in custom:
-        if not isinstance(item, dict):
-            invalid("自定义平台须为对象")
+        if not isinstance(item, dict) or item.keys() - _SETTINGS - {"id", "category"}:
+            invalid("无效的自定义平台字段")
         key = validate_platform_id(item.get("id"))
-        if key in items:
+        if key in items or key in BUILTIN_PLATFORMS:
             invalid("平台 ID 重复")
         items[key] = _platform(item)
     return items
+
+
+def registration_revision(root):
+    """同名重建也会替换登记文件。授权方须复核本机实例。"""
+    try:
+        info = _path(root, _REGISTRY).stat()
+        return info.st_dev, info.st_ino, info.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _read(root):
+    items = {key: dict(item) for key, item in BUILTIN_PLATFORMS.items()}
+    try:
+        raw = _path(root, _REGISTRY).read_bytes()
+    except FileNotFoundError:
+        return items
+    return items | parse_registry(raw)
 
 
 @contextmanager
@@ -107,11 +139,30 @@ def _locked(root):
         yield
 
 
-def _atomic_write(path, content, encoding):
+def _snippet_bytes(content, encoding):
+    return content.replace("\n", os.linesep).encode(encoding)
+
+
+def _proof(info, raw):
+    if not info.st_ino:
+        raise HubError("RECOVERY_REQUIRED", "无法核对接入片段的文件身份")
+    return dict(sha256=sha256(raw).hexdigest(), device=info.st_dev, inode=info.st_ino)
+
+
+def _atomic_write(path, content, encoding, *, replace=True, on_create=None):
     temp = path.with_name(f".{uuid.uuid4().hex}.tmp")
     try:
         with temp.open("x", encoding=encoding) as stream:
             stream.write(content)
+            if not replace and on_create is not None:
+                stream.flush()
+                os.fsync(stream.fileno())
+                # 同目录 rename 保留文件身份。回调持久化完成前不发布，未发布的意图不等于已创建。
+                on_create(path.name, _proof(os.fstat(stream.fileno()), _snippet_bytes(content, encoding)))
+        if not replace:
+            # Windows rename 不覆盖目标，防止检查之后出现的手改文件被替换。
+            temp.rename(path)
+            return
         # Windows 无锁读者短暂持有目标文件时，替换可能遇到共享冲突。
         for delay in (0.01, 0.03, 0.1, None):
             try:
@@ -125,7 +176,7 @@ def _atomic_write(path, content, encoding):
         temp.unlink(missing_ok=True)
 
 
-def _save(root, items):
+def registry_data(items):
     overrides, custom = {}, []
     for key, item in items.items():
         if key in BUILTIN_PLATFORMS:
@@ -134,7 +185,11 @@ def _save(root, items):
                 overrides[key] = diff
         else:
             custom.append(item)
-    text = json.dumps(dict(overrides=overrides, custom=custom), indent=2, ensure_ascii=False)
+    return dict(overrides=overrides, custom=custom)
+
+
+def _save(root, items):
+    text = json.dumps(registry_data(items), indent=2, ensure_ascii=False)
     _atomic_write(_path(root, _REGISTRY), text + "\n", "utf-8")
 
 
@@ -148,16 +203,15 @@ def _quote_ps(value):
     return "'" + re.sub("['‘’‚‛]", lambda match: match[0] * 2, value) + "'"
 
 
-def render_snippet(platform, *, fmt=None, root=ROOT):
-    root = project_path(root)
+def render_snippet(platform, *, fmt=None, root=None):
+    paths = runtime(root)
     item = _platform(platform)
     fmt = item["format"] if fmt is None else fmt
     key, server, agent = item["id"], item["server_name"], item["agent"]
     py, script = _windows(PYTHON), _windows(ENTRY)
     if fmt == "cli":
-        cmd = "& $py -B -u -X utf8 $hub"
-        if root != ROOT:
-            cmd += " --root " + _quote_ps(_windows(root))
+        options = " ".join(s if s.startswith("--") else _quote_ps(s) for s in paths.arguments())
+        cmd = "& $py -B -u -X utf8 $hub " + options
         content = (f"$py = {_quote_ps(py)}\n$hub = {_quote_ps(script)}\n"
                    f"$actor = {_quote_ps(agent)}\n\n"
                    f"{cmd} recall --scope 'global' --query '关键词'\n"
@@ -165,9 +219,7 @@ def render_snippet(platform, *, fmt=None, root=ROOT):
                    f"# {cmd} handoff --scope 'global' --task '任务' --title '交接' --body '进度' --actor $actor\n"
                    f"# {cmd} sync --apply\n")
         return key + ".ps1", content, "utf-8-sig"
-    args = ["-B", "-u", "-X", "utf8", script]
-    if root != ROOT:
-        args.extend(["--root", _windows(root)])
+    args = ["-B", "-u", "-X", "utf8", script, *paths.arguments()]
     config = dict(command=py, args=[*args, "mcp", "--agent", agent])
     if fmt == "mcp_json":
         text = json.dumps({"mcpServers": {server: config}}, indent=2, ensure_ascii=False)
@@ -182,44 +234,55 @@ def render_snippet(platform, *, fmt=None, root=ROOT):
 def render_collaboration_rules(platform, *, root):
     item = _platform(platform)
     return (
-        f"{item['name']} · MemHub 协作规则（来源 {item['agent']}）\n"
-        "1. 开始任务先用 memory_meta 检查作用域、槽位和交接，再用 memory_recall 查上下文。"
-        "两次都传实际项目目录的绝对路径 workspace_path，不用服务进程的工作目录。\n"
-        "2. 通用偏好放 global，跨项目领域知识放 domain:*，项目决策与交接放项目 Scope。"
-        "显式 scope 优先，遇到对齐提示先核对 .memhub.json 和本机绑定。\n"
-        "3. memory_record 新建 fact 或 pitfall 遇到 near_duplicate 时先比对已有条目。"
-        "需要更新时优先 memory_supersede，确需新建才复用原 request_id 加 force=true 重试。\n"
-        "4. memory_supersede 或 memory_handoff 续写优先传当前版本的 expected_vuid"
-        "（兼容 expected_vid）。版本冲突时重读并合并变更。\n"
-        "5. private 仅自用，禁止对外出站。本机 MCP 仍可读，私有快照仍会备份，"
-        "接入的云端模型也可能看到。严禁将账号密码与密钥入库。\n"
-        "6. 用 pinned=1 置顶已排除方案与硬红线，接手前优先核对。"
-        '在 global 的固定槽位 slot="user_card" 维护 300 字个人说明书，仅 shareable 可出站。\n'
-        "7. 成果证据账本按项目记录真实成果。用 portfolio.overview 写概况，"
-        "portfolio.metrics 记录已核实的指标、口径和出处，portfolio.highlights 写贡献亮点。"
-        "严禁 AI 编造任何未核实的量化数字或指标。\n"
-        "8. 无 MCP 的仓库可用 hub.py brief --scope <项目> 预览，"
-        "核对后加 --write <仓库绝对目录> 完成 5 秒接力。接手时先读 .memhub/ACTIVE_BRIEF.md。"
+        f"{item['name']} · 忆桥 MemoBridge 协作规则（来源 {item['agent']}）\n"
+        "先 memory_meta 再 memory_recall，workspace_path 传项目绝对路径。"
+        "核对 scope，偏好 global，方法 domain:*，其余留项目。\n"
+        "获准跨窗“继续”，即使召回为空也调 memory_relay 核现场。歧义先问。\n"
+        "同回合获准且有依据才静默维护或 memory_archive，调权另问。建档/会话只交溯源草稿，本机确认私存。验 request_id/vuid。"
+        "不可逆、隐私、授权含糊先问。\n"
+        "区分角色、聊过、决定、实际做了、满意。放下不复活。"
+        "memory_handoff 的 must_do 限本人确认，建议归 optional_suggestions。\n"
+        "memory_record 遇 near_duplicate 先比对，另建才复用 request_id 加 force=true。"
+        "续写传 expected_vuid 或 expected_vid，冲突重读。\n"
+        "pinned=1 置顶硬红线和已排除方案。高权重共识不按时间淡出，条件变化、"
+        "本人转向或新证据才用 memory_supersede 带 reason 更新。\n"
+        'global slot="user_card" 写 300 字说明书。仅 shareable 可出站，private 仍备份，'
+        "MCP 与云端模型可读。账号密码、密钥禁入库。\n"
+        "成果证据账本 portfolio.overview 概况、portfolio.metrics 指标口径出处、"
+        "portfolio.highlights 亮点。严禁 AI 编造量化数字。\n"
+        "独立冷审，对外不夹私事。见 docs/STEWARD_PLAYBOOK.md\n"
+        "无 MCP 用 hub.py brief --scope <项目>，核对后加 --write <目录>。"
+        "5 秒接力先读 .memhub/ACTIVE_BRIEF.md。"
     )
 
 
-def _card(root, item):
+def _matches(path, content, encoding):
+    """缺失、完全相同、与本次生成内容不同。读取上限由模板而非外部文件决定。"""
+    expected = _snippet_bytes(content, encoding)
+    try:
+        with path.open("rb") as f:
+            return f.read(len(expected) + 1) == expected
+    except FileNotFoundError:
+        return None
+
+
+def _card(paths, item):
     previews, exported_formats = {}, {}
     for fmt in FORMATS:
-        filename, previews[fmt], _ = render_snippet(item, fmt=fmt, root=root)
-        path = _path(root, filename)
-        exported_formats[fmt] = path.is_file()
+        filename, previews[fmt], encoding = render_snippet(item, fmt=fmt, root=paths)
+        path = _output(paths, filename)
+        exported_formats[fmt] = _matches(path, previews[fmt], encoding) is True
         if fmt == item["format"]:
             exported = dict(path=str(path), exists=exported_formats[fmt], format=fmt)
     default = BUILTIN_PLATFORMS.get(item["id"])
     return dict(item, builtin=default is not None, customized=default is not None and item != default,
-                rules_template=render_collaboration_rules(item, root=root),
+                rules_template=render_collaboration_rules(item, root=paths.user_root),
                 previews=previews, exported=exported, exported_formats=exported_formats)
 
 
-def list_platforms(root=ROOT):
-    root = project_path(root)
-    return [_card(root, item) for item in _read(root).values()]
+def list_platforms(root=None):
+    paths = runtime(root)
+    return [_card(paths, item) for item in _read(paths.user_root).values()]
 
 
 def _get(items, key):
@@ -228,68 +291,119 @@ def _get(items, key):
     return items[key]
 
 
-def save_platform(payload, *, root=ROOT):
+def save_platform(payload, *, root=None):
     if not isinstance(payload, dict):
         invalid("平台须为对象")
     key = validate_platform_id(payload.get("id"))
-    root = project_path(root)
+    paths = runtime(root)
+    root = paths.user_root
     with _locked(root):
         items = _read(root)
         items[key] = _platform(payload, items.get(key))
-        card = _card(root, items[key])
+        card = _card(paths, items[key])
         _save(root, items)
         return card
 
 
-def delete_platform(platform_id, *, root=ROOT):
-    root = project_path(root)
+def delete_platform(platform_id, *, root=None):
+    root = runtime(root).user_root
     with _locked(root):
         items = _read(root)
         _get(items, platform_id)
         if platform_id in BUILTIN_PLATFORMS:
-            invalid("不能删除内置或预留平台")
+            invalid("不能删除内置平台")
         del items[platform_id]
         _save(root, items)
         return {"id": platform_id, "deleted": True}
 
 
-def reset_platform(platform_id, *, root=ROOT):
-    root = project_path(root)
+def reset_platform(platform_id, *, root=None):
+    paths = runtime(root)
+    root = paths.user_root
     with _locked(root):
         items = _read(root)
         current = _get(items, platform_id)
         if platform_id not in BUILTIN_PLATFORMS or current == BUILTIN_PLATFORMS[platform_id]:
-            invalid("只能重置已覆盖的内置或预留平台")
+            invalid("只能重置已覆盖的内置平台")
         items[platform_id] = dict(BUILTIN_PLATFORMS[platform_id])
-        card = _card(root, items[platform_id])
+        card = _card(paths, items[platform_id])
         _save(root, items)
         return card
 
 
-def _export(root, item, fmt=None, *, legacy=False):
-    filename, content, encoding = render_snippet(item, fmt=fmt, root=ROOT if legacy else root)
-    path = _path(root, filename)
-    if path in (_path(root, _REGISTRY), _path(root, _LOCK)):
-        invalid("禁止覆盖平台注册表或锁文件")
-    _atomic_write(path, content, encoding)
-    return dict(id=item["id"], path=str(path), format=fmt or item["format"])
+def _export(paths, selected, fmt=None, *, on_create=None):
+    # 多个用户根可能共用程序。先取得用户登记锁，再取得程序的生成锁。
+    lock = _output(paths, ".generate.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    files, pending = [], {}
+    with file_lock(lock):
+        for item in selected:
+            filename, content, encoding = render_snippet(item, fmt=fmt, root=paths)
+            path = _output(paths, filename)
+            same = _matches(path, content, encoding)
+            if same is False:
+                raise HubError("CONFLICT", f"{filename} 与待生成内容不同，请先核对并移走原文件")
+            if same is None:
+                pending[path] = content, encoding
+            files.append(dict(id=item["id"], path=str(path), format=fmt or item["format"]))
+        for path, (content, encoding) in pending.items():
+            try:
+                _atomic_write(path, content, encoding, replace=False, on_create=on_create)
+            except FileExistsError as exc:
+                raise HubError("CONFLICT", f"{path.name} 已在生成期间变动，请核对") from exc
+    return files
 
 
-def export_platform(platform_id, *, fmt=None, root=ROOT, use_builtin_default=False):
-    root = project_path(root)
-    with _locked(root):
-        items = BUILTIN_PLATFORMS if use_builtin_default else _read(root)
-        return _export(root, _get(items, platform_id), fmt)
+def export_platform(platform_id, *, fmt=None, root=None, use_builtin_default=False):
+    paths = runtime(root)
+    with _locked(paths.user_root):
+        items = _read(paths.user_root)
+        item = _get(BUILTIN_PLATFORMS if use_builtin_default else items, platform_id)
+        return _export(paths, [item], fmt)[0]
 
 
-def generate_configs(root=ROOT, *, platform_ids=None, all_platforms=False):
-    root = project_path(root)
+def generate_configs(root=None, *, platform_ids=None, all_platforms=False, on_create=None):
+    paths = runtime(root)
     if platform_ids is not None and all_platforms:
         invalid("--platform 与 --all 互斥")
-    with _locked(root):
-        # 无选项时保持旧版参数逐项一致，root 仅决定两个原始片段的输出位置。
-        legacy = platform_ids is None and not all_platforms
-        items = BUILTIN_PLATFORMS if legacy else _read(root)
-        keys = ("antigravity", "codex") if legacy else (items if all_platforms else platform_ids)
-        selected = [_get(items, key) for key in keys]
-        return {"files": [_export(root, item, legacy=legacy)["path"] for item in selected]}
+    with _locked(paths.user_root):
+        # 无选项仍只生成两个内置模板，所有模板均携带本次启动的根和模式。
+        items = _read(paths.user_root)
+        if platform_ids is None and not all_platforms:
+            items = BUILTIN_PLATFORMS
+        selected = [_get(items, key) for key in (items if platform_ids is None else platform_ids)]
+        return {"files": [item["path"] for item in _export(paths, selected, on_create=on_create)]}
+
+
+def rollback_generated(root, batch, created):
+    """按本批次记录、目标根模板及原文件身份核对，只停用仍然一致的生成物。"""
+    from .catalog import open_file, verified_info
+    from .inbox import _rename_handle
+
+    if not is_uuid4(batch) or not isinstance(created, dict):
+        invalid("接入片段回退批次或清单无效")
+    if not created:
+        return []
+    paths = runtime(root)
+    lock = _output(paths, ".generate.lock")
+    disabled = []
+    if not lock.parent.exists():
+        return disabled
+    with _locked(paths.user_root), file_lock(lock):
+        # 文件名只由当前登记生成，迁移记录中的键不作为路径使用。
+        for item in _read(paths.user_root).values():
+            name, content, encoding = render_snippet(item, root=paths)
+            if name not in created:
+                continue
+            path = _output(paths, name)
+            if not path.is_file():
+                continue
+            expected = _snippet_bytes(content, encoding)
+            info = path.lstat()
+            with open_file(path, delete=True) as f:
+                actual = verified_info(f, info)
+                if _proof(actual, expected) != created[name] or f.read(len(expected) + 1) != expected:
+                    continue
+                _rename_handle(f, _output(paths, f".{batch}.{name}.disabled"))
+                disabled.append(name)
+    return disabled

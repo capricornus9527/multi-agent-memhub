@@ -17,8 +17,9 @@ from memhub.models import KINDS, REQUIRED_SLOT, compact
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
 TOOLS = {
-    "memory_recall", "memory_record", "memory_supersede",
+    "memory_recall", "memory_record", "memory_supersede", "memory_archive",
     "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
+    "roundtable_read", "roundtable_act",
 }
 SCOPE = "双进程共享"
 TEXT = "第一行 🌏\n\n## 次级标题\n- 项目路径 E:\\测试\n- 标识符 memory_recall"
@@ -94,7 +95,7 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
-        self.case.assertEqual(len(tools), 7)
+        self.case.assertEqual(len(tools), 10)
         self.case.assertCountEqual([t["name"] for t in tools], TOOLS)
         return {t["name"]: t["inputSchema"] for t in tools}
 
@@ -134,6 +135,36 @@ class PipePeer:
 
 
 class MCPTests(HubCase):
+    def test_archived_handoff_canonical_scope_replay_and_recall_budget(self):
+        self.hub.create_project("旧名")
+        self.hub.merge_scope("旧名", SCOPE)
+        self.hub.handoff("其他项目", "next", "不应命中", "其他")
+        self.hub.record("global", "fact", "公共", "规则")
+        stamp = self.hub.update_project_prefs(SCOPE, archived=True)["archived_at"]
+        peer = PipePeer(self, "archive")
+        peer.initialize()
+        args = dict(scope="旧名", task="next", title="接力", body="继续工作" * 500)
+        first = peer.call(3, "memory_handoff", **args, request_id="archived")
+        self.assertTrue(first["scope_archived"])
+        self.assertIn(SCOPE, self.hub.local_state.project_snapshot()["archived_scopes"])
+        with self.hub.db.read_strict() as conn:
+            saved, = conn.execute("SELECT result_json FROM request_log WHERE request_id='archived'").fetchone()
+            self.assertEqual(json.loads(saved), first)
+        peer.rejected(4, "memory_handoff", args, "SLOT_CONFLICT")
+        peer.rejected(5, "memory_handoff", dict(args, expected_vid=first["vid"] + 1), "VERSION_CONFLICT")
+        result = peer.call(6, "memory_recall", scope="旧名", token_budget=1024)
+        item, = result["items"]
+        self.assertEqual(item["scope"], SCOPE)
+        self.assertTrue(item["scope_archived"])
+        self.assertTrue(result["truncated"])
+        self.assertEqual(len(compact(result).encode()), result["utf8_bytes"])
+        self.assertLessEqual(result["utf8_bytes"], 1024)
+        rows = peer.call(7, "memory_recall", scope=SCOPE, include_global=True, token_budget=16384)["items"]
+        self.assertEqual({r["scope"]: r.get("scope_archived", False) for r in rows},
+                         {SCOPE: True, "global": False})
+        self.hub.update_project_prefs(SCOPE, archived=False, expected_archived_at=stamp)
+        self.assertEqual(peer.call(8, "memory_handoff", **args, request_id="archived"), first)
+
     def test_raw_validation_and_json_errors(self):
         peer = PipePeer(self, "strict")
         schemas = peer.initialize()
@@ -197,6 +228,24 @@ class MCPTests(HubCase):
         peer.rejected(51, "memory_record", RECORD, "SLOT_CONFLICT")
         self.assertEqual(self.hub.verify()["versions"], 2)
         self.assertEqual(self.hub.sync(check=True)["pending"], 1)
+
+    def test_meta_only_shows_consented_local_version(self):
+        from io import BytesIO
+        from memhub.updates import run
+
+        def release(req, timeout):
+            stream = BytesIO(b'[{"tag_name":"v1.5.0","draft":false,"prerelease":false,"body":"REMOTE_SENTINEL","published_at":"2026-12-15T03:00:00Z"}]')
+            stream.status = 200
+            return stream
+        run(self.hub.runtime, "check", opener=release)
+        run(self.hub.runtime, "mcp_enable", confirm=True)
+        peer = PipePeer(self, "local-version")
+        peer.initialize()
+        report = peer.call(3, "memory_meta")
+        self.assertEqual(report["stable_version"], "v1.5.0")
+        self.assertNotIn("REMOTE_SENTINEL", str(report))
+        run(self.hub.runtime, "mcp_disable")
+        self.assertNotIn("stable_version", peer.call(4, "memory_meta"))
 
     def test_meta_readonly_after_startup(self):
         task = self.hub.handoff(SCOPE, "发布", "交接", "待验收")
@@ -410,7 +459,7 @@ class MCPTests(HubCase):
     async def _official(self):
         params = StdioServerParameters(
             command=str(PYTHON), args=arguments(self.root), cwd=ROOT,
-            env={"TEMP": str(self.root), "TMP": str(self.root)},
+            env=environment(self.root),
         )
 
         async def call(client, name, *, error=None, **kw):
@@ -436,7 +485,7 @@ class MCPTests(HubCase):
                 self.assertEqual(conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0], 1)
             for peer in (a, b):
                 tools = (await peer.list_tools()).tools
-                self.assertEqual(len(tools), 7)
+                self.assertEqual(len(tools), 10)
                 self.assertCountEqual([t.name for t in tools], TOOLS)
                 self.assertTrue(all(t.output_schema is None for t in tools))
                 await call(peer, "memory_sync_md", check_only=True, error="INVALID_ARGUMENT")

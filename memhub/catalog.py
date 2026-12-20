@@ -15,7 +15,7 @@ import zipfile
 import zlib
 import _winapi
 
-from .config import LOCK_TIMEOUT, project_path
+from .config import LOCK_TIMEOUT, checked_path, overlaps, protected_storage, runtime, test_host
 from .db import Database, _busy_errors, _transaction, file_lock
 from .local_state import LocalState, SOURCE_TYPES, valid_zotero_url
 from .models import HubError, compact, invalid, line
@@ -116,10 +116,17 @@ def _checkpoint(path):
     return any(part.casefold() == ".ipynb_checkpoints" for part in path.parts)
 
 
-def _source_path(kind, raw):
+def external_source(paths, raw):
     if not isinstance(raw, (str, Path)) or "\0" in str(raw):
         invalid("请提供有效的来源绝对路径")
-    path = Path(_strip_prefix(str(raw)))
+    path = paths.external(Path(_strip_prefix(str(raw))))
+    if any(overlaps(path, protected) for protected in protected_storage(paths)):
+        invalid("来源不能与用户数据目录重叠")
+    return path
+
+
+def _source_path(paths, kind, raw):
+    path = external_source(paths, raw)
     if kind == "jupyter" and _checkpoint(path):
         invalid("不能将 Jupyter 检查点目录或其子目录作为来源")
     if path.name.casefold() == "zotero.sqlite":
@@ -140,7 +147,8 @@ def check_limit(limit):
 
 class Catalog(Database):
     def __init__(self, root, *, http_opener=None):
-        self.root = project_path(root)
+        self.runtime = runtime(root)
+        self.root = self.runtime.user_root
         self.directory = self.root / "data"
         self.path = self.directory / "catalog.sqlite3"
         self.lock = self.directory / "catalog.lock"
@@ -149,6 +157,7 @@ class Catalog(Database):
         self.state = LocalState(self.root)
 
     def _check_paths(self):
+        checked_path(self.root)
         for path in (self.directory, self.lock, self.path, self.directory / "local_state.json",
                      self.directory / "local_state.lock", *(Path(str(self.path) + suffix)
                                                            for suffix in ("-wal", "-shm", "-journal"))):
@@ -221,7 +230,7 @@ class Catalog(Database):
                 invalid("仅支持无凭证、显式端口的本机 Zotero HTTP API")
             default = "Zotero API"
         else:
-            path = _source_path(source_type, path)
+            path = _source_path(self.runtime, source_type, path)
             default = path.name or path.anchor
             path = str(path)
         item = dict(id=str(uuid.uuid4()), source_type=source_type, path=path,
@@ -285,9 +294,9 @@ class Catalog(Database):
             elif source.get("api_url"):
                 paths = [source["api_url"]]
             elif kind == "zotero" and _zotero_snapshot(Path(source["path"])):
-                paths = [Path(source["path"])]
+                paths = [external_source(self.runtime, source["path"])]
             else:
-                paths = _files(kind, _source_path(kind, source["path"]))
+                paths = _files(kind, _source_path(self.runtime, kind, source["path"]))
             for path in paths:
                 name = str(path)
                 previous = old.pop(name, None)
@@ -310,7 +319,7 @@ class Catalog(Database):
                                 raise ValueError("扫描期间文件已变化")
                     else:
                         stamp = (0, 0)
-                        items = _api_items(path, self.http_opener)
+                        items = _api_items(path, self.http_opener, isolated=self.runtime.isolated)
                 except _READ_ERRORS as exc:
                     # 消失、不再安全或已损坏的文件不能继续返回过期摘要。
                     # 暂时占用和 API 离线则留待下次增量重试。
@@ -360,8 +369,17 @@ class Catalog(Database):
             if conn is None:
                 return {"items": []}
             try:
-                allowed = [s["id"] for s in self.state.read_readonly()["catalog_sources"]
-                           if s["source_type"] != "jupyter" or not _checkpoint(Path(s["path"]))]
+                allowed = []
+                for source in self.state.read_readonly()["catalog_sources"]:
+                    if not source.get("api_url"):
+                        # 只核对已登记来源的路径范围，搜索不要求外部资料在线。
+                        try:
+                            path = external_source(self.runtime, source["path"])
+                        except HubError:
+                            continue
+                        if source["source_type"] == "jupyter" and _checkpoint(path):
+                            continue
+                    allowed.append(source["id"])
             except HubError as exc:
                 if exc.code != "INVALID_STATE":
                     raise
@@ -393,13 +411,13 @@ class Catalog(Database):
         raw_path = row["path"]
         if raw_path.startswith(("http://", "https://")):
             invalid("本机 API 条目没有可直接打开的本地文件")
-        target = Path(raw_path)
+        target = external_source(self.runtime, raw_path)
         if target.name.casefold() == "zotero.sqlite":
             raise HubError("FORBIDDEN", "禁止打开活跃 zotero.sqlite")
         if row["source_type"] == "jupyter" and _checkpoint(target):
             raise HubError("FORBIDDEN", "禁止打开检查点目录内的文件")
         try:
-            src_root = _source_path(source["source_type"], source["path"])
+            src_root = _source_path(self.runtime, source["source_type"], source["path"])
             plain_file(target)
             src_real = Path(_strip_prefix(os.path.realpath(src_root, strict=True)))
             target_real = Path(_strip_prefix(os.path.realpath(target, strict=True)))
@@ -646,13 +664,15 @@ def _backup_items(path, expected):
         return _zotero_items(list(records.values()))
 
 
-def _api_items(url, opener):
+def _api_items(url, opener, *, isolated):
     if not valid_zotero_url(url):
         invalid("仅允许本机 Zotero HTTP API")
     if opener is not None:
         with opener(url, timeout=3) as response:
             payload = _bounded_read(response, _JSON_LIMIT)
     else:
+        if isolated or test_host() is not None:
+            raise HubError("FORBIDDEN", "隔离模式须提供模拟 Zotero 接口")
         # 直接连接 IPv4 回环，绕过系统代理、DNS 和重定向，不转发任何凭据。
         parsed = urlsplit(url)
         target = parsed.path + ("?" + parsed.query if parsed.query else "")
