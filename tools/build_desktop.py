@@ -24,6 +24,7 @@ SOURCE = ROOT / "desktop"
 ENTRIES = {"MemoBridge.exe": "Shim.cs", "MemoBridgeMcp.exe": "McpShim.cs",
            "MemoBridgeUpdater.exe": "Updater.cs"}
 WINDOW = "MemoBridgeWindow.exe"
+INTERNAL = (*ENTRIES, WINDOW)
 PREFIX = "versions/" + VERSION + "/"
 PACKAGES = """annotated-types anyio attrs cffi click cryptography h11 httpcore2 httpx2 idna
     jsonschema jsonschema-specifications mcp mcp-types opentelemetry-api pycparser pydantic pydantic_core
@@ -149,17 +150,34 @@ def bytecode(name, data):
     return path, header + marshal.dumps(code)
 
 
-def make_zip(folder, sdk):
-    core = folder / "source.zip"
-    build(core)
+def extract_sdk(folder, sdk):
     with zipfile.ZipFile(sdk) as package:
         for name, member in BINARIES.items():
             out = folder / name
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(package.read(member))
+
+
+def compile_binaries(folder):
     compile_exe(folder, WINDOW, "Window.cs", "/r:" + CORE, "/r:" + FORMS)
     for target, source in ENTRIES.items():
         compile_exe(folder, target, source)
+
+
+def make_zip(folder, sdk, prebuilt=None):
+    core = folder / "source.zip"
+    build(core)
+    extract_sdk(folder, sdk)
+    if prebuilt is None:
+        compile_binaries(folder)
+    else:
+        for name in INTERNAL:
+            if not (prebuilt / name).is_file():
+                raise ValueError(f"缺少预编译入口 {name}")
+            data = read_file(prebuilt, name)
+            if not data.startswith(b"MZ"):
+                raise ValueError(f"预编译入口格式错误 {name}")
+            (folder / name).write_bytes(data)
     target = folder / "MemHub.zip"
     hashes = {}
     with zipfile.ZipFile(target, "x") as archive:
@@ -216,10 +234,41 @@ def provenance():
                 sources={name: sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
 
 
+def write_checksums(folder):
+    # 第二次签名只允许安装器摘要变化。便携包与清单必须仍属于原构建。
+    record = json.loads(read_file(folder, "BUILD.json"))
+    setup = "MemoBridge-Setup.exe"
+    hashes = {name: sha256(read_file(folder, name)).hexdigest()
+              for name in (setup, "MemoBridge-portable.zip", "MANIFEST.json")}
+    for name, digest in hashes.items():
+        if name != setup and record["outputs"][name] != digest:
+            raise ValueError(f"构建产物已变化 {name}")
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        if record["outputs"][setup] != hashes[setup]:
+            record["outputs"][setup] = hashes[setup]
+            proof = Path(temp) / "BUILD.json"
+            proof.write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8")
+            proof.replace(folder / proof.name)
+        hashes["BUILD.json"] = sha256(read_file(folder, "BUILD.json")).hexdigest()
+        sums = Path(temp) / "SHA256SUMS.txt"
+        sums.write_bytes("".join(f"{digest}  {name}\n" for name, digest in hashes.items()).encode("ascii"))
+        sums.replace(folder / sums.name)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=rehearsal_folder, help="仅用于新建 .test-* 隔离输出，不写 dist")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compile-binaries-only", action="store_true", help="只生成四个入口和待签 ZIP")
+    modes.add_argument("--prebuilt-binaries-dir", type=rehearsal_folder, help="从 .test-* 读取已编译入口")
+    modes.add_argument("--write-checksums", type=rehearsal_folder, help="刷新 .test-* 安装器摘要和 SHA256SUMS.txt")
     args = parser.parse_args()
+    if args.write_checksums:
+        if args.output_dir:
+            parser.error("--write-checksums 不能与 --output-dir 同用")
+        return write_checksums(args.write_checksums)
+    if (args.compile_binaries_only or args.prebuilt_binaries_dir) and not args.output_dir:
+        parser.error("分段构建须指定 --output-dir")
     if (sys.version_info[:3] != (3, 12, 3) or sys.maxsize < 2**32 or
             Path(sys.executable) != ROOT / ".venv/Scripts/python.exe" or metadata.version("mcp") != "2.3.0"):
         raise SystemExit("请使用已核验的项目环境")
@@ -234,7 +283,18 @@ def main():
         raise ValueError("不允许重定向发行目录")
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-desktop-") as temp:
         folder = Path(temp)
-        portable = make_zip(folder, sdk)
+        if args.compile_binaries_only:
+            extract_sdk(folder, sdk)
+            compile_binaries(folder)
+            if record != provenance():
+                raise ValueError("编译期间输入已变化")
+            output.mkdir()
+            with zipfile.ZipFile(output / "MemoBridge-binaries.zip", "x") as archive:
+                for name in INTERNAL:
+                    (folder / name).replace(output / name)
+                    archive.write(output / name, name)
+            return
+        portable = make_zip(folder, sdk, args.prebuilt_binaries_dir)
         compile_exe(folder, "MemoBridge-Setup.exe", "Setup.cs", "/r:System.IO.Compression.dll",
                     "/r:System.IO.Compression.FileSystem.dll", "/resource:MemHub.zip,MemHub.zip")
         if record != provenance():

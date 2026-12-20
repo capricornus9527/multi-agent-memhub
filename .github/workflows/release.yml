@@ -1,0 +1,246 @@
+name: Windows release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a GitHub Release after verification
+        type: boolean
+        default: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-binaries:
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.binaries.outputs.artifact-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.3'
+          architecture: x64
+      - &prepare
+        name: Prepare the pinned desktop environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv .venv
+          # Exact Windows wheels selected by build_desktop.PACKAGES and RUNTIME_SHA.
+          $packages = @'
+          annotated-types==0.8.0 anyio==4.16.0 attrs==26.1.0 cffi==2.1.1 click==8.5.1
+          cryptography==51.0.1 h11==0.16.0 httpcore2==2.18.1 httpx2==2.18.1 idna==3.22
+          jsonschema==4.26.0 jsonschema-specifications==2025.9.1 mcp==2.3.0 mcp-types==2.3.0
+          opentelemetry-api==1.46.1 pycparser==3.12 pydantic==2.14.4 pydantic_core==2.50.5
+          PyJWT==2.15.1 python-multipart==0.0.34 pywin32==312 referencing==0.37.0
+          rpds-py==2026.9.1 sse-starlette==3.7.1 starlette==1.10.0 truststore==0.10.5
+          typing_extensions==4.16.0 typing-inspection==0.4.5 uvicorn==0.56.0
+          '@
+          .\.venv\Scripts\python.exe -B -u -X utf8 -m pip install --only-binary=:all: --no-deps ($packages -split '\s+')
+          New-Item -ItemType Directory -Force .build/webview2 | Out-Null
+          $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4402.50/microsoft.web.webview2.1.0.4402.50.nupkg'
+          Invoke-WebRequest -Uri $url -OutFile .build/webview2/sdk.nupkg
+          .\.venv\Scripts\python.exe -B -u -X utf8 -c "from tools.build_desktop import ROOT, SDK_SHA, sha256, runtime_files; assert sha256((ROOT / '.build/webview2/sdk.nupkg').read_bytes()).hexdigest() == SDK_SHA; print('Verified runtime files', len(list(runtime_files())))"
+      - name: Run public tests
+        run: .\.venv\Scripts\python.exe -B -u -X utf8 -m unittest discover -s tests -t . -v
+
+      - name: Build unsigned release
+        if: vars.SIGNPATH_ENABLED != 'true'
+        run: .\.venv\Scripts\python.exe -B -u -X utf8 tools/build_desktop.py --output-dir .test-release
+      - name: Audit unsigned release
+        if: vars.SIGNPATH_ENABLED != 'true'
+        run: &audit .\.venv\Scripts\python.exe -B -u -X utf8 tools/audit_desktop.py --folder .test-release
+      - name: Write unsigned checksums
+        if: vars.SIGNPATH_ENABLED != 'true'
+        run: &checksums .\.venv\Scripts\python.exe -B -u -X utf8 tools/build_desktop.py --write-checksums .test-release
+      - uses: actions/upload-artifact@v4
+        if: vars.SIGNPATH_ENABLED != 'true'
+        with: &release
+          name: MemoBridge-release
+          if-no-files-found: error
+          include-hidden-files: true
+          path: |
+            .test-release/MemoBridge-portable.zip
+            .test-release/MemoBridge-Setup.exe
+            .test-release/MANIFEST.json
+            .test-release/BUILD.json
+            .test-release/SHA256SUMS.txt
+
+      - name: Compile only the four first-party executables
+        if: vars.SIGNPATH_ENABLED == 'true'
+        run: .\.venv\Scripts\python.exe -B -u -X utf8 tools/build_desktop.py --compile-binaries-only --output-dir .test-unsigned
+      - id: binaries
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binaries
+          path: .test-unsigned/MemoBridge-binaries.zip
+          include-hidden-files: true
+          if-no-files-found: error
+
+  sign-internal-binaries:
+    if: vars.SIGNPATH_ENABLED == 'true' && github.repository == 'capricornus9527/multi-agent-memhub'
+    needs: build-unsigned-binaries
+    runs-on: windows-latest
+    permissions: &sign-permissions
+      actions: read
+      contents: read
+    steps:
+      - &check-settings
+        name: Require both SignPath configurations
+        if: >-
+          !vars.SIGNPATH_ORGANIZATION_ID || !vars.SIGNPATH_PROJECT_SLUG ||
+          !vars.SIGNPATH_SIGNING_POLICY_BINARIES || !vars.SIGNPATH_ARTIFACT_CONFIG_BINARIES ||
+          !vars.SIGNPATH_SIGNING_POLICY_INSTALLER || !vars.SIGNPATH_ARTIFACT_CONFIG_INSTALLER
+        run: throw 'Incomplete SignPath configuration'
+      - uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_BINARIES }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_BINARIES }}
+          github-artifact-id: ${{ needs.build-unsigned-binaries.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-binaries
+          path: signed/MemoBridge-binaries.zip
+          if-no-files-found: error
+
+  package-installer:
+    needs: sign-internal-binaries
+    runs-on: windows-latest
+    outputs:
+      artifact-id: ${{ steps.installer.outputs.artifact-id }}
+    steps:
+      - *checkout
+      - *python
+      - *prepare
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-binaries
+          path: signed
+      - name: Verify all four Authenticode signatures
+        run: |
+          Expand-Archive signed/MemoBridge-binaries.zip .test-signed
+          foreach ($name in 'MemoBridge.exe','MemoBridgeMcp.exe','MemoBridgeUpdater.exe','MemoBridgeWindow.exe') {
+            if ((Get-AuthenticodeSignature -LiteralPath ".test-signed/$name").Status -ne 'Valid') {
+              throw "Invalid signature on $name"
+            }
+          }
+      - name: Rebuild both manifests and embed the new portable ZIP
+        run: .\.venv\Scripts\python.exe -B -u -X utf8 tools/build_desktop.py --prebuilt-binaries-dir .test-signed --output-dir .test-release
+      - run: *audit
+      - id: installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer
+          path: .test-release/MemoBridge-Setup.exe
+          include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: portable-and-records
+          include-hidden-files: true
+          if-no-files-found: error
+          path: |
+            .test-release/MemoBridge-portable.zip
+            .test-release/MANIFEST.json
+            .test-release/BUILD.json
+
+  sign-installer:
+    needs: package-installer
+    runs-on: windows-latest
+    permissions: *sign-permissions
+    steps:
+      - *check-settings
+      - uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_INSTALLER }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_INSTALLER }}
+          github-artifact-id: ${{ needs.package-installer.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-installer
+          path: signed/MemoBridge-Setup.exe
+          if-no-files-found: error
+
+  finalize-release:
+    needs: sign-installer
+    runs-on: windows-latest
+    steps:
+      - *checkout
+      - *python
+      - *prepare
+      - uses: actions/download-artifact@v4
+        with:
+          name: portable-and-records
+          path: .test-release
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed-installer
+          path: .test-release
+      - name: Verify installer signature
+        run: |
+          if ((Get-AuthenticodeSignature -LiteralPath .test-release/MemoBridge-Setup.exe).Status -ne 'Valid') {
+            throw 'Invalid installer signature'
+          }
+      - run: *checksums
+      - run: *audit
+      - uses: actions/upload-artifact@v4
+        with: *release
+
+  publish:
+    needs: [build-unsigned-binaries, finalize-release]
+    if: >-
+      !cancelled() && (github.event_name == 'push' || inputs.publish_release) &&
+      needs.build-unsigned-binaries.result == 'success' &&
+      ((vars.SIGNPATH_ENABLED == 'true' && needs.finalize-release.result == 'success') ||
+       (vars.SIGNPATH_ENABLED != 'true' && needs.finalize-release.result == 'skipped'))
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: MemoBridge-release
+          path: release
+      - name: Publish verified files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        run: |
+          $build = Get-Content -Raw release/BUILD.json | ConvertFrom-Json
+          $tag = $build.version
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $tag = $env:GITHUB_REF_NAME }
+          $notes = "MemoBridge $($build.version) (Windows x64)" + [Environment]::NewLine
+          $notes += "候选提交：$env:GITHUB_SHA" + [Environment]::NewLine
+          $notes += "[Code signing policy](https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/docs/CODE-SIGNING-POLICY.md)"
+          if ($env:SIGNED -eq 'true') {
+            $notes += [Environment]::NewLine + 'Free code signing provided by SignPath.io, certificate by SignPath Foundation'
+          } else {
+            $notes += [Environment]::NewLine + 'Unsigned build / 本次发布未签名'
+          }
+          $assets = Get-ChildItem -File release | Select-Object -ExpandProperty FullName
+          if ($assets.Count -ne 5) { throw 'Incomplete release' }
+          $options = @('--repo', $env:GITHUB_REPOSITORY, '--target', $env:GITHUB_SHA, '--title', "MemoBridge $tag", '--notes', $notes)
+          if ($build.channel -eq 'preview') { $options += '--prerelease' }
+          gh release create $tag @options @assets

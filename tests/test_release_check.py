@@ -12,6 +12,42 @@ from tools import audit_desktop, build_desktop, release_check
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_signing_stages_and_final_checksums(self):
+        import subprocess
+        import tempfile
+        from tests.common import FLAGS, PYTHON
+
+        root = release_check.ROOT
+        with tempfile.TemporaryDirectory(dir=root, prefix=".test-signing-") as temp:
+            folder = Path(temp)
+            cmd = [PYTHON, *FLAGS, "tools/build_desktop.py"]
+            result = subprocess.run([*cmd, "--prebuilt-binaries-dir", folder,
+                                     "--output-dir", temp + "-out"], cwd=root, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("缺少预编译入口", result.stderr.decode("utf-8"))
+            self.assertFalse(Path(temp + "-out").exists())
+
+            setup = folder / "MemoBridge-Setup.exe"
+            portable = folder / "MemoBridge-portable.zip"
+            manifest = folder / "MANIFEST.json"
+            proof = folder / "BUILD.json"
+            outputs = {}
+            for path in (setup, portable, manifest):
+                path.write_bytes(path.name.encode())
+                outputs[path.name] = sha256(path.read_bytes()).hexdigest()
+            proof.write_text(json.dumps(dict(outputs=outputs)), encoding="utf-8")
+            setup.write_bytes(b"replacement")
+            subprocess.run([*cmd, "--write-checksums", folder], cwd=root, check=True)
+            self.assertEqual(json.loads(proof.read_bytes())["outputs"][setup.name],
+                             sha256(setup.read_bytes()).hexdigest())
+            sums = folder / "SHA256SUMS.txt"
+            expected = "".join(f"{sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                               for p in (setup, portable, manifest, proof))
+            self.assertEqual(sums.read_bytes(), expected.encode("ascii"))
+            portable.write_bytes(b"different build")
+            with self.assertRaisesRegex(ValueError, "MemoBridge-portable.zip"):
+                build_desktop.write_checksums(folder)
+
     def test_desktop_output_boundary_and_named_resource(self):
         root = Path(self.enterContext(isolated()))
         for value in (release_check.ROOT / "dist", root / ".test-nested", release_check.ROOT.parent / ".test-other"):

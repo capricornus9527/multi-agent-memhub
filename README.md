@@ -152,7 +152,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 忆桥（MemoBridge）沿用原 MemHub 的用户根、项目声明与视图标记。新接入默认 MCP 服务键为 `capricornus_memobridge`，旧配置应先核对程序路径、参数与资料根，勿按服务名批量替换。同一平台不要重复加载指向同一实例的旧、新条目。
 
-自有代码与应用图标采用 [MIT 许可](LICENSE)。[圆桌头像](memhub/web_assets/rt_avatars/CREDITS.md)、[桌宠台词](addons/pet/DIALOGUE-LICENSE.txt)及第三方依赖各按对应声明处理。见[组件与素材声明](THIRD-PARTY.md)。
+自有代码与应用图标采用 [MIT 许可](LICENSE)。[圆桌头像](memhub/web_assets/rt_avatars/CREDITS.md)、[桌宠台词](addons/pet/DIALOGUE-LICENSE.txt)及第三方依赖各按对应声明处理。见[组件与素材声明](THIRD-PARTY.md)及[签名策略与隐私说明（Code signing policy）](https://github.com/capricornus9527/multi-agent-memhub/blob/HEAD/docs/CODE-SIGNING-POLICY.md)。
 
 ## 本地验证
 
