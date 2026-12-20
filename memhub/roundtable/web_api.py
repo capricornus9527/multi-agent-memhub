@@ -40,11 +40,11 @@ def _fields(args, required=(), optional=()):
 def _query(args):
     result = {}
     for key, value in args.items():
-        if key in ("meeting_id", "for_seat_id"):
+        if key in ("meeting_id", "for_seat_id", "scope"):
             result[key] = line(value, key)
-        elif key == "include_full":
+        elif key in ("include_full", "independent"):
             if value not in ("0", "1", "true", "false"):
-                invalid("include_full 须为布尔值")
+                invalid(f"{key} 须为布尔值")
             result[key] = value in ("1", "true")
         elif not re.fullmatch(r"-?[0-9]{1,19}", value):
             invalid(f"{key} 需要整数")
@@ -69,7 +69,7 @@ def get(server, route, args):
     if route == "rt_seats":
         return {"items": store.list_seats(), "gate_adapters": GATE_ADAPTERS}
     if route == "rt_context":
-        return engine.preview_context(**_fields(args, optional=("scope",)))
+        return engine.preview_context(**_query(_fields(args, optional=("scope", "independent"))))
     if route == "rt_meetings":
         params = _query(_fields(args, optional=("limit",)))
         return {"items": store.list_meetings(**params)}
@@ -85,7 +85,8 @@ def get(server, route, args):
 
 
 def _create(engine, body, *, initiator="manual"):
-    return engine.create_meeting(initiator=initiator, **_fields(body, ("request_id", *_CREATE), _OPTIONS))
+    options = (*_OPTIONS, "independent") if initiator == "manual" else _OPTIONS
+    return engine.create_meeting(initiator=initiator, **_fields(body, ("request_id", *_CREATE), options))
 
 
 def write(server, route, key, body):

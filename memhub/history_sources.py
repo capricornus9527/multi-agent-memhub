@@ -11,7 +11,9 @@ import tempfile
 import threading
 from urllib.parse import unquote
 
-from .config import checked_path, fixture_root, test_host
+from .config import checked_path, data_path, fixture_root, test_host
+from .coordination import read_state, save_state
+from .db import file_lock
 from .models import HubError, compact, invalid
 from .roundtable.win_job import WinJobObject
 from .scope import _strip_prefix
@@ -24,6 +26,65 @@ _AGY = ("acp", "--stdio", "--disable-telemetry", "--include-default-customizatio
         "--cloud_code_endpoint=http://127.0.0.1:1")
 _TIMEOUT = 20
 _MAX_BYTES = 8 * 1024 * 1024
+
+
+_COMMANDS = {"codex": "codex.exe", "antigravity": "agy.exe"}
+
+
+def executable(paths, source, *, injected=None, refresh=False):
+    """只查普通本机文件，绝不执行探针或搜索当前目录。缓存不构成授权。"""
+    host = test_host()
+    name = _COMMANDS.get(source)
+    if paths.isolated or host is not None:
+        if not paths.isolated or host is None or injected is None:
+            raise HubError("NOT_CONFIGURED", "隔离模式须显式注入模拟 CLI")
+        if fixture_root(paths.external(injected), host) != paths.sandbox:
+            invalid("模拟 CLI 跨越隔离夹具")
+    if not name and injected is None:
+        raise HubError("NOT_CONFIGURED", "该平台没有可用的本机历史读取接口")
+    cache = data_path(paths.user_root, "data", "history-cli.json")
+    saved = (read_state(cache) or {}).get(source)
+    if saved is not None and (not isinstance(saved, dict) or not isinstance(saved.get("path"), str)):
+        raise HubError("NOT_CONFIGURED", "CLI 缓存格式无效，请重新核验")
+    if injected is not None:
+        candidates = [Path(injected)]
+    elif saved and not refresh:
+        candidates = [Path(saved["path"])]
+    else:
+        candidates = [Path(folder) / name for folder in os.get_exec_path()
+                      if Path(folder).is_absolute() and len(Path(folder).drive) == 2]
+    for candidate in candidates:
+        try:
+            if injected is None and candidate.name.casefold() != name:
+                continue
+            path = checked_path(candidate)
+            if not path.is_file() or path.suffix.lower() != ".exe":
+                continue
+            info = path.stat()
+        except (OSError, HubError):
+            continue
+        record = dict(path=str(path), identity=[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
+        if saved == record:
+            return path
+        if saved and not refresh and (injected is None or saved["path"] == str(path)):
+            break
+        with file_lock(cache.with_suffix(".lock")):
+            state = read_state(cache) or {}
+            if state.get(source) not in (saved, record):
+                raise HubError("VERSION_CONFLICT", "CLI 缓存已变化，请重新自检")
+            state[source] = record
+            save_state(cache, state)
+        return path
+    reason = "缓存路径失效或程序已变化，请执行 history probe 重新核验" if saved else "未找到可用的本机程序，请检查 PATH"
+    raise HubError("NOT_CONFIGURED", f"{name or source} {reason}")
+
+
+def default_profile(paths, source):
+    if paths.isolated or test_host() is not None:
+        raise HubError("NOT_CONFIGURED", "隔离模式须显式注入模拟来源目录")
+    if source == "codex":
+        return Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
+    return Path(os.getenv("GEMINI_HOME") or Path.home())
 
 
 def _digest(value):
@@ -61,6 +122,31 @@ def _environment(profile, temp, codex):
     return env
 
 
+def source_identity(codex, profile, binary, desktop):
+    """仅比较目录、程序与连接标志的文件身份和修订，不打开账号文件。"""
+    signals = ("config.toml", "auth.json") if codex else (
+        ".gemini/google_accounts.json", ".gemini/antigravity-cli/settings.json",
+        ".gemini/antigravity-cli/auth.json")
+    parts = [codex]
+    if desktop:
+        signals = (".gemini/google_accounts.json", ".gemini/antigravity",
+                   ".gemini/antigravity/settings.json", ".gemini/antigravity/auth.json")
+        parts.append("antigravity-desktop")
+    try:
+        for path in (profile, binary, *(profile / name for name in signals)):
+            try:
+                info = checked_path(path).stat()
+            except FileNotFoundError:
+                if path == profile or path == binary:
+                    _unavailable()
+                continue
+            parts.append((os.path.normcase(path), info.st_dev, info.st_ino,
+                          None if path == profile or path.is_dir() else (info.st_mtime_ns, info.st_size)))
+    except OSError:
+        _unavailable()
+    return _digest(parts)
+
+
 class _History:
     def __init__(self, codex, profile, workspace, binary, proc, job, *, desktop=False):
         self.desktop = desktop
@@ -79,28 +165,7 @@ class _History:
         self.connection = self.identity()
 
     def identity(self):
-        """仅比较目录、程序与连接标志的文件身份和修订，不打开账号文件。"""
-        signals = ("config.toml", "auth.json") if self.codex else (
-            ".gemini/google_accounts.json", ".gemini/antigravity-cli/settings.json",
-            ".gemini/antigravity-cli/auth.json")
-        parts = [self.codex]
-        if self.desktop:
-            signals = (".gemini/google_accounts.json", ".gemini/antigravity",
-                       ".gemini/antigravity/settings.json", ".gemini/antigravity/auth.json")
-            parts.append("antigravity-desktop")
-        try:
-            for path in (self.profile, self.binary, *(self.profile / name for name in signals)):
-                try:
-                    info = checked_path(path).stat()
-                except FileNotFoundError:
-                    if path == self.profile or path == self.binary:
-                        _unavailable()
-                    continue
-                parts.append((os.path.normcase(path), info.st_dev, info.st_ino,
-                              None if path == self.profile or path.is_dir() else (info.st_mtime_ns, info.st_size)))
-        except OSError:
-            _unavailable()
-        return _digest(parts)
+        return source_identity(self.codex, self.profile, self.binary, self.desktop)
 
     def cancel(self):
         self.cancelled.set()
@@ -270,7 +335,7 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
             invalid("历史来源缺少隔离标志或模拟宿主")
         root = fixture_root(profile, host)
         scratch_root = scratch_root or Path(profile).parent
-        if any(fixture_root(p, host) != root for p in (workspace, scratch_root)):
+        if any(fixture_root(p, host) != root for p in (workspace, scratch_root, binary)):
             invalid("历史来源跨越隔离夹具")
     profile, workspace, binary = map(checked_path, (profile, workspace, binary))
     if not profile.is_dir() or not workspace.is_dir() or not binary.is_file():

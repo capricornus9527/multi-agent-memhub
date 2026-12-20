@@ -55,7 +55,61 @@ def _center(body, needles):
     return 0
 
 
-def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None):
+_QUOTAS = {"constraint": 20, "related": 55, "handoff": 15, "review": 10}
+_OUTPUT_ORDER = ("constraint", "related", "review", "handoff")
+
+
+def select_groups(groups, limit):
+    """先为各非空类留一席，余下按配额补位。单条预算保持硬约束优先。"""
+    counts = dict.fromkeys(_QUOTAS, 0)
+    for _ in range(limit):
+        available = [k for k in _QUOTAS if counts[k] < len(groups[k])]
+        if not available:
+            break
+        key = min(available, key=lambda k: (counts[k] + 1) / _QUOTAS[k] if counts[k] else 0)
+        counts[key] += 1
+    return [(k, item) for k in _OUTPUT_ORDER for item in groups[k][:counts[k]]]
+
+
+def _allocate(groups, rows, available, mode):
+    """按序列化成本分配。首项元数据是可用下限，短类先退还用不完的额度。"""
+    def cost(row):
+        size, units = _size(compact(row))
+        return size if mode == "utf8_bytes" else (units + 13) // 14
+
+    demand, minimum = {}, {}
+    for key, row in zip(groups, rows):
+        demand[key] = demand.get(key, 0) + cost(row)
+        if key not in minimum:
+            minimum[key] = cost(dict(row, body=row["body"][:16]))
+    if len(demand) < 2 or sum(demand.values()) <= available:
+        return None
+    quotas = dict.fromkeys(demand, 0)
+    # 极小预算无法容纳所有类别时，先保证静态约束和直接相关项。
+    left = available
+    active = []
+    for k in _QUOTAS:
+        if k in demand and minimum[k] <= left:
+            active.append(k)
+            left -= minimum[k]
+    if len(active) < 2:
+        return None
+    while active:
+        weight = sum(_QUOTAS[k] for k in active)
+        share = {k: available * _QUOTAS[k] // weight for k in active}
+        small = next((k for k in active if share[k] < minimum[k]), None)
+        spare = next((k for k in active if share[k] >= demand[k]), None)
+        key = small or spare
+        if not key:
+            quotas.update(share)
+            break
+        quotas[key] = minimum[key] if small else demand[key]
+        available -= quotas[key]
+        active.remove(key)
+    return quotas
+
+
+def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None, *, groups=None):
     """按排名装填，二分搜索围绕命中位置的最大正文窗口。"""
     validate_budget(token_budget, budget_mode)
     items = []
@@ -85,7 +139,9 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
 
     def fits(item, shortened):
         b, u = _size(compact(item))
-        meta = measure(len(items) + 1, shortened, total_bytes + b, units + u)
+        if quotas and (b if budget_mode == "utf8_bytes" else (u + 13) // 14) > quotas[key]:
+            return False
+        meta = measure(len(items) + 1, shortened or cut, total_bytes + b, units + u)
         return meta["used_budget"] <= token_budget
 
     # 极小预算可能连完整路径都容不下。优先保留冲突状态和建议名称。
@@ -100,12 +156,31 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
         if measure(0, False, 0, 0)["used_budget"] > token_budget:
             invalid("预算不足以容纳附加字段")
 
-    for row in rows:
+    quotas = None
+    if groups:
+        # measure 已计逗号和附加字段。留出最终预算统计数字增长的空间。
+        available = token_budget - measure(len(rows), True, 0, 0)["used_budget"] - 12
+        quotas = _allocate(groups, rows, available, budget_mode)
+    for index, row in enumerate(rows):
+        key = groups[index] if groups else None
+        if quotas and not quotas[key]:
+            continue
         if not fits(row, False):
+            # 旧客户端的窄窗口仍需能看到命中原文。仅当连最小片段都放不下时省去空字段。
+            if not fits(dict(row, body=""), True):
+                row = dict(row)
+                if row.get("review_after") is None:
+                    row.pop("review_after", None)
+                if row.get("evidence"):
+                    row["evidence_count"] = len(row["evidence"])
+                row.pop("evidence", None)
+                if not fits(dict(row, body=""), True):
+                    row = {k: v for k, v in row.items() if v is not None and v != []}
+                cut = True
             body = row["body"]
             center = _center(body, needles)
             # 随长度增加，窗口只向两侧扩展，JSON 转义后成本也单调。
-            low, high = 0, min(len(body) - 1, token_budget * 4)
+            low, high = 0, min(len(body), token_budget * 4)
             best = None
             while low <= high:
                 length = (low + high) // 2
@@ -117,6 +192,8 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
                 else:
                     high = length - 1
             if best is None:
+                if quotas:
+                    continue
                 break
             row = best
             cut = True
@@ -124,8 +201,12 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
         total_bytes += b
         units += u
         items.append(row)
-        if cut:
+        if quotas:
+            quotas[key] -= b if budget_mode == "utf8_bytes" else (u + 13) // 14
+        elif cut:
             break
+    if extra_meta and not any(r.get("pinned") for r in items):
+        extra_meta = {k: v for k, v in extra_meta.items() if k != "pinned_heading"}
     result = measure(len(items), cut, total_bytes, units)
     result["items"] = items
     payload = compact(result)

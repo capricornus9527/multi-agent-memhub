@@ -2,8 +2,9 @@
 import argparse
 import base64
 from hashlib import sha256
-from importlib import metadata
+from importlib import metadata, util
 import json
+import marshal
 import os
 from pathlib import Path
 import subprocess
@@ -11,12 +12,19 @@ import sys
 import tempfile
 import zipfile
 
-from release_check import ROOT, VERSION, CHANNEL, build, _manifest
+if __package__:
+    from .release_check import ROOT, VERSION, CHANNEL, COMPATIBILITY, CANARY, build, _manifest
+else:
+    from release_check import ROOT, VERSION, CHANNEL, COMPATIBILITY, CANARY, build, _manifest
 
 SDK = "1.0.4402.50"
 SDK_SHA = "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b"
 CSC = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 SOURCE = ROOT / "desktop"
+ENTRIES = {"MemoBridge.exe": "Shim.cs", "MemoBridgeMcp.exe": "McpShim.cs",
+           "MemoBridgeUpdater.exe": "Updater.cs"}
+WINDOW = "MemoBridgeWindow.exe"
+PREFIX = "versions/" + VERSION + "/"
 PACKAGES = """annotated-types anyio attrs cffi click cryptography h11 httpcore2 httpx2 idna
     jsonschema jsonschema-specifications mcp mcp-types opentelemetry-api pycparser pydantic pydantic_core
     PyJWT python-multipart pywin32 referencing rpds-py sse-starlette starlette truststore typing_extensions
@@ -107,7 +115,7 @@ def _runtime_candidates():
 
 
 def compile_exe(folder, target, source, *args):
-    # 两个程序的文件属性与内嵌清单共用同一版本来源。
+    # 所有入口的文件属性与内嵌清单共用同一版本来源。
     version = VERSION.removeprefix("v")
     if len(version.split(".")) != 3 or not all(part.isdecimal() and int(part) < 65535
                                                 for part in version.split(".")) or CHANNEL not in ("stable", "preview"):
@@ -120,12 +128,25 @@ def compile_exe(folder, target, source, *args):
         f'[assembly: AssemblyFileVersion("{version}.0")]\n'
         f'[assembly: AssemblyInformationalVersion("{version}{"" if CHANNEL == "stable" else "-preview"}")]\n',
         encoding="utf-8-sig")
-    cmd = [str(CSC), "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/codepage:65001",
+    kind = "exe" if source == "McpShim.cs" else "winexe"
+    cmd = [str(CSC), "/nologo", "/target:" + kind, "/platform:x64", "/optimize+", "/codepage:65001",
            "/win32manifest:" + str(SOURCE / "app.manifest"),
            "/win32icon:" + str(ROOT / "memhub/web_assets/icon.ico"), "/out:" + target,
-           "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:Microsoft.CSharp.dll",
-           *args, str(attributes), str(SOURCE / "DpiForm.cs"), str(SOURCE / "Shortcuts.cs"), str(SOURCE / source)]
+           "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll", "/r:Microsoft.CSharp.dll", "/r:System.Web.Extensions.dll",
+           *args, str(attributes), str(SOURCE / "DpiForm.cs"), str(SOURCE / "Shortcuts.cs"),
+           str(SOURCE / "Layout.cs"), str(SOURCE / source)]
     subprocess.run(cmd, cwd=folder, env=dict(os.environ, TMP=str(folder), TEMP=str(folder)), check=True)
+
+
+def bytecode(name, data):
+    # 固定 CPython 3.12 的 PEP 552 unchecked-hash 格式。仅编译已核对的源字节，
+    # 不读取本机缓存，不向构建源目录写文件，代码对象只携带包内相对路径。
+    if sys.pycache_prefix is not None:
+        raise ValueError("桌面构建不接受外部字节码缓存目录")
+    path = Path(util.cache_from_source(name, optimization="")).as_posix()
+    code = compile(data, name, "exec", dont_inherit=True, optimize=0)
+    header = util.MAGIC_NUMBER + (1).to_bytes(4, "little") + util.source_hash(data)
+    return path, header + marshal.dumps(code)
 
 
 def make_zip(folder, sdk):
@@ -136,24 +157,37 @@ def make_zip(folder, sdk):
             out = folder / name
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(package.read(member))
-    compile_exe(folder, "MemoBridge.exe", "Window.cs", "/r:" + CORE, "/r:" + FORMS)
+    compile_exe(folder, WINDOW, "Window.cs", "/r:" + CORE, "/r:" + FORMS)
+    for target, source in ENTRIES.items():
+        compile_exe(folder, target, source)
     target = folder / "MemHub.zip"
     hashes = {}
     with zipfile.ZipFile(target, "x") as archive:
         def add(name, data):
-            if name in hashes or b"MEMHUB_PRIVATE_RELEASE_CANARY" in data:
+            if name in hashes or CANARY in data:
                 raise ValueError("重复文件或本机测试标记 " + name)
             hashes[name] = sha256(data).hexdigest()
             archive.writestr(zipfile.ZipInfo(name), data, compress_type=zipfile.ZIP_DEFLATED)
 
+        def add_version(name, data):
+            add(PREFIX + name, data)
+            if name.startswith(("memhub/", "runtime/")) and name.endswith(".py"):
+                cache, compiled = bytecode(name, data)
+                add(PREFIX + cache, compiled)
+
         with zipfile.ZipFile(core) as source:
             for name in source.namelist():
                 if name != "MANIFEST.json":
-                    add(name, source.read(name))
-        for name in [*BINARIES, "MemoBridge.exe"]:
-            add(name, (folder / name).read_bytes())
+                    add_version(name, source.read(name))
+        for name in [*BINARIES, WINDOW]:
+            add_version(name, (folder / name).read_bytes())
         for name, data in runtime_files():
-            add("runtime/" + name, data)
+            add_version("runtime/" + name, data)
+        version_files = {name.removeprefix(PREFIX): value for name, value in hashes.items()}
+        add(PREFIX + "MANIFEST.json", _manifest(dict(version=VERSION, files=version_files)))
+        for name in ENTRIES:
+            add(name, (folder / name).read_bytes())
+        add("active.json", json.dumps(dict(active=VERSION, previous=None)).encode())
         archive.writestr(zipfile.ZipInfo("MANIFEST.json"), _manifest(dict(version=VERSION, files=hashes)))
     with zipfile.ZipFile(target) as check:
         if (len({name.casefold() for name in check.namelist()}) != len(hashes) + 1 or
@@ -171,13 +205,14 @@ def rehearsal_folder(value):
 
 
 def provenance():
-    files = ["desktop/Setup.cs", "desktop/Shortcuts.cs", "desktop/Window.cs", "desktop/DpiForm.cs",
+    files = ["desktop/Setup.cs", "desktop/Shortcuts.cs", "desktop/Window.cs", "desktop/DpiForm.cs", "desktop/Layout.cs",
+             *("desktop/" + source for source in ENTRIES.values()),
              "desktop/app.manifest",
              "tools/build_desktop.py", "tools/release_check.py", "memhub/web_assets/icon.ico",
              "memhub/version.py"]
     return dict(version=VERSION, channel=CHANNEL, python=sys.version.split()[0], architecture="x64",
                 compiler=CSC.name, compiler_sha256=sha256(CSC.read_bytes()).hexdigest(),
-                sdk=SDK, sdk_sha256=SDK_SHA, runtime_sha256=RUNTIME_SHA,
+                sdk=SDK, sdk_sha256=SDK_SHA, runtime_sha256=RUNTIME_SHA, **COMPATIBILITY,
                 sources={name: sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
 
 
@@ -204,7 +239,8 @@ def main():
                     "/r:System.IO.Compression.FileSystem.dll", "/resource:MemHub.zip,MemHub.zip")
         if record != provenance():
             raise ValueError("编译期间输入已变化")
-        record["outputs"] = {"MemoBridge.exe": sha256((folder / "MemoBridge.exe").read_bytes()).hexdigest()}
+        record["outputs"] = {name: sha256((folder / name.removeprefix(PREFIX)).read_bytes()).hexdigest()
+                             for name in (*ENTRIES, PREFIX + WINDOW)}
         with zipfile.ZipFile(portable) as archive:
             manifest = archive.read("MANIFEST.json")
         output.mkdir(exist_ok=args.output_dir is None)

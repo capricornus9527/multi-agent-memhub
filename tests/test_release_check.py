@@ -1,22 +1,18 @@
 """只用合成安装树演练发行边界。"""
 from hashlib import sha256
+from importlib.machinery import SourceFileLoader
 import json
 from pathlib import Path
+import py_compile
 import unittest
 import zipfile
 
 from tests.common import isolated
-from tools import release_check
+from tools import audit_desktop, build_desktop, release_check
 
 
 class ReleaseTests(unittest.TestCase):
     def test_desktop_output_boundary_and_named_resource(self):
-        import sys
-        from unittest.mock import patch
-        with patch.dict(sys.modules, release_check=release_check):
-            from tools import build_desktop
-            with patch.dict(sys.modules, build_desktop=build_desktop):
-                from tools import audit_desktop
         root = Path(self.enterContext(isolated()))
         for value in (release_check.ROOT / "dist", root / ".test-nested", release_check.ROOT.parent / ".test-other"):
             with self.assertRaises(ValueError):
@@ -29,8 +25,6 @@ class ReleaseTests(unittest.TestCase):
     def test_runtime_rejects_unreviewed_local_files(self):
         import sys
         from unittest.mock import patch
-        with patch.dict(sys.modules, release_check=release_check):
-            from tools import build_desktop
         folder = Path(self.enterContext(isolated()))
         for name in ("DLLs/unlisted.dll", "Lib/json/notes.py", "tcl/tk8.6/notes.txt"):
             target = folder / name
@@ -41,6 +35,27 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(build_desktop.runtime_files())
 
+    def test_precompiled_cache_matches_readonly_cpython_format(self):
+        root = Path(self.enterContext(isolated()))
+        data = b"class Example:\n    label = 'ready'\n"
+        for name in ("memhub/example.py", "runtime/Lib/example.py"):
+            source = root / name
+            source.parent.mkdir(parents=True)
+            source.write_bytes(data)
+            expected = Path(py_compile.compile(str(source), dfile=name, doraise=True,
+                            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH))
+            cache, generated = build_desktop.bytecode(name, data)
+            self.assertEqual(cache, expected.relative_to(root).as_posix())
+            self.assertEqual(generated, expected.read_bytes())
+            self.assertNotIn(str(root).encode(), generated)
+            # 解压会改变时间戳。在 -B 下刻意破坏合成源码，仅命中预编译缓存才能运行。
+            expected.write_bytes(generated)
+            source.write_bytes(b"invalid syntax!")
+            loader = SourceFileLoader("example", str(source))
+            namespace = {}
+            exec(loader.get_code("example"), namespace)
+            self.assertEqual(namespace["Example"].label, "ready")
+
     def test_release_delivers_brand_license_and_complete_icon(self):
         import struct
         folder = Path(self.enterContext(isolated()))
@@ -48,8 +63,13 @@ class ReleaseTests(unittest.TestCase):
         report = release_check.build(output)
         self.assertEqual(report["broken_link_files"], [])
         with zipfile.ZipFile(output) as archive:
+            from memhub.version import CHANNEL, VERSION
             manifest = json.loads(archive.read("MANIFEST.json"))
-            self.assertEqual((manifest["version"], manifest["channel"]), ("v1.0.0", "stable"))
+            self.assertEqual((manifest["version"], manifest["channel"]), (VERSION, CHANNEL))
+            self.assertEqual((manifest["data_schema_min"], manifest["data_schema_max"]), (5, 5))
+            self.assertIs(manifest["requires_exclusive_upgrade"], False)
+            self.assertIn("memhub/evidence.py", manifest["files"])
+            self.assertFalse(any(name.endswith(".pyc") for name in manifest["files"]))
             self.assertIn("MIT License", archive.read("LICENSE").decode())
             self.assertIn("<title>忆桥 MemoBridge", archive.read("memhub/web_assets/index.html").decode())
             self.assertIn("capricornus_memobridge", archive.read("memhub/platforms.py").decode())
@@ -88,7 +108,10 @@ class ReleaseTests(unittest.TestCase):
         report = inventory()
         names = set(report["files"])
         self.assertFalse(report["public_ready"])
-        self.assertTrue({"desktop/Window.cs", "tools/render_icon.ps1", "tools/build_desktop.py"} <= names)
+        self.assertEqual(report["findings"], {})
+        self.assertTrue({"desktop/Window.cs", "tools/render_icon.ps1", "tools/build_desktop.py",
+                         "desktop/Shim.cs", "desktop/McpShim.cs", "desktop/Layout.cs",
+                         "desktop/Updater.cs", "tests/test_desktop_updater.py"} <= names)
         self.assertFalse(release_check.FILES.intersection(report["source_only"]))
         self.assertFalse(any(name.startswith(("data/", "views/", "integrations/", ".build/", "dist/"))
                              or name.endswith((".sqlite3", ".log", ".lnk")) for name in names))

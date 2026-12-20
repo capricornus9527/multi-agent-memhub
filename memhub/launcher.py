@@ -141,7 +141,7 @@ def start_desktop(paths, port, autostart_pet):
     args = [str(desktop), *paths.arguments(), "--port", str(port)]
     if not autostart_pet:
         args.append("--no-pet")
-    subprocess.Popen(args, cwd=paths.install_root, creationflags=subprocess.CREATE_NO_WINDOW)
+    subprocess.Popen(args, cwd=desktop.parent, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def open_window(url, *, app_mode=True, browser_finder=None, popen=None, webbrowser_open=None):
@@ -164,8 +164,9 @@ def open_window(url, *, app_mode=True, browser_finder=None, popen=None, webbrows
 
 def shortcut_plan(root=None, *, name="MemoBridge 管理台"):
     paths = runtime(root)
-    path = project_path(checked_path(paths.install_root / (validate_shortcut_name(name) + ".lnk")))
     desktop = None if paths.isolated else desktop_program(paths.install_root)
+    folder = desktop.parent if desktop else paths.install_root
+    path = project_path(checked_path(folder / (validate_shortcut_name(name) + ".lnk")))
     if desktop is not None:
         return {"shortcut": str(path), "target": str(desktop),
                 "arguments": subprocess.list2cmdline(paths.arguments())}
@@ -183,10 +184,10 @@ def create_shortcut(root=None, *, name="MemoBridge 管理台"):
     path = Path(plan["shortcut"])
     paths.install_root.mkdir(parents=True, exist_ok=True)
     icon = ROOT / "memhub" / "web_assets" / "icon.ico"
-    if Path(plan["target"]).parent == paths.install_root:
+    if Path(plan["target"]).parent == path.parent:
         icon = Path(plan["target"])
     env = dict(os.environ, MEMHUB_LINK=str(path), MEMHUB_TARGET=plan["target"], MEMHUB_ARGS=plan["arguments"],
-               MEMHUB_WORKDIR=str(paths.install_root), MEMHUB_ICON=str(icon))
+               MEMHUB_WORKDIR=str(path.parent), MEMHUB_ICON=str(icon))
     encoded = base64.b64encode(_SHORTCUT.encode("utf-16le")).decode("ascii")
     try:
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"

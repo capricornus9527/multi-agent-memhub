@@ -8,8 +8,12 @@ import subprocess
 from pathlib import PurePosixPath
 import zipfile
 
-from build_desktop import BINARIES, PACKAGES, SDK_SHA, metadata, runtime_files, verify_runtime, rehearsal_folder, provenance
-from release_check import CHANNEL, FILES, ROOT, VERSION
+if __package__:
+    from . import build_desktop as builder
+    from .release_check import CHANNEL, FILES, ROOT, VERSION, _manifest
+else:
+    import build_desktop as builder
+    from release_check import CHANNEL, FILES, ROOT, VERSION, _manifest
 
 
 def digest(data):
@@ -24,27 +28,22 @@ def unique(pairs):
 
 
 def resource_hash(setup):
-    # 只读托管 PE 元数据，不载入或执行安装器程序集。
+    # 使用系统 .NET Framework 的只反射上下文。禁止执行安装器代码及读取外链资源。
     script = r"""
 $ErrorActionPreference='Stop'
-$stream=[IO.File]::OpenRead($env:MEMHUB_AUDIT_SETUP)
+$assembly=[Reflection.Assembly]::ReflectionOnlyLoad([IO.File]::ReadAllBytes($env:MEMHUB_AUDIT_SETUP))
+$names=$assembly.GetManifestResourceNames()
+if (!$assembly.ReflectionOnly -or $names.Length -ne 1 -or $names[0] -cne 'MemHub.zip') { throw 'invalid resource' }
+$info=$assembly.GetManifestResourceInfo('MemHub.zip')
+if ($info.FileName -or $info.ReferencedAssembly -or [int]$info.ResourceLocation -ne 5) { throw 'linked resource' }
+$stream=$assembly.GetManifestResourceStream('MemHub.zip')
+$hash=[Security.Cryptography.SHA256]::Create()
 try {
- $pe=[System.Reflection.PortableExecutable.PEReader]::new($stream)
- $metadata=[System.Reflection.Metadata.PEReaderExtensions]::GetMetadataReader($pe)
- $resources=$pe.GetSectionData($pe.PEHeaders.CorHeader.ResourcesDirectory.RelativeVirtualAddress)
- $count=0
- foreach ($handle in $metadata.ManifestResources) {
-  $resource=$metadata.GetManifestResource($handle)
-  if ($metadata.GetString($resource.Name) -ne 'MemHub.zip' -or !$resource.Implementation.IsNil) { throw 'invalid resource' }
-  $reader=$resources.GetReader([int]$resource.Offset, $resources.Length-[int]$resource.Offset)
-  $bytes=$reader.ReadBytes($reader.ReadInt32())
-  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
-  $count++
- }
- if ($count -ne 1) { throw 'unexpected resource count' }
-} finally { $stream.Dispose() }
+ [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '')
+} finally { $stream.Dispose(); $hash.Dispose() }
 """
-    result = subprocess.run(["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+    shell = os.path.join(os.environ["WINDIR"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", script],
                             capture_output=True, timeout=45, env=dict(os.environ, MEMHUB_AUDIT_SETUP=str(setup)))
     if result.returncode:
         raise ValueError("无法核对安装器嵌入资源")
@@ -53,12 +52,12 @@ try {
 
 def inspect(details=False, folder=None):
     rehearsal = folder is not None
-    folder = rehearsal_folder(folder) if rehearsal else ROOT / "dist"
+    folder = builder.rehearsal_folder(folder) if rehearsal else ROOT / "dist"
     # 只允许默认 dist 比对历史样本。新版缺少其中一项时不能混配或回退。
     legacy = not rehearsal and not any((folder / name).exists() for name in
         ("MemoBridge-portable.zip", "MemoBridge-Setup.exe", "BUILD.json"))
     brand = "MemHub" if legacy else "MemoBridge"
-    executable = brand + ".exe"
+    prefix = "" if legacy else builder.PREFIX
     portable = folder / (brand + "-portable.zip")
     installer = folder / (brand + "-Setup.exe")
     setup = installer.read_bytes()
@@ -66,18 +65,27 @@ def inspect(details=False, folder=None):
     if setup.count(payload) != 1 or resource_hash(installer) != digest(payload):
         raise ValueError("安装器与便携版不一致")
     sdk = ROOT / ".build/webview2/sdk.nupkg"
-    if digest(sdk.read_bytes()) != SDK_SHA:
+    if digest(sdk.read_bytes()) != builder.SDK_SHA:
         raise ValueError("WebView2 SDK 摘要不符")
-    expected = {name: ("core", digest((ROOT / name).read_bytes())) for name in FILES}
-    with zipfile.ZipFile(sdk) as source:
-        for name, member in BINARIES.items():
-            expected[name] = ("WebView2", digest(source.read(member)))
-    expected[executable] = ("compiled", None)
-    for name, data in runtime_files():
-        path = "runtime/" + name
-        if path in expected:
+    expected = {}
+
+    def add(name, data, group):
+        if prefix + name in expected:
             raise ValueError("运行时清单重复")
-        expected[path] = ("runtime", digest(data))
+        expected[prefix + name] = (group, digest(data))
+        if not legacy and name.startswith(("memhub/", "runtime/")) and name.endswith(".py"):
+            cache, compiled = builder.bytecode(name, data)
+            expected[prefix + cache] = ("bytecode", digest(compiled))
+
+    for name in FILES:
+        add(name, (ROOT / name).read_bytes(), "core")
+    with zipfile.ZipFile(sdk) as source:
+        for name, member in builder.BINARIES.items():
+            add(name, source.read(member), "WebView2")
+    for name, data in builder.runtime_files():
+        add("runtime/" + name, data, "runtime")
+    executables = ["MemHub.exe"] if legacy else [*builder.ENTRIES, prefix + builder.WINDOW]
+    expected.update({name: ("compiled", None) for name in executables})
     with zipfile.ZipFile(portable) as archive:
         names = archive.namelist()
         if len({n.casefold() for n in names}) != len(names):
@@ -85,7 +93,13 @@ def inspect(details=False, folder=None):
         raw = archive.read("MANIFEST.json")
         manifest = json.loads(raw, object_pairs_hook=unique)
         hashes = manifest["files"]
-        verify_runtime(hashes)
+        if not legacy:
+            inner = {name.removeprefix(prefix): value for name, value in hashes.items()
+                     if name.startswith(prefix) and name != prefix + "MANIFEST.json"}
+            expected[prefix + "MANIFEST.json"] = ("metadata", digest(_manifest(dict(version=VERSION, files=inner))))
+            expected["active.json"] = ("metadata", digest(json.dumps(dict(active=VERSION, previous=None)).encode()))
+            if raw != _manifest(dict(version=VERSION, files=hashes)):
+                raise ValueError("桌面包清单、渠道或数据兼容范围异常")
         if set(names) != set(hashes) | {"MANIFEST.json"} or "MANIFEST.json" in hashes:
             raise ValueError("实物与内嵌清单不符")
         rows = []
@@ -102,9 +116,9 @@ def inspect(details=False, folder=None):
                       else "equal" if reference == actual else "changed")
             rows.append(dict(path=name, group=group, status=status, sha256=actual, reference=reference))
     packages = {}
-    for package in PACKAGES:
-        dist = metadata.distribution(package)
-        licenses = ["runtime/Lib/site-packages/" + str(f) for f in dist.files
+    for package in builder.PACKAGES:
+        dist = builder.metadata.distribution(package)
+        licenses = [prefix + "runtime/Lib/site-packages/" + str(f) for f in dist.files
                     if ".dist-info/" in str(f) and any(t in str(f).lower() for t in ("license", "notice", "copying"))]
         packages[package] = dict(version=dist.version, notices=len(licenses),
                                  present=bool(licenses) and all(n in hashes for n in licenses))
@@ -115,15 +129,17 @@ def inspect(details=False, folder=None):
                   packages=len(packages), notices=sum(p["notices"] for p in packages.values()),
                   review=[n for n, p in packages.items() if not p["present"]])
     proof = folder / "BUILD.json"
-    if rehearsal or proof.exists():
+    if not legacy:
         external = folder / "MANIFEST.json"
         if (external.is_symlink() or not external.is_file() or external.stat().st_nlink != 1
                 or external.read_bytes() != raw):
             raise ValueError("旁置清单缺失或与便携包不一致")
         record = json.loads(proof.read_bytes(), object_pairs_hook=unique)
-        expected_record = dict(provenance(), outputs={"MANIFEST.json": digest(raw), executable: hashes[executable],
+        expected_record = dict(builder.provenance(), outputs={"MANIFEST.json": digest(raw),
+                               **{name: hashes.get(name) for name in executables},
                                installer.name: digest(setup), portable.name: digest(payload)})
-        if (record != expected_record or report["changed"] or report["review"]
+        if (json.dumps(record, sort_keys=True) != json.dumps(expected_record, sort_keys=True)
+                or report["changed"] or report["review"]
                 or report["version"] != VERSION or report["channel"] != CHANNEL):
             raise ValueError("构建记录、来源或实物有差异")
         report["provenance"] = "matched"
@@ -139,6 +155,6 @@ def inspect(details=False, folder=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--details", action="store_true", help="逐项列出实物和本地来源摘要")
-    parser.add_argument("--folder", type=rehearsal_folder)
+    parser.add_argument("--folder", type=builder.rehearsal_folder)
     args = parser.parse_args()
     print(json.dumps(inspect(args.details, args.folder), ensure_ascii=False, indent=2))

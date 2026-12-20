@@ -4,7 +4,7 @@ import json
 import re
 from types import SimpleNamespace
 
-from ..context_pack import build_context_pack, build_user_card, redact_outbound_text
+from ..context_pack import INDEPENDENT_HEADING, build_context_pack, build_user_card, redact_outbound_text
 from ..models import HubError, compact, invalid
 
 PROMPT_SENTINEL = "<<<RT_PROMPT>>>"
@@ -18,15 +18,17 @@ _FIELD = re.compile(r"(TASK|TARGET|CONSENSUS|DISSENT|SUMMARY)\s*+\**+\s*+[:：]\
 _FENCE = re.compile(r"^([~\x60]{3,}+)[^\n]*+\n(.*)\n[ \t]*+\1$", re.S)
 
 
-def build_context_snapshot(hub, scope, *, frozen=None):
+def build_context_snapshot(hub, scope, *, frozen=None, independent=False):
+    if type(independent) is not bool:
+        invalid("independent 必须是布尔值")
     if hub is None or not hub.db.path.is_file():
         return "", 0
     with hub.db.read_strict() as db:
-        pack, seq = _context_pack(hub, db, scope, frozen)
+        pack, seq = _context_pack(hub, db, scope, frozen, independent)
         return pack["markdown"], seq
 
 
-def _context_pack(hub, db, scope, frozen):
+def _context_pack(hub, db, scope, frozen, independent=False):
     # 读取和收尾写入均复用调用者的主库事务。
     @contextmanager
     def same_snapshot():
@@ -34,12 +36,17 @@ def _context_pack(hub, db, scope, frozen):
 
     seq = db.execute("SELECT int_val FROM hub_meta WHERE key='change_seq'").fetchone()[0]
     snapshot = SimpleNamespace(read_strict=same_snapshot, directory=hub.db.directory, runtime=hub.runtime)
+    # 冻结包的首行由生成器固定写入，重验只认首行，不扫描用户正文推断模式。
+    if frozen:
+        independent = frozen.partition("\n")[0] == INDEPENDENT_HEADING
     if scope is None:
+        if independent:
+            return dict(markdown="", items=[]), seq
         return build_user_card(snapshot), seq
     # 追溯行仅用于缩小候选集。来源取自真实查询行，不从正文提取。
     mids = None if frozen is None else re.findall(r"(?m)^mid=([0-9a-f]{32}) · vuid=", frozen)
-    return build_context_pack(snapshot, scope=scope, include_global=False, include_user_card=True,
-                              _source_ids=mids), seq
+    return build_context_pack(snapshot, scope=scope, include_global=False, include_user_card=not independent,
+                              independent=independent, _source_ids=mids), seq
 
 
 def context_sources(hub, db, meeting, approved=()):

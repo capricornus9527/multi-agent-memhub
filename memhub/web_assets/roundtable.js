@@ -1184,17 +1184,24 @@
     include.checked = true;
     const contextToggle = el('label', 'rt-choice');
     contextToggle.append(include, el('span', '', '附上可共享的个人说明与所选项目背景（独立评审可关闭）'));
+    const independent = el('input');
+    independent.type = 'checkbox';
+    independent.name = 'independent';
+    const independentToggle = el('label', 'rt-choice');
+    independentToggle.append(independent, el('span', '', '白纸冷审 / 独立探索 · 仅附所选项目硬红线与基础事实'));
     const preview = el('pre', 'code-box sm');
     let previewId = 0, contextRevision = '', checking;
     async function previewContext() {
       const id = ++previewId;
       contextRevision = '';
+      independent.disabled = !include.checked;
       if (!include.checked) {
         preview.textContent = '不附加记忆背景，仅使用本次议题和讨论内容。';
         return;
       }
       preview.textContent = '正在核对将发给嘉宾的背景…';
-      const qs = project.value ? '?scope=' + encodeURIComponent(project.value) : '';
+      let qs = project.value ? '?scope=' + encodeURIComponent(project.value) : '';
+      if (independent.checked) qs += (qs ? '&' : '?') + 'independent=1';
       try {
         const data = await request(base + '/context' + qs, {cache:'no-store'});
         if (id !== previewId) return;
@@ -1205,7 +1212,7 @@
       }
     }
     const refreshContext = () => { checking = previewContext(); };
-    include.onchange = refreshContext;
+    include.onchange = independent.onchange = refreshContext;
     project.onchange = () => { updateWorkspace(); refreshContext(); };
     refreshContext();
     const rounds = el('select', 'select-sm');
@@ -1274,7 +1281,7 @@
     form.append(el('h2', '', '发起新圆桌'), field('议题名称', title), field('讨论内容', topic), people, levels,
       group('rt-settings', field('关联项目', project), field('最多讨论几轮', rounds)),
       group('rt-settings', field('统筹席', chair), field('轮末提问', gateSeat)),
-      group('rt-field', gateToggle, toggle, panel, contextToggle, preview,
+      group('rt-field', gateToggle, toggle, panel, contextToggle, independentToggle, preview,
         button('重新核对背景', refreshContext, 'btn link xs')), error,
       group('row end', close, start));
     form.onsubmit = async event => {
@@ -1304,6 +1311,7 @@
       if (chair.value) body.coordinator = chair.value;
       if (gate.checked) body.gate_seat = gateSeat.value;
       if (include.checked) body.expected_context = contextRevision;
+      if (include.checked && independent.checked) body.independent = true;
       if (allow.checked) body.workspace_path = path.value.trim();
       if (mode.name && ids.includes('web_chatgpt')) body.expected_seat_modes = {web_chatgpt: mode.value};
       await write('/meetings', body, result => {

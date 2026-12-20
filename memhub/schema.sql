@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS memory(
     pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
     meta_updated_at TEXT NOT NULL,
     meta_device TEXT NOT NULL,
+    constraint_level TEXT NOT NULL DEFAULT 'none' CHECK(constraint_level IN ('none','core','redline')),
+    state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','implemented','considering','deferred','rejected')),
     CHECK(kind IN ('fact','pitfall') OR slot IS NOT NULL)
 ) STRICT;
 
@@ -31,6 +33,8 @@ CREATE TABLE IF NOT EXISTS version(
     vuid TEXT NOT NULL UNIQUE,
     parent_vuid TEXT,
     origin_device TEXT NOT NULL,
+    review_after TEXT,
+    evidence_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(evidence_json) AND json_type(evidence_json)='array'),
     UNIQUE(mid, rev),
     CHECK((rev = 1) = (supersedes IS NULL)),
     CHECK((rev = 1) = (parent_vuid IS NULL)),
@@ -138,6 +142,31 @@ CREATE TRIGGER IF NOT EXISTS change_seq_sync_conflict_delete AFTER DELETE ON syn
 BEGIN
     UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq';
 END;
+
+-- v5 indexes
+CREATE INDEX IF NOT EXISTS scope_aliases ON scope_meta(updated_at,updated_device,scope)
+    WHERE aliases_json <> '[]';
+CREATE INDEX IF NOT EXISTS memory_scope ON memory(scope,kind);
+-- v5 local
+CREATE TABLE IF NOT EXISTS memory_usage(
+    mid TEXT PRIMARY KEY REFERENCES memory(mid) ON DELETE CASCADE,
+    last_recalled_at TEXT,
+    recall_count INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE IF NOT EXISTS dedup_index(
+    mid TEXT PRIMARY KEY REFERENCES memory(mid) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title_fp TEXT NOT NULL,
+    body_fp TEXT NOT NULL,
+    norm_ver INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS dedup_title ON dedup_index(scope,kind,title_fp);
+CREATE TRIGGER IF NOT EXISTS dedup_move AFTER UPDATE OF scope,kind ON memory
+BEGIN
+    UPDATE dedup_index SET scope=NEW.scope,kind=NEW.kind WHERE mid=NEW.mid;
+END;
+-- end v5 local
 
 CREATE TABLE IF NOT EXISTS request_log(
     request_id TEXT PRIMARY KEY,

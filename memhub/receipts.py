@@ -2,7 +2,7 @@
 from hashlib import sha256
 import json
 
-from .models import HubError, compact, invalid, now
+from .models import LEVELS, STATES, HubError, compact, invalid, now
 
 
 # 老版本摘要保留参数顺序。收尾计划按相同的显式默认值展开，只对写入语义签名。
@@ -22,11 +22,15 @@ def import_fields(item):
 def request_digest(operation, payload, workspace_path=None, *, expected_meta=None):
     if operation == "import":
         payload = {"item": import_fields(payload["item"])}
+    extra = {k: payload[k] for k in ("constraint_level", "state", "review_after", "evidence")
+             if payload.get(k) is not None}
     if operation in _FIELDS:
         payload = {k: payload.get(k, default) for k, default in _FIELDS[operation].items()}
+        payload.update(extra)
         if operation == "record":
             payload["pinned"] = int(payload["pinned"])
     omitted = dict(expected_vuid=None, visibility="shareable", pinned=0, must_do=None, optional_suggestions=None)
+    omitted.update(constraint_level=None, state=None, review_after=None, evidence=None)
     if operation == "supersede" or (operation == "handoff" and (
             payload["expected_vid"] is not None or payload["expected_vuid"] is not None)):
         omitted.update(visibility=None, pinned=None)
@@ -93,7 +97,8 @@ def _version(conn, ref):
     if not isinstance(ref.get("vuid"), str):
         return None
     row = conn.execute("""SELECT v.vid,v.rev,v.parent_vuid,v.origin_device,v.title,v.body,v.tags_json,
-        v.importance,v.actor,v.reason,v.created_at,v.expires_at FROM version v WHERE v.mid=? AND v.vuid=?""",
+        v.importance,v.actor,v.reason,v.created_at,v.expires_at,v.review_after,v.evidence_json
+        FROM version v WHERE v.mid=? AND v.vuid=?""",
                        (ref["mid"], ref["vuid"])).fetchone()
     if row is not None and all(key not in ref or ref[key] == row[key] for key in ("rev", "parent_vuid", "origin_device")):
         return row
@@ -139,6 +144,8 @@ def replay(conn, data):
     if data.get("scope_archived") is True:
         result["scope_archived"] = True
     if "archived_at" in data:
+        if data.get("constraint_level") in LEVELS and data.get("state") in STATES:
+            result.update(constraint_level=data["constraint_level"], state=data["state"])
         for key in ("archived_at", "meta_updated_at", "meta_device"):
             if key in data:
                 result[key] = data[key]

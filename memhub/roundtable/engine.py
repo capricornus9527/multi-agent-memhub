@@ -260,24 +260,28 @@ class RoundtableEngine:
                 next_heartbeat = current + 5
             self._stop.wait(min(1, left))
 
-    def preview_context(self, scope=None):
+    def preview_context(self, scope=None, *, independent=False):
         if scope is not None:
             scope = line(scope, "scope")
-        text, _ = build_context_snapshot(self.hub, scope)
+        text, _ = build_context_snapshot(self.hub, scope, independent=independent)
         return dict(markdown=text, revision=context_revision(scope, text))
 
     def create_meeting(self, *, title, topic, seat_ids, request_id, scope=None, effort="balanced", max_rounds=5,
                        workspace_path=None, enable_round_gate=True, initiator="manual", coordinator=None,
-                       gate_seat=None, include_context=True, expected_seat_modes=None, expected_context=None):
-        if type(include_context) is not bool:
-            invalid("include_context 必须是布尔值")
-        context, seq = build_context_snapshot(self.hub, scope) if include_context else ("", 0)
+                       gate_seat=None, include_context=True, expected_seat_modes=None, expected_context=None,
+                       independent=False):
+        if type(include_context) is not bool or type(independent) is not bool:
+            invalid("include_context 和 independent 必须是布尔值")
+        context, seq = (build_context_snapshot(self.hub, scope, independent=independent)
+                        if include_context else ("", 0))
         # 默认启用时保持既有建会请求的幂等摘要。
         options = {} if enable_round_gate is True else {"enable_round_gate": enable_round_gate}
         if initiator != "manual":
             options["initiator"] = initiator
         if not include_context:
             options["include_context"] = False
+        if independent:
+            options["independent"] = True
         options.update({k: v for k, v in (("coordinator", coordinator), ("gate_seat", gate_seat),
                                           ("expected_context", expected_context),
                                           ("expected_seat_modes", expected_seat_modes)) if v is not None})

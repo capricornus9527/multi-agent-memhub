@@ -61,11 +61,16 @@ def _defaults():
     return dict(cloud_dir=None, base_snapshot_id=None, synced_change_seq=None,
                 synced_platforms_hash=None, path_to_scope={}, dir_hints={}, last_push=None,
                 last_auto_push_at=None, last_auto_skip_reason=None, catalog_sources=[],
-                host_roots={}, host_only_overrides=[], project_prefs={}, scan_roots=[], ignored_dirs=[],
-                web_briefs={})
+                host_roots={}, host_only_overrides=[], project_prefs={}, primary_workspace={},
+                scan_roots=[], ignored_dirs=[], web_briefs={})
 
 
 def _validate_projects(state):
+    primary = state.get("primary_workspace", {})
+    if not isinstance(primary, dict) or any(
+            line(scope, "scope") != scope or is_reserved_scope(scope)
+            or path is not None and project_path_key(path) != path for scope, path in primary.items()):
+        invalid("主目录登记无效")
     prefs = state.get("project_prefs", {})
     if not isinstance(prefs, dict):
         invalid("项目偏好须为对象")
@@ -177,6 +182,7 @@ class LocalState:
         prefs = state["project_prefs"]
         return MappingProxyType(dict(
             archived_scopes=frozenset(s for s, p in prefs.items() if p["archived_at"] is not None),
+            primary_workspace=MappingProxyType(state["primary_workspace"]),
             project_prefs=MappingProxyType({s: MappingProxyType(p) for s, p in prefs.items()}),
             path_to_scope=MappingProxyType(state["path_to_scope"]),
             binding_revisions=MappingProxyType(state.get("binding_revisions", {})),
@@ -242,6 +248,14 @@ class LocalState:
                     hints[scope] = remaining
                 else:
                     hints.pop(scope, None)
+            # 缺键为旧项目或已解绑。仅显式新建的无目录项目保留首次绑定资格。
+            primary = state["primary_workspace"]
+            if created_at:
+                primary[scope] = path
+            elif remove or unbind_all or old_path and primary.get(scope) == old_path and not path:
+                primary.pop(scope, None)
+            elif path and scope in primary and primary[scope] == old_path:
+                primary[scope] = path
             if remove:
                 prefs.pop(scope, None)
                 # 创建可能只提交了 DB，移出时也推进水位，防止同刻重建复用其凭证。
@@ -291,6 +305,7 @@ class LocalState:
         def remap(state):
             mapping, hints = state["path_to_scope"], state["dir_hints"]
             state["project_prefs"].pop(source, None)
+            state["primary_workspace"].pop(source, None)
             paths = hints.pop(source, [])
             reserved = is_reserved_scope(target)
             for path, scope in list(mapping.items()):
@@ -339,7 +354,8 @@ class LocalState:
                 state["device_id"] = str(uuid.uuid4())
             if edit:
                 # 项目回调只能修改本机项目字段，无法替换设备身份或同步水位。
-                keys = ("path_to_scope", "dir_hints", "project_prefs", "scan_roots", "ignored_dirs", "_project_clock")
+                keys = ("path_to_scope", "primary_workspace", "dir_hints", "project_prefs",
+                        "scan_roots", "ignored_dirs", "_project_clock")
                 projects = deepcopy({k: state[k] for k in keys if k in state})
                 if edit(projects) is False:
                     return None
@@ -348,6 +364,9 @@ class LocalState:
                 state[field] = transform(state[field].copy())
             self._validate_prompts(state)
             _validate_projects(state)
+            for scope, path in list(state["primary_workspace"].items()):
+                if path and state["path_to_scope"].get(path) != scope:
+                    del state["primary_workspace"][scope]
             if not _valid_sources(state["catalog_sources"]):
                 invalid("目录来源格式无效")
             # 与映射同一次原子替换。解绑后重新绑定同名项目仍是一份新授权范围。

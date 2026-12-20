@@ -8,7 +8,7 @@
 
 Windows x64 用户可选择安装版或便携版。两者都保留独立用户目录，不要求系统预装 Python。
 
-- 双击 `MemoBridge-Setup.exe`，确认新的安装位置。开始菜单快捷方式自动创建，桌面快捷方式默认勾选。安装器不会覆盖旧目录或同名的其他快捷方式。
+- 双击 `MemoBridge-Setup.exe`，确认安装位置（支持全新安装与对旧版程序目录的友好升级，保留 `%LOCALAPPDATA%\MemHub` 全部个人资料）。开始菜单快捷方式自动创建，默认勾选创建桌面快捷方式与安装完成后立即启动。桌面安装版提供稳定入口 `MemoBridge.exe` 与 `MemoBridgeMcp.exe`，接入 AI 客户端时优先指向 `MemoBridgeMcp.exe`，后续在应用内一键更新无需再改 MCP 配置。
 - 便携版请完整解压 `MemoBridge-portable.zip`，双击 `MemoBridge.exe`。要创建桌面快捷方式，右键托盘中的忆桥图标。移动程序后请先核对旧入口。目标、参数或工作目录不一致时保留原件并另名创建，核对新入口后再自行决定是否移除旧入口。
 - 需要 Microsoft Edge WebView2 Runtime。若缺失，请从[微软官方下载页](https://developer.microsoft.com/microsoft-edge/webview2/)获取运行时。管理台使用本机独立窗口，不会自动切换到浏览器标签页。
 

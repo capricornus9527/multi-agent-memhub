@@ -239,6 +239,13 @@ svg {
 
 /* 通用容器与排布 */
 .stack { display: flex; flex-direction: column; gap: 16px; }
+#stewardPanel { background: linear-gradient(120deg, var(--card), var(--surface)); }
+#stewardPanel summary { cursor: pointer; font-weight: 600; }
+#stewardPanel label { display: inline-flex; align-items: center; gap: 6px; }
+#stewardPanel input[type=number] { width: 6em; padding: 5px; }
+#stewardPanel pre, #upgradeResult pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; margin: 0; }
+#stewardPanel mark { background: var(--primary-soft); color: var(--primary); padding: 4px 8px; border-radius: 6px; }
+#stewardCards > div, #stewardRecent > div { padding: 12px; border-left: 2px solid var(--border-strong); background: var(--card); }
 .stack-sm { display: flex; flex-direction: column; gap: 10px; }
 .row { display: flex; align-items: center; gap: 8px; }
 .wrap { flex-wrap: wrap; }

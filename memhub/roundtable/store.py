@@ -874,7 +874,7 @@ class RoundtableStore:
     def create_meeting(self, db, *, title, topic, seat_ids, scope=None, effort="balanced", max_rounds=5,
                        context_snapshot="", source_change_seq=0, workspace_path=None, enable_round_gate=True,
                        expected_seat_modes=None, initiator="manual", coordinator=None, gate_seat=None,
-                       include_context=True, expected_context=None):
+                       include_context=True, expected_context=None, independent=False):
         title = line(title, "title")
         _text(topic, "topic")
         if scope is not None:
@@ -883,6 +883,10 @@ class RoundtableStore:
             raise HubError("VERSION_CONFLICT", "共享背景已变化，请核对后再建会")
         if not include_context and context_snapshot:
             invalid("不附背景的会议不能写入共享材料")
+        if independent and context_snapshot:
+            from ..context_pack import INDEPENDENT_HEADING
+            if context_snapshot.partition("\n")[0] != INDEPENDENT_HEADING:
+                invalid("独立探索需要白纸冷审材料")
         _integer(max_rounds, "max_rounds", 2, 8)
         if effort not in ("fast", "balanced", "deep"):
             invalid("思考力度无效")

@@ -14,9 +14,10 @@ from .config import overlaps
 from .local_state import LocalState
 from .models import HubError, expiration, invalid, is_uuid4, line, now
 from .scope import _plain, _strip_prefix, normalize_workspace_path, resolve_scope
-from .search import PINNED_HEADING
+from .search import INDEPENDENT_SQL, PINNED_HEADING
 
 PRESETS = ("coding", "cold_review", "quick_handoff")
+INDEPENDENT_HEADING = "# 白纸冷审 / 独立探索"
 PORTFOLIO_SLOTS = ("portfolio.overview", "portfolio.metrics", "portfolio.highlights")
 
 # 先匹配整块、整组凭证，避免多次替换后留下半截密文。字段独立扫描，追溯 ID 不拼入用户文本。
@@ -276,7 +277,7 @@ def _section(row):
 
 def build_context_pack(db, *, scope=None, preset="coding", include_global=None, include_user_card=None,
                        playbooks=None, include_portfolio=False, max_chars=24000, reference_time=None,
-                       workspace_path=None, _source_ids=None):
+                       workspace_path=None, independent=None, _source_ids=None):
     if preset not in PRESETS:
         invalid("未知的场景预设")
     if type(max_chars) is not int or not 1 <= max_chars < 2**63:
@@ -285,7 +286,9 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
         include_global = preset == "coding"
     if include_user_card is None:
         include_user_card = preset == "coding"
-    if any(type(v) is not bool for v in (include_global, include_user_card, include_portfolio)):
+    if independent is None:
+        independent = preset == "cold_review"
+    if any(type(v) is not bool for v in (include_global, include_user_card, include_portfolio, independent)):
         invalid("勾选项必须为布尔值")
     if playbooks is None:
         playbooks = []
@@ -305,6 +308,8 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
             OR (:globals AND m.scope='global') OR m.scope IN (SELECT value FROM json_each(:books))
         ) AND (:portfolio OR NOT {_PORTFOLIO})
           AND (NOT :cold OR m.pinned=1 OR m.kind<>'handoff'))"""
+    if independent:
+        where = f"({where}) AND {INDEPENDENT_SQL}"
     if _source_ids is not None:
         # 仅供服务内部重验已冻结的选材，仍走当前范围、版本和共享权限。
         params["source_ids"] = json.dumps(_source_ids)
@@ -312,8 +317,8 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
     order = f"""m.pinned DESC, {_PORTFOLIO}, (:quick AND m.kind='handoff') DESC,
                 {_CARD} DESC, (m.kind='handoff'), {_LATEST}"""
     titles = dict(coding="写代码", cold_review="独立冷审", quick_handoff="快速交接 & 接力棒")
-    heading = "# " + titles[preset]
-    if preset == "quick_handoff":
+    heading = INDEPENDENT_HEADING if independent else "# " + titles[preset]
+    if preset == "quick_handoff" and not independent:
         heading += "\n\n仅用户确认的事项为必做，助手的可选建议不因转述成为未完成任务。"
     if include_portfolio:
         heading += "\n\n" + _EVIDENCE
@@ -324,7 +329,7 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
         params["scope"] = _pack_scope(conn, state, scope, workspace_path, db.runtime)
         pack = _outbound(conn, params, f"{_VISIBLE} AND ({where})", heading=heading[:max_chars],
                          group=_section, order=order, max_chars=max_chars, archived_scopes=archived)
-    return dict(pack, preset=preset)
+    return dict(pack, preset=preset, independent=independent)
 
 
 _BRIEFS = {"personal": "个人基础", "recent": "最近在做什么", "project": "项目变化"}
@@ -392,10 +397,12 @@ def web_brief(db, *, purpose, recipient, scope="global", expected=None, confirm=
             pack = _outbound(conn, params, f"({where}) AND v.vuid NOT IN (SELECT value FROM json_each(:sent))",
                              limit=6)
     blocks = []
+    changes = dict(added=0, corrected=0, withdrawn=0)
     budget = 950 if recipient == "gemini" else 1900
     for mid, version in versions.items():
         if version and mid not in active:
             blocks.append(f"撤回第 {numbers[mid]} 条，此前内容不再适用。")
+            changes["withdrawn"] += 1
             versions[mid] = None
             if len(blocks) == 6:
                 break
@@ -409,6 +416,7 @@ def web_brief(db, *, purpose, recipient, scope="global", expected=None, confirm=
         if len(blocks) == 6 or sum(map(len, blocks)) + len(block) > budget:
             break
         blocks.append(block)
+        changes["corrected" if mid in versions else "added"] += 1
         versions[mid] = row["vuid"]
     heading = _BRIEFS[purpose] + (f" · 范围 {key[:10]}" if purpose != "personal" else "")
     text = "\n\n".join([heading, *blocks]) if blocks else ""
@@ -427,7 +435,7 @@ def web_brief(db, *, purpose, recipient, scope="global", expected=None, confirm=
 
         local.edit_web_briefs(advance)
         return dict(confirmed=True)
-    return dict(markdown=text, revision=revision, count=len(blocks), incremental=bool(prior))
+    return dict(markdown=text, revision=revision, count=len(blocks), changes=changes, incremental=bool(prior))
 
 
 def attachment_revision(row):
@@ -547,7 +555,8 @@ def prepare_outbound(db, request, *, custom=None, desktop=None):
         invalid("未知的交付用途或接收方")
     refs, task = params.pop("attachments", []), params.pop("task", "")
     if (not isinstance(refs, list) or not isinstance(task, str) or len(task) > 500
-            or params.keys() - {"scope", "preset", "include_global", "include_user_card", "playbooks", "include_portfolio"}):
+            or params.keys() - {"scope", "preset", "include_global", "include_user_card", "playbooks",
+                                "include_portfolio", "independent"}):
         invalid("上下文材料参数无效")
     additions = []
     if refs:
@@ -674,7 +683,7 @@ def _update_exclude(path, rule):
 
 def airdrop_active_brief(db, target_dir, *, scope=None, preset="quick_handoff", include_global=False,
                          include_user_card=False, playbooks=None, include_portfolio=False, reference_time=None,
-                         workspace_path=None, preview=None):
+                         workspace_path=None, preview=None, independent=None):
     root = db.directory.parent
     paths = db.runtime
     target = _directory(paths.external(target_dir))
@@ -714,7 +723,7 @@ def airdrop_active_brief(db, target_dir, *, scope=None, preset="quick_handoff", 
         return build_context_pack(db, scope=scope, preset=preset, include_global=include_global,
                                   include_user_card=include_user_card, playbooks=playbooks,
                                   include_portfolio=include_portfolio, reference_time=reference_time,
-                                  workspace_path=workspace_path)
+                                  workspace_path=workspace_path, independent=independent)
 
     pack = material()
     folder.mkdir(exist_ok=True)

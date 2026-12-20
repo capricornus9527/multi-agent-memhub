@@ -18,7 +18,9 @@ ROOT = Path(__file__).resolve().parents[1]
 from runpy import run_path
 _version = run_path(str(ROOT / "memhub/version.py"))
 VERSION, CHANNEL = _version["VERSION"], _version["CHANNEL"]
-CANARY = b"MEMHUB_PRIVATE_RELEASE_CANARY"
+COMPATIBILITY = dict(data_schema_min=5, data_schema_max=5, requires_exclusive_upgrade=False)
+# 源码清单也检查本文件，避免定义本身含有完整哨兵。运行时仍逐字节拒绝同一标记。
+CANARY = b"MEMHUB_PRIVATE_" + b"RELEASE_CANARY"
 _MAX = 8 * 1024 * 1024
 _AVATARS = "antigravity claude claude_saint codex deepseek doubao glm grok kimi minimax qwen web_chatgpt web_gemini"
 # 四套获确认的内置形象使用相同的姿态集合。个人导入、新文件及其他目录不自动入包。
@@ -39,7 +41,7 @@ FILES = frozenset({
     "hub.py", "README.md", "LICENSE", "THIRD-PARTY.md", "HISTORY.md", "创建管理台快捷方式.ps1", "memhub/schema.sql",
     "docs/DESIGN.md", "docs/USAGE.md", "docs/STEWARD_PLAYBOOK.md", "docs/V1-GUIDE.md", "docs/V1-NOTES.md",
     *_py("memhub", """__init__ budget catalog cli cloud cloud_devices cloud_history config context_pack
-        coordination db history history_sources importer inbox installation launcher lineage local_state
+        coordination db evidence history history_sources importer inbox installation launcher lineage local_state
         markdown mcp_server migration migration_db migration_files migration_snippets models platforms
         portable prompt_drift prompts receipts retention scope search service steward sync updates version web"""),
     *_py("memhub/roundtable", "__init__ adapters clipboard_relay engine participant protocol store web_api win_job"),
@@ -166,7 +168,7 @@ def verify(path):
 
 
 def _manifest(value):
-    value = dict(value, channel=CHANNEL)
+    value = dict(value, channel=CHANNEL, **COMPATIBILITY)
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
 
 

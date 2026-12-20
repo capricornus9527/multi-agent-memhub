@@ -1,18 +1,27 @@
-"""稳定版提醒与本机升级预检。此模块不下载发布物，不修改安装目录或版本库。"""
+"""正式版检查、只读 Git 预检、桌面更新暂存与闲置版本回收。"""
 from datetime import UTC, datetime, timedelta
+import ctypes
+from functools import cache
 from hashlib import file_digest, sha256
 from http.client import HTTPException
 import json
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
+import shutil
+import stat
 import subprocess
+from time import monotonic
+from urllib.error import HTTPError
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 from urllib import request
+import zipfile
+import zlib
 
-from .config import checked_path, data_path, overlaps, runtime, test_host
+from .config import checked_path, data_path, desktop_root, overlaps, runtime, test_host
 from .coordination import save_state
-from .db import file_lock
+from .db import SCHEMA_VERSION, file_lock
 from .local_state import unique_keys
 from .models import HubError, invalid
 from .version import VERSION as CURRENT, CHANNEL
@@ -60,14 +69,17 @@ def _release(row):
         match = re.search(r"(?m)^" + key + r"[：:][ \t]*(.+)$", text)
         return match[1].strip()[:200] if match else fallback
 
-    asset = next((a for a in row.get("assets", []) if a.get("name") == "MANIFEST.json"), {})
-    digest = asset.get("digest") or ""
+    def digest(name):
+        assets = [a for a in row.get("assets", []) if a.get("name") == name]
+        value = assets[0].get("digest") if len(assets) == 1 else None
+        if isinstance(value, str) and re.fullmatch("sha256:[0-9a-f]{64}", value):
+            return value[7:]
     commit = heading("候选提交", "")
     return dict(version=tag, summary=summary[:280], source_versions=heading("适用源版本", "请核对发布说明"),
                 commit=commit if re.fullmatch("[0-9a-f]{40}", commit) else None,
                 risk=heading("兼容风险", "跨主版本需单独迁移" if _version(tag)[0] > _version(CURRENT)[0]
                              else "升级前检查本机改动与数据兼容性"),
-                manifest_sha256=digest[7:] if re.fullmatch("sha256:[0-9a-f]{64}", digest) else None)
+                package_sha256=digest("MemoBridge-portable.zip"), manifest_sha256=digest("MANIFEST.json"))
 
 
 def _latest(open_http):
@@ -116,7 +128,7 @@ def _read(path):
             state.update(enabled=False, mcp=False, announced=[], consent=2)
         return state
     except FileNotFoundError:
-        return dict(enabled=False, consent=2, status="unknown")
+        return dict(enabled=True, consent=2, status="unknown")
     except (ValueError, TypeError, RecursionError) as exc:
         raise HubError("INVALID_STATE", "更新设置损坏，已保留原文件") from exc
 
@@ -313,6 +325,17 @@ def _preflight(paths, version, target, state):
         report.update(status="review", message="仍须核对正式发布的来源、校验值与适用版本")
     else:
         report.update(status="checked", message="已核对本机文件与正式版依据，未下载或执行更新")
+    if target is None:
+        if "unknown_origin" in report["blockers"]:
+            report["guidance"] = "先核对 origin 是否为忆桥官方仓库。来源不明时请保留现有分支，暂停合并。"
+        elif "missing_local_tag" in report["blockers"]:
+            report["guidance"] = f"本机尚无 {version}，请核对来源后手动运行 git fetch origin tag {version}，再做预检。"
+        elif report["status"] == "checked":
+            report["guidance"] = f"可在干净的 main 分支安全快进。确认工作区未变后运行 git merge --ff-only {report['target_commit']}。"
+        elif report["blockers"]:
+            report["guidance"] = "请保留本地改动，在独立分支上核对发布提交、手动合并和解决冲突。验证通过后再合回原分支，勿强制覆盖。"
+        else:
+            report["guidance"] = "提交关系允许快进。请先核对发布说明中的提交和适用版本，确认无误后再用 git merge --ff-only。"
     return report
 
 
@@ -324,12 +347,16 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
     at = (at or datetime.now(UTC)).astimezone(UTC)
     path = data_path(paths.user_root, "updates", "state.json")
     state = _read(path)
+    mode = ("desktop" if desktop_root(paths.install_root) else
+            "git" if (paths.install_root / ".git").is_dir() else "archive")
+    def report():
+        return dict(_report(state, at), mode=mode)
     if action == "preflight":
         return _preflight(paths, version, target, state)
     automatic = action in ("auto", "mcp_auto")
     key = "mcp" if action.startswith("mcp_") else "enabled"
     if action == "status" or automatic and state.get(key) is not True:
-        return _report(state, at)
+        return report()
     if action not in ("enable", "disable", "mcp_enable", "mcp_disable", "mcp_auto", "shown", "defer", "check", "auto"):
         invalid("未知版本检查动作")
     if action in ("enable", "mcp_enable", "defer") and confirm is not True:
@@ -341,9 +368,13 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
             with file_lock(path.with_suffix(".lock")):
                 state = _read(path)
                 previous = state.get("last_attempt")
+                interval = _WEEK if action == "mcp_auto" else timedelta(days=1)
+                failures = state.get("failures", 0)
+                if action == "auto" and type(failures) is int and failures > 0:
+                    interval = min(interval, timedelta(hours=2 ** min(5, failures - 1)))
                 if automatic and (state.get(key) is not True or
-                                  previous and at < datetime.fromisoformat(previous) + _WEEK):
-                    return _report(state, at)
+                                  previous and at < datetime.fromisoformat(previous) + interval):
+                    return report()
                 token = uuid4().hex
                 state.update(checking=token, requester=key if automatic else "manual")
                 save_state(path, state)
@@ -354,9 +385,9 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                     raise OSError
                 release, published = _latest(opener if isolated else request.build_opener(_NoRedirect()).open)
                 result.update(release=release, published=published, status="available" if release else "current",
-                              last_success=at.isoformat())
+                              failures=0, last_success=at.isoformat())
             except (OSError, HTTPException, ValueError, TypeError, AttributeError, RecursionError):
-                pass
+                result.update(failures=min(6, failures + 1) if type(failures) is int else 1)
             with file_lock(path.with_suffix(".lock")):
                 state = _read(path)
                 if state.get("checking") == token:
@@ -364,7 +395,7 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                     state.pop("requester", None)
                     state.update(result)
                     save_state(path, state)
-                return _report(state, at)
+                return report()
 
     with file_lock(path.with_suffix(".lock")):
         state = _read(path)
@@ -377,11 +408,275 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
             if _report(state, at)["notify"] and version == state["release"]["version"]:
                 state.setdefault("announced", []).append(version)
             else:
-                return _report(state, at)
+                return report()
         elif action == "defer":
             if not _version(version) or version != (state.get("release") or {}).get("version"):
                 invalid("仅能暂缓当前已核实的新版")
             state.update(deferred=version, deferred_until=(at + _WEEK).isoformat(),
                          announced=[v for v in state.get("announced", []) if v != version])
         save_state(path, state)
-        return _report(state, at)
+        return report()
+
+
+_PACKAGE = "MemoBridge-portable.zip"
+_DOWNLOAD = f"https://github.com/{REPOSITORY}/releases/download/"
+_ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                "github-releases.githubusercontent.com"}
+_ENTRIES = {"MemoBridge.exe", "MemoBridgeMcp.exe", "MemoBridgeUpdater.exe", "active.json"}
+_REQUIRED = {"MemoBridgeWindow.exe", "runtime/python.exe", "hub.py"}
+_MAX_DOWNLOAD = 256 * 1024**2
+_MAX_EXPANDED = 768 * 1024**2
+
+
+def _download(url, destination, expected, loopback):
+    """手动处理每一跳，拒绝将校验交给已完成重定向的响应对象。"""
+    handlers = [_NoRedirect()]
+    if loopback:
+        handlers.append(request.ProxyHandler({}))
+    http = request.build_opener(*handlers)
+    deadline = monotonic() + 120
+    for _ in range(5):
+        parsed = urlsplit(url)
+        if loopback:
+            allowed = parsed.scheme == "http" and parsed.netloc == loopback
+        else:
+            allowed = (parsed.scheme == "https" and (parsed.netloc in _ASSET_HOSTS or
+                       parsed.netloc == "github.com" and url.startswith(_DOWNLOAD)))
+        if not allowed or "\\" in url or parsed.fragment or monotonic() >= deadline:
+            raise ValueError("不允许的下载地址或超时")
+        try:
+            response = http.open(request.Request(url, headers={"User-Agent": "MemoBridge"}), timeout=10)
+        except HTTPError as exc:
+            with exc:
+                if exc.code not in (301, 302, 303, 307, 308) or not exc.headers.get("Location"):
+                    raise ValueError("下载请求失败") from exc
+                url = urljoin(url, exc.headers["Location"])
+            continue
+        with response:
+            size = int(response.headers.get("Content-Length", "0"))
+            if response.status != 200 or not 0 <= size <= _MAX_DOWNLOAD or monotonic() >= deadline:
+                raise ValueError("下载大小异常")
+            digest, count = sha256(), 0
+            with destination.open("xb") as output:
+                while chunk := response.read1(256 * 1024):
+                    count += len(chunk)
+                    if count > _MAX_DOWNLOAD or monotonic() >= deadline:
+                        raise ValueError("下载超时或超过大小限制")
+                    output.write(chunk)
+                    digest.update(chunk)
+            if (size and count != size) or digest.hexdigest() != expected:
+                raise ValueError("更新包 SHA-256 不匹配")
+            return
+    raise ValueError("重定向过多")
+
+
+def _compatible(doc, version):
+    if not isinstance(doc, dict) or doc.get("version") != version or doc.get("channel") != "stable":
+        raise ValueError("清单与发布版本不一致")
+    lo, hi = doc.get("data_schema_min"), doc.get("data_schema_max")
+    if (type(lo) is not int or type(hi) is not int or not lo <= SCHEMA_VERSION <= hi
+            or doc.get("requires_exclusive_upgrade") is not False):
+        raise HubError("SCHEMA_MISMATCH", "数据结构不兼容或需要独占升级，请按发布说明手动迁移。")
+    files = doc.get("files")
+    if not isinstance(files, dict) or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
+                                              for h in files.values()):
+        raise ValueError("文件摘要缺失")
+    return files
+
+
+def _member(info):
+    name = info.filename
+    if name != "MANIFEST.json":
+        _program_name(name)
+    mode = stat.S_IFMT(info.external_attr >> 16)
+    if (info.orig_filename != name or len(name) > 200 or info.flag_bits & 1
+            or any(Path(p).is_reserved() for p in PurePosixPath(name).parts)
+            or re.search(r'[\x00-\x1f<>"|?*]', name) or mode not in (0, stat.S_IFREG)
+            or info.external_attr & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            or info.file_size > min(128 * 1024**2, 250 * max(1, info.compress_size))):
+        raise ValueError("压缩成员不安全")
+    return name
+
+
+def _unpack(package, work, version, expected):
+    prefix = f"versions/{version}/"
+    with zipfile.ZipFile(package) as archive:
+        items = archive.infolist()
+        if (len(items) > 12000 or sum(info.file_size for info in items) > _MAX_EXPANDED
+                or len({i.filename.casefold() for i in items}) != len(items)):
+            raise ValueError("更新包重复或异常膨胀")
+        for info in items:
+            name = _member(info)
+            if name == "MANIFEST.json":
+                if info.file_size > 8 * 1024**2:
+                    raise ValueError("清单过大")
+                continue
+            if name.startswith(prefix):
+                relative = name[len(prefix):]
+                if relative != "MANIFEST.json":
+                    _program_name(relative)
+            elif name not in _ENTRIES:
+                raise ValueError("未知的更新包成员")
+        raw = archive.read("MANIFEST.json")
+        if sha256(raw).hexdigest() != expected:
+            raise ValueError("清单 SHA-256 不匹配")
+        files = _compatible(json.loads(raw, object_pairs_hook=unique_keys), version)
+        if (set(archive.namelist()) != files.keys() | {"MANIFEST.json"} or not _ENTRIES <= files.keys()
+                or archive.getinfo(prefix + "MANIFEST.json").file_size > 8 * 1024**2
+                or archive.getinfo("active.json").file_size > 4096
+                or json.loads(archive.read("active.json"), object_pairs_hook=unique_keys)
+                != {"active": version, "previous": None}):
+            raise ValueError("包内容与清单不一致")
+        inner = archive.read(prefix + "MANIFEST.json")
+        hashes = _compatible(json.loads(inner, object_pairs_hook=unique_keys), version)
+        if (not _REQUIRED <= hashes.keys() or hashes != {n[len(prefix):]: h for n, h in files.items()
+                if n.startswith(prefix) and n != prefix + "MANIFEST.json"}):
+            raise ValueError("版本清单不完整")
+        # 只把当前版本写入刚创建的目录，稳定入口也须核对摘要，但不覆盖正在运行的程序。
+        for name, digest in files.items():
+            content = archive.read(name)
+            if sha256(content).hexdigest() != digest:
+                raise ValueError("程序文件摘要不匹配")
+            if name.startswith(prefix):
+                target = work / name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                if target.parent.resolve() != target.parent:
+                    raise ValueError("暂存目录重定向")
+                with target.open("xb") as output:
+                    output.write(content)
+    return dict(stage=str(work / "versions" / version), version=version, digest=sha256(inner).hexdigest())
+
+
+def stage_update(paths, version, *, test_origin=None):
+    paths = runtime(paths)
+    base = desktop_root(paths.install_root)
+    report = run(paths)
+    release = report.get("release") or {}
+    if (not base or report["status"] != "available" or release.get("version") != version
+            or not _newer(version) or _version(version)[0] != _version(CURRENT)[0]
+            or not all(isinstance(release.get(key), str) and re.fullmatch("[0-9a-f]{64}", release[key])
+                       for key in ("package_sha256", "manifest_sha256"))):
+        invalid("请先检查更新并确认正式版、适用版本与两个发布摘要。")
+    loopback = None
+    url = _DOWNLOAD + version + "/" + _PACKAGE
+    if paths.isolated or test_host() is not None:
+        if not (paths.isolated and base.is_relative_to(paths.sandbox)
+                and re.fullmatch("http://127[.]0[.]0[.]1:[0-9]{1,5}", test_origin or "")):
+            invalid("隔离下载仅允许本机回环服务")
+        loopback = urlsplit(test_origin).netloc
+        url = test_origin + "/" + _PACKAGE
+    elif test_origin is not None:
+        invalid("正式下载不接受自定义来源")
+    work = data_path(base, "staging", uuid4().hex)
+    work.mkdir(parents=True)
+    package = work / _PACKAGE
+    success = False
+    try:
+        _download(url, package, release["package_sha256"], loopback)
+        result = _unpack(package, work, version, release["manifest_sha256"])
+        package.unlink()
+        success = True
+        return result
+    except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError,
+            RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
+        raise HubError("IO_ERROR", "下载或校验更新失败，未更改当前版本。请检查网络和发布摘要。") from exc
+    finally:
+        if not success:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+@cache
+def _file_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                       ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    create.restype = ctypes.c_void_p
+    return kernel
+
+
+def _busy(path, *, directory=False):
+    """以零共享探测文件句柄和映射的可执行映像，绝不修改文件。"""
+    kernel = _file_api()
+    create = kernel.CreateFileW
+    handle = create(str(path), 0x10000 if directory else 0xC0010000, 0, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return True
+    kernel.CloseHandle(ctypes.c_void_p(handle))
+    return False
+
+
+def _idle_install(folder):
+    """只有完整、未改动且无人使用的发行目录才可删除。"""
+    manifest = data_path(folder, "MANIFEST.json")
+    if manifest.stat().st_size > 8 * 1024**2:
+        return False
+    hashes = _compatible(json.loads(manifest.read_bytes(), object_pairs_hook=unique_keys), folder.name)
+    if not _REQUIRED <= hashes.keys():
+        return False
+    def fail(error):
+        raise error
+    seen = set()
+    for parent, dirs, files in folder.walk(on_error=fail):
+        if _busy(parent, directory=True):
+            raise PermissionError
+        for name in dirs + files:
+            path = parent / name
+            info = path.lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return False
+            if stat.S_ISDIR(info.st_mode):
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False
+            if _busy(path):
+                raise PermissionError
+            relative = path.relative_to(folder).as_posix()
+            if relative != "MANIFEST.json":
+                if relative not in hashes or hashes[relative] != _checksum(path):
+                    return False
+                seen.add(relative)
+    return seen == hashes.keys()
+
+
+def cleanup_versions(paths):
+    paths = runtime(paths)
+    result = dict(busy=False, removed=[], message="")
+    base = desktop_root(paths.install_root)
+    if not base or overlaps(base, paths.user_root) or paths.isolated and not base.is_relative_to(paths.sandbox):
+        return result
+    try:
+        # 与独立安装器/更新器的 FileShare.None 互斥，切换中直接等下次巡检。
+        with file_lock(base / ".update.lock", timeout=0):
+            pointer = json.loads(data_path(base, "active.json").read_bytes(), object_pairs_hook=unique_keys)
+            if (not isinstance(pointer, dict) or "previous" not in pointer
+                    or pointer.get("pending_health", False) is not False):
+                return result
+            active, previous = pointer.get("active"), pointer["previous"]
+            if (not _version(active) or paths.install_root.name != active
+                    or previous is not None and not _version(previous)):
+                return result
+            for folder in data_path(base, "versions").iterdir():
+                if not _version(folder.name) or _version(folder.name) >= _version(active):
+                    continue
+                try:
+                    if not checked_path(folder).is_dir():
+                        continue
+                    python = data_path(folder, "runtime/python.exe")
+                    if python.is_file() and _busy(python):
+                        result["busy"] = True
+                        continue
+                    if folder.name == previous or not _idle_install(folder):
+                        continue
+                    shutil.rmtree(folder)
+                    result["removed"].append(folder.name)
+                except PermissionError:
+                    result["busy"] = True
+                except (OSError, ValueError, HubError, TypeError, RecursionError):
+                    continue
+    except (OSError, ValueError, HubError, RecursionError):
+        pass
+    if result["busy"]:
+        result["message"] = "检测到仍有宿主运行旧版 MCP，重启对应客户端即可生效"
+    return result

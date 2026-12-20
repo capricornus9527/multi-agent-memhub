@@ -1,0 +1,306 @@
+"""真实 exe 集成验收。仅在项目内运行，安装器不创建任何系统入口。"""
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import zipfile
+
+from memhub.config import Runtime
+from memhub.updates import cleanup_versions
+from memhub.version import VERSION
+from tests import host_environment
+from tests.common import FLAGS, PYTHON, ROOT
+from tests.test_mcp import frame
+
+
+def manifest(folder):
+    doc = json.loads((folder / "MANIFEST.json").read_bytes())
+    return doc["files"]
+
+
+def sample(folder, version, window, *, runtime=b"fixture"):
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for name, data in {"hub.py": b"# sample", "runtime/python.exe": runtime,
+                       "MemoBridgeWindow.exe": window}.items():
+        target = folder / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(data)
+        files[name] = sha256(data).hexdigest()
+    raw = json.dumps(dict(version=version, channel="stable", data_schema_min=5, data_schema_max=5,
+                          requires_exclusive_upgrade=False, files=files)).encode()
+    (folder / "MANIFEST.json").write_bytes(raw)
+    return sha256(raw).hexdigest()
+
+
+class DesktopTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = Path(cls.enterClassContext(tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-m4-")))
+        cls.env = host_environment(cls.temp)
+        cls.build = ROOT / ".test-v11-m4"
+        if not cls.build.exists():
+            import shutil
+            cls.build = ROOT / (cls.temp.name + "-build")
+            cls.addClassCleanup(shutil.rmtree, cls.build, True)
+            subprocess.run([PYTHON, *FLAGS, "tools/build_desktop.py", "--output-dir", cls.build],
+                           cwd=ROOT, env=cls.env, check=True, timeout=600)
+        cls.package = cls.build / "MemoBridge-portable.zip"
+        cls.env.pop("MEMHUB_TEST_HOST")
+        # 受控窗口替身只负责发出就绪信号。切换、超时、摘要和回退均由真实更新器执行。
+        fixture = cls.temp / "Fixture.cs"
+        fixture.write_text(r'''
+using System;
+using System.Threading;
+class Fixture {
+    static int Main(string[] args) {
+        if (args.Length == 1 && args[0] == "--hold") { Console.ReadLine(); return 0; }
+        if (args.Length == 0 || args[0] != "--health") return 0;
+        if (AppDomain.CurrentDomain.BaseDirectory.Contains(@"versions\v1.2.0\")) return 3;
+        string snapshot = Environment.GetEnvironmentVariable("TEST_HEALTH_POINTER");
+        if (snapshot != null) System.IO.File.Copy("active.json", snapshot);
+        using (var ready = EventWaitHandle.OpenExisting(@"Local\MemoBridge-Ready-" + args[1])) {
+            ready.Set();
+            Thread.Sleep(800);
+        }
+        return 0;
+    }
+}''', encoding="utf-8")
+        csc = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([csc, "/nologo", fixture], cwd=cls.temp, env=cls.env, check=True)
+        cls.window = (cls.temp / "Fixture.exe").read_bytes()
+
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.temp)))
+        self.home = self.base / "忆桥 50%"
+        self.user = self.base / "user"
+        self.env = dict(self.env, LOCALAPPDATA=str(self.base))
+        self.versions = self.home / "versions"
+        self.active = self.home / "active.json"
+
+    def execute(self, *args, code=0):
+        result = subprocess.run(args, env=self.env, cwd=self.base, capture_output=True, timeout=120)
+        self.assertEqual(result.returncode, code, result.stderr[-1200:])
+        return result
+
+    def test_real_switch_recheck_and_automatic_rollback(self):
+        self.home.mkdir()
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeUpdater.exe", self.home)
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window)
+        self.active.write_text('{"active":"v1.0.0","previous":null}')
+        stage = self.home / "staging" / ("a" * 32) / "versions" / "v1.1.0"
+        digest = sample(stage, "v1.1.0", self.window)
+        def update(folder, digest, code):
+            self.execute(self.home / "MemoBridgeUpdater.exe", "--quiet", "--stage", folder,
+                         "--version", folder.name, "--digest", digest, code=code)
+            return json.loads(self.active.read_bytes())
+        (stage / "hub.py").write_bytes(b"changed")
+        self.assertEqual(update(stage, digest, 1)["active"], "v1.0.0")
+        sample(stage, "v1.1.0", self.window)
+        expected = dict(active="v1.1.0", previous="v1.0.0")
+        self.assertEqual(update(stage, digest, 0), expected)
+        broken = stage.with_name("v1.2.0")
+        digest = sample(broken, "v1.2.0", self.window)
+        # 进程正常创建但在发出就绪事件前退出，不能把 CreateProcess 成功视为更新成功。
+        self.assertEqual(update(broken, digest, 1), expected)
+        self.assertTrue((self.versions / "v1.0.0").exists())
+        self.assertTrue(broken.is_dir())
+
+    def test_retry_after_interrupted_move_verifies_orphan_and_confirms_health(self):
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeUpdater.exe", self.home)
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window)
+        self.active.write_text('{"active":"v1.0.0","previous":null}')
+        stage = self.home / "staging" / ("c" * 32) / "versions" / "v1.1.0"
+        target = self.versions / stage.name
+        digest = sample(stage, stage.name, self.window)
+        stage.rename(target)
+        sample(stage, stage.name, self.window)  # 用户重试，重新下载相同的版本
+        cmd = [self.home / "MemoBridgeUpdater.exe", "--quiet", "--stage", stage,
+               "--version", stage.name, "--digest", digest]
+        (target / "hub.py").write_bytes(b"tampered")
+        self.execute(*cmd, code=1)
+        self.assertEqual((target / "hub.py").read_bytes(), b"tampered")
+        self.assertEqual(json.loads(self.active.read_bytes())["active"], "v1.0.0")
+        (target / "hub.py").write_bytes(b"# sample")
+        meta = target / "MANIFEST.json"
+        raw = meta.read_bytes()
+        meta.write_bytes(raw + b" ")
+        self.execute(*cmd, code=1)
+        self.assertTrue(stage.exists())
+        meta.write_bytes(raw)
+        snapshot = self.base / "health.json"
+        self.env["TEST_HEALTH_POINTER"] = str(snapshot)
+        self.execute(*cmd)
+        pending = json.loads(snapshot.read_bytes())
+        self.assertTrue(pending["pending_health"])
+        self.assertEqual(pending["previous"], "v1.0.0")
+        self.assertEqual(json.loads(self.active.read_bytes()), dict(active=stage.name, previous="v1.0.0"))
+        self.assertFalse(stage.exists())
+
+    def test_interrupted_health_check_rolls_back_only_after_update_lock_released(self):
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeMcp.exe", self.home)
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window)
+        # 只有上一个稳定版的小型运行时替身能真正启动。
+        sample(self.versions / "v1.1.0", "v1.1.0", self.window, runtime=self.window)
+        sample(self.versions / "v1.2.0", "v1.2.0", self.window)
+        pending = dict(active="v1.2.0", previous="v1.1.0", pending_health=True)
+        self.active.write_text(json.dumps(pending))
+        with (self.home / ".update.lock").open("wb"):
+            self.execute(self.home / "MemoBridgeMcp.exe")
+            self.assertEqual(json.loads(self.active.read_bytes()), pending)
+        self.execute(self.home / "MemoBridgeMcp.exe")
+        self.assertEqual(json.loads(self.active.read_bytes()), dict(active="v1.1.0", previous=None))
+
+    def test_pending_health_blocks_cleanup(self):
+        for version in ("v1.0.0", "v1.1.0", "v1.2.0"):
+            sample(self.versions / version, version, self.window)
+        self.active.write_text(json.dumps(dict(active="v1.2.0", previous="v1.1.0", pending_health=True)))
+        self.assertFalse(cleanup_versions(Runtime(self.versions / "v1.2.0", self.user, self.base))["removed"])
+        self.assertTrue((self.versions / "v1.0.0").exists())
+
+    def test_waits_for_console_exit_before_rechecking_schema(self):
+        self.home.mkdir()
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeUpdater.exe", self.home)
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window)
+        self.active.write_text('{"active":"v1.0.0","previous":null}')
+        stage = self.home / "staging" / ("b" * 32) / "versions" / "v1.1.0"
+        sample(stage, "v1.1.0", self.window)
+        path = stage / "MANIFEST.json"
+        raw = json.dumps(dict(json.loads(path.read_bytes()), data_schema_min=6, data_schema_max=6)).encode()
+        path.write_bytes(raw)
+        with subprocess.Popen([self.temp / "Fixture.exe", "--hold"], env=self.env, cwd=self.base,
+                              stdin=subprocess.PIPE) as console:
+            cmd = [self.home / "MemoBridgeUpdater.exe", "--wait", str(console.pid), "--quiet",
+                   "--stage", stage, "--version", stage.name, "--digest", sha256(raw).hexdigest()]
+            with subprocess.Popen(cmd, env=self.env, cwd=self.base, stderr=subprocess.PIPE) as child:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        child.wait(timeout=0.5)
+                finally:
+                    console.stdin.close()
+                self.assertEqual(console.wait(timeout=10), 0)
+                self.assertEqual(child.wait(timeout=10), 1)
+        self.assertEqual(json.loads(self.active.read_bytes())["active"], "v1.0.0")
+        self.assertTrue(stage.exists())
+
+    def test_flat_upgrade_preserves_profile_and_legacy_runtime(self):
+        self.home.mkdir()
+        old = {"runtime/python.exe": b"old", "hub.py": b"old hub", "MemoBridge.exe": b"old window"}
+        for name, data in old.items():
+            target = self.home / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(data)
+        (self.home / "MANIFEST.json").write_text(json.dumps(dict(
+            version="v1.0.0", files={n: sha256(d).hexdigest() for n, d in old.items()})))
+        note = self.base / "MemHub/data/notes"
+        note.parent.mkdir(parents=True)
+        note.write_bytes(b"private")
+        self.execute(self.build / "MemoBridge-Setup.exe", "--extract", self.home)
+        self.assertEqual(note.read_bytes(), b"private")
+        self.assertEqual((self.home / "runtime/python.exe").read_bytes(), b"old")
+        self.assertEqual(json.loads(self.active.read_bytes())["active"], VERSION)
+        self.assertIn("MemoBridgeWindow.exe", manifest(self.versions / VERSION))
+        self.assertNotEqual((self.home / "MemoBridge.exe").read_bytes(), b"old window")
+        self.assertFalse(list(self.base.rglob("*.lnk")))
+
+    def test_versioned_setup_and_missing_pointer_mcp_fallback(self):
+        old = self.versions / "v0.9.0"
+        sample(old, old.name, self.window)
+        self.active.write_text('{"active":"v0.9.0","previous":null}')
+        self.execute(self.build / "MemoBridge-Setup.exe", "--extract", self.home)
+        self.assertTrue(old.is_dir())
+        self.assertEqual(json.loads(self.active.read_bytes()), {"active": VERSION, "previous": old.name})
+        # 用同一个包内运行时驱动二进制探针，缺失指针时仍须保留 stdin/stdout/stderr 与非零退出码。
+        live = self.versions / VERSION
+        (live / "hub.py").write_bytes(
+            b"import sys;sys.stdout.buffer.write(sys.stdin.buffer.read());sys.stderr.buffer.write(b'ERR');sys.exit(42)")
+        meta = live / "MANIFEST.json"
+        doc = json.loads(meta.read_bytes())
+        doc["files"]["hub.py"] = sha256((live / "hub.py").read_bytes()).hexdigest()
+        meta.write_text(json.dumps(doc), encoding="utf8")
+        (self.home / "previous.json").write_text(json.dumps(dict(previous=VERSION)))
+        self.active.unlink()
+        data = b"\xff\x00bytes\n"
+        response = subprocess.run([self.home / "MemoBridgeMcp.exe"], cwd=self.base, env=self.env,
+                                  input=data, capture_output=True, timeout=20)
+        self.assertEqual((response.returncode, response.stdout), (42, data))
+        self.assertTrue(response.stderr.endswith(b"ERR"))
+        self.assertIn(VERSION.encode(), response.stderr)
+
+    def test_new_setup_mcp_protocol_and_in_use_version_cleanup(self):
+        import queue
+        import threading
+        from memhub.platforms import render_snippet
+        self.execute(self.build / "MemoBridge-Setup.exe", "--extract", self.home)
+        installed = self.versions / VERSION
+        paths = Runtime(installed, self.user)
+        import tomllib
+        config = tomllib.loads(render_snippet({"id": "codex"}, root=paths)[1])["mcp_servers"]["capricornus_memobridge"]
+        self.assertEqual(Path(config["command"]), self.home / "MemoBridgeMcp.exe")
+        self.assertEqual(config["args"], ["--root", str(self.user), "--agent", "codex"])
+        log = self.base / "errors"
+        with log.open("wb") as stderr, subprocess.Popen(
+                [config["command"], *config["args"]], env=self.env, cwd=self.base,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr) as peer:
+            lines = queue.Queue()
+            def read():
+                for line in peer.stdout:
+                    lines.put(line)
+                lines.put(None)
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            def send(data, request_id):
+                peer.stdin.write(data)
+                peer.stdin.flush()
+                line = lines.get(timeout=30)
+                self.assertTrue(line and line.startswith(b"{") and line.endswith(b"\n"), log.read_bytes()[-1500:])
+                obj = json.loads(line)
+                self.assertEqual((obj["id"], obj["jsonrpc"]), (request_id, "2.0"))
+                return obj["result"]
+            try:
+                init = send(frame("initialize", 1, protocolVersion="2025-11-25", capabilities={},
+                                  clientInfo=dict(name="m4", version="1")), 1)
+                self.assertEqual(init["protocolVersion"], "2025-11-25")
+                tools = send(frame("notifications/initialized") + frame("tools/list", 2), 2)
+                self.assertIn("memory_meta", [item["name"] for item in tools["tools"]])
+                for v in ("v1.2.0", "v1.3.0"):
+                    sample(self.versions / v, v, self.window)
+                current = Runtime(self.versions / "v1.3.0", self.user, self.base)
+                self.active.write_text('{"active":"v1.3.0","previous":"v1.2.0"}')
+                result = cleanup_versions(current)
+                self.assertTrue(result["busy"], result)
+                self.assertTrue(installed.exists())
+                self.assertFalse(send(frame("tools/call", 3, name="memory_meta", arguments={}), 3)["isError"])
+            finally:
+                peer.stdin.close()
+                peer.wait(timeout=30)
+                reader.join(timeout=5)
+            self.assertEqual(peer.returncode, 0, log.read_bytes()[-1500:])
+            self.assertIsNone(lines.get(timeout=1), "stdout 出现协议帧外字节")
+        self.assertEqual(cleanup_versions(current)["removed"], [VERSION])
+        self.assertCountEqual([d.name for d in self.versions.iterdir()], ["v1.2.0", "v1.3.0"])
+
+    def test_old_version_with_local_files_or_lock_is_kept(self):
+        for v in ("v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"):
+            sample(self.versions / v, v, self.window)
+        modified = self.versions / "v1.0.0/notes"
+        modified.write_bytes(b"mine")
+        self.active.write_text('{"active":"v1.3.0","previous":"v1.2.0"}')
+        current = Runtime(self.versions / "v1.3.0", self.user, self.base)
+        locked = self.versions / "v1.1.0/hub.py"
+        with locked.open("rb"):
+            self.assertTrue(cleanup_versions(current)["busy"])
+            self.assertTrue(locked.is_file())
+        self.active.write_text('{"active":"v1.3.0","previous":".."}')
+        self.assertFalse(cleanup_versions(current)["removed"])
+        self.active.write_text('{"active":"v1.3.0","previous":"v1.2.0"}')
+        self.assertEqual(cleanup_versions(current)["removed"], ["v1.1.0"])
+        self.assertEqual(modified.read_bytes(), b"mine")
+

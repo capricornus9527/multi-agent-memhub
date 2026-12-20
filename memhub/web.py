@@ -11,6 +11,7 @@ import re
 import secrets
 import select
 import socket
+import sqlite3
 import stat
 import sys
 import threading
@@ -19,7 +20,7 @@ from urllib.parse import parse_qsl
 
 from . import launcher, platforms, portable, prompts
 from .catalog import Catalog
-from .cloud import Cloud, RESOLUTIONS, _ancestors
+from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
 from .config import data_path
 from .context_pack import attachment_revision, prepare_outbound, web_brief
 from .db import SCHEMA_VERSION, file_lock
@@ -55,7 +56,7 @@ _STATUS = {
     "MULTIPLE_HEADS": 409, "DEVICE_RETIRED": 409,
 }
 _IMPORT_ROUTES = {"import_preview", "import_apply"}
-_PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio"}
+_PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio", "independent"}
 _READ_PARAMS = {
     "wakeup": {"scope"},
     "context_pack": {"scope", "preset", "playbook"} | _PACK_FLAGS,
@@ -489,7 +490,7 @@ def _cloud_status(state):
         branched = pending and (state["dirty"] or (base and base not in _ancestors(snapshots, sid)))
         remote.append(dict(head, needs_pull=pending, included=sid in known, diverged=bool(branched),
                            has_open_conflicts=m["has_open_conflicts"], schema_version=m["schema_version"],
-                           compatible=m["schema_version"] == SCHEMA_VERSION))
+                           compatible=snapshot_compatible(m, snapshots)))
     state["remote_heads"] = sorted(remote, key=lambda h: h["created_at"], reverse=True)
     return state
 
@@ -974,6 +975,16 @@ _RELAY_DIRECTIONS = (
 
 
 def _write(server, route, key, body):
+    if route == "steward":
+        from .steward import run
+        action = body.get("action")
+        fields = {"configure": {"host", "scopes", "policy"}, "policy": {"policy"}, "disable": {"host"},
+                  "idle": set(), "patrol": set(), "accept": {"entry_id", "proposal_rev"},
+                  **dict.fromkeys(("ignore", "refine", "undo"), {"entry_id"})}
+        if (not isinstance(action, str) or action not in fields
+                or body.keys() != fields[action] | {"action", "confirm"} or body["confirm"] is not True):
+            invalid("请确认整理操作与所选范围")
+        return run(server.hub, executor=getattr(server, "steward_executor", None), **body)
     if route == "pet":
         from addons.pet.web_api import write
         return write(server.hub.root, body)
@@ -999,6 +1010,16 @@ def _write(server, route, key, body):
         if body["kind"] == "handoff":
             return hub.handoff(task=line(body["slot"], "task"), **args)
         return hub.record(kind=body["kind"], slot=body["slot"] or None, force=body.get("force", False), **args)
+    if route in ("relay_configure", "relay_refresh"):
+        from .history import History
+        if "scope" in body:
+            line(body["scope"], "scope")
+        if route == "relay_configure" and body.keys() - {"scope"} == {"enabled"}:
+            return History(hub).configure(**body)
+        if (route == "relay_refresh" and body.keys() == {"scope", "force"}
+                and type(body["force"]) is bool):
+            return History(hub).refresh(**body)
+        invalid("请核对接力开关或核验范围")
     if route == "relay_check":
         from .history import History
         if (body.keys() != {"workspace_path", "source", "reader", "confirm"} or body["confirm"] is not True
@@ -1040,22 +1061,21 @@ def _write(server, route, key, body):
     if route == "ui_prefs":
         return _save_ui_prefs(hub.root, body)
     if route == "updates":
-        from .updates import run
         action = body.get("action")
         fields = {"action"}
-        if action in ("enable", "mcp_enable", "check", "defer"):
+        if action in ("enable", "mcp_enable", "check", "defer", "install"):
             if body.get("confirm") is not True:
                 invalid("请先确认版本检查操作")
             fields.add("confirm")
-            if action == "defer":
+            if action in ("defer", "install"):
                 fields.add("version")
-        elif action == "shown":
+        elif action in ("shown", "preflight"):
             fields.add("version")
         elif action not in ("disable", "mcp_disable", "auto"):
             invalid("不支持该版本检查操作")
         if body.keys() != fields:
             invalid("版本检查参数无效")
-        return run(hub.runtime, **body)
+        return server.updates(**body)
     if route == "inbox_apply":
         if set(body) != {"moves"} or not isinstance(body["moves"], list):
             invalid("须提供 moves 移动确认列表")
@@ -1166,7 +1186,7 @@ def _deny_host(*args, **kwargs):
 class _Server(ThreadingHTTPServer):
     def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None,
                  desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                 adapter_factory=None, clipboard_relay_factory=None):
+                 adapter_factory=None, clipboard_relay_factory=None, desktop_host=False):
         # 只有进程内的受信调用方可以提供替身。隔离启动不能回退到系统 API 或自动席位。
         if hub.runtime.isolated:
             md_opener = md_opener or _deny_host
@@ -1176,6 +1196,9 @@ class _Server(ThreadingHTTPServer):
             clipboard_relay_factory = ClipboardRelay
         super().__init__(("127.0.0.1", port), _Handler)
         self.hub = hub
+        self.desktop_host = desktop_host
+        self.update_pending = False
+        self.cleanup_message = ""
         self.desktop_dir = desktop_dir
         self.catalog_http_opener = catalog_http_opener
         self.directory_picker = launcher.pick_directory if directory_picker is None else directory_picker
@@ -1208,6 +1231,48 @@ class _Server(ThreadingHTTPServer):
             raise
         if auto_exit:
             threading.Thread(target=self._monitor, daemon=True, name="MemHub-lifecycle").start()
+        threading.Thread(target=self._refresh_relay, daemon=True, name="MemHub-relay").start()
+
+    def _refresh_relay(self):
+        from .history import History
+        # 与手动核验共用来源隔离和退避逻辑。单个离线项目不阻断其他项目。
+        with suppress(HubError, OSError, sqlite3.Error), self.activity():
+            history = History(self.hub)
+            for scope in self.hub.local_state.project_snapshot()["primary_workspace"]:
+                if self.stopping:
+                    break
+                with suppress(HubError, OSError, sqlite3.Error):
+                    history.refresh(scope=scope, force=False)
+
+    def updates(self, action="status", **options):
+        from . import updates
+        paths = self.hub.runtime
+        if action == "install":
+            if not self.desktop_host:
+                raise HubError("FORBIDDEN", "请通过 MemoBridge.exe 打开管理台后再更新")
+            with self.condition:
+                if self.update_pending:
+                    raise HubError("CONFLICT", "正在下载或重启，请稍候")
+                self.update_pending = True
+            try:
+                staged = updates.stage_update(paths, options["version"])
+                # 只有桌面窗口能接收此行，在 Web 子进程的 Job Object 外启动更新器。
+                print(compact(staged), flush=True)
+            except Exception:
+                with self.condition:
+                    self.update_pending = False
+                raise
+            return dict(restarting=True)
+        report = updates.run(paths, action, **options)
+        if action == "preflight":
+            return report
+        if action == "auto" and report["mode"] == "desktop" and not self.update_pending:
+            # 关闭联网检查时仍维护本机目录。占用提示保留到下次巡检，普通 GET 不触发清理。
+            try:
+                self.cleanup_message = updates.cleanup_versions(paths)["message"]
+            except (OSError, HubError):
+                self.cleanup_message = "旧版本目录暂未清理，将在下次空闲时重试。"
+        return dict(report, desktop_host=self.desktop_host, cleanup_message=self.cleanup_message)
 
     def serve_forever(self, poll_interval=0.1):
         with self.condition:
@@ -1286,6 +1351,8 @@ _ROUTES = {
     "/api/overview": ("overview", "GET"),
     "/api/config-diff": ("config_diff", "GET"),
     "/api/config-diff/brief": ("config_brief", "GET"),
+    "/api/config-diff/slim": ("rule_slimming", "GET"),
+    "/api/host-health": ("host_health", "GET"),
     "/api/pick-directory": ("pick_directory", "POST"),
     "/api/projects": ("project_create", "POST"),
     "/api/projects/update": ("project_update", "POST"),
@@ -1299,6 +1366,7 @@ _ROUTES = {
     "/api/catalog/scan": ("catalog_scan", "POST"),
     "/api/catalog/open": ("catalog_open", "POST"),
     "/api/ui-prefs": ("ui_prefs", "GET, POST"),
+    "/api/steward": ("steward", "GET, POST"),
     "/api/updates": ("updates", "GET, POST"),
     "/api/inbox/scan": ("inbox_scan", "GET"),
     "/api/inbox/history": ("inbox_history", "GET"),
@@ -1309,6 +1377,9 @@ _ROUTES = {
     "/api/context-pack/prepare": ("prepare_pack", "POST"),
     "/api/private-draft": ("private_draft", "POST"),
     "/api/check-receipt": ("check_receipt", "POST"),
+    "/api/relay/status": ("relay_status", "GET"),
+    "/api/relay/configure": ("relay_configure", "POST"),
+    "/api/relay/refresh": ("relay_refresh", "POST"),
     "/api/relay-check": ("relay_check", "POST"),
     "/api/web-brief": ("web_brief", "POST"),
     "/api/user-card": ("user_card", "GET"),
@@ -1515,13 +1586,26 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _conflicts(hub)
             elif route.startswith("cloud_"):
                 data = _cloud_request(hub, route)
+            elif route == "relay_status":
+                from .history import History
+                data = History(hub).status()
+                data["source_labels"] = [d["hosts"][-1] for d in _RELAY_DIRECTIONS]
             elif route == "platforms":
                 data = {"items": platforms.list_platforms(hub.runtime), "relay_directions": _RELAY_DIRECTIONS}
+            elif route == "host_health":
+                data = platforms.host_health(hub)
+            elif route == "rule_slimming":
+                from .prompt_drift import rule_slimming
+                data = rule_slimming(hub, redact=_config_label)
+            elif route == "steward":
+                from .steward import run
+                data = run(hub, "status")
+                data["hosts"] = [{"id": k, "name": v["name"], "models": k == "codex"}
+                                 for k, v in platforms._read(hub.root).items()]
             elif route == "ui_prefs":
                 data = _read_ui_prefs(hub.root)
             elif route == "updates":
-                from .updates import run
-                data = run(hub.runtime)
+                data = server.updates()
             elif route == "pet":
                 from addons.pet.web_api import overview
                 data = overview(hub.root)
@@ -1635,7 +1719,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None,
                 desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                adapter_factory=None, clipboard_relay_factory=None):
+                adapter_factory=None, clipboard_relay_factory=None, desktop_host=False):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
@@ -1647,6 +1731,7 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
     return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
+                   desktop_host=desktop_host,
                    adapter_factory=adapter_factory, clipboard_relay_factory=clipboard_relay_factory,
                    desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener, directory_picker=directory_picker)
 
@@ -1672,7 +1757,7 @@ def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
     if app_mode and not desktop_host and opener is None and launcher.desktop_program(hub.runtime.install_root) is not None:
         return launcher.start_desktop(hub.runtime, port, autostart_pet)
     with make_server(hub, port, auto_exit=app_mode, idle_grace=idle_grace,
-                     startup_timeout=startup_timeout) as server:
+                     startup_timeout=startup_timeout, desktop_host=desktop_host) as server:
         if sys.stdout is not None:
             print(server.url, flush=True)
         if desktop_host:

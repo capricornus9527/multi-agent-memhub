@@ -3,13 +3,15 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 import time
+import tomllib
 from types import MappingProxyType
 import unicodedata
 import uuid
 
-from .config import ENTRY, PYTHON, checked_path, data_path, project_path, runtime
+from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, project_path, runtime
 from .db import file_lock
 from .models import HubError, invalid, is_uuid4, line
 
@@ -219,8 +221,13 @@ def render_snippet(platform, *, fmt=None, root=None):
                    f"# {cmd} handoff --scope 'global' --task '任务' --title '交接' --body '进度' --actor $actor\n"
                    f"# {cmd} sync --apply\n")
         return key + ".ps1", content, "utf-8-sig"
-    args = ["-B", "-u", "-X", "utf8", script, *paths.arguments()]
-    config = dict(command=py, args=[*args, "mcp", "--agent", agent])
+    base = desktop_root(paths.install_root)
+    if base:
+        py = _windows(checked_path(base / "MemoBridgeMcp.exe"))
+        args = paths.arguments()
+    else:
+        args = ["-B", "-u", "-X", "utf8", script, *paths.arguments(), "mcp"]
+    config = dict(command=py, args=[*args, "--agent", agent])
     if fmt == "mcp_json":
         text = json.dumps({"mcpServers": {server: config}}, indent=2, ensure_ascii=False)
         return key + ".json", text + "\n", "utf-8"
@@ -283,6 +290,118 @@ def _card(paths, item):
 def list_platforms(root=None):
     paths = runtime(root)
     return [_card(paths, item) for item in _read(paths.user_root).values()]
+
+
+def _host_servers(paths, host, raw):
+    """只读已登记根内的指定文件，不跟随配置中的程序、参数或路径。"""
+    from .catalog import plain_file
+    from .prompts import MAX_FILE_BYTES, _read_bytes, resolve_host_root_dir
+
+    directory = resolve_host_root_dir(raw, hub_root=paths)
+    codex = host == "codex"
+    files = ("config.toml",) if codex else ("mcp_config.json", "antigravity/mcp_config.json")
+    for name in files:
+        try:
+            path = checked_path(directory / name)
+            text = _read_bytes(path, plain_file(path), MAX_FILE_BYTES).decode("utf-8-sig")
+        except FileNotFoundError:
+            continue
+        doc = tomllib.loads(text) if codex else json.loads(text, object_pairs_hook=_unique_object)
+        if not isinstance(doc, dict):
+            invalid("宿主配置不可识别")
+        servers = doc.get("mcp_servers" if codex else "mcpServers", {})
+        if not isinstance(servers, dict):
+            invalid("宿主服务表不可识别")
+        return servers
+    return {}
+
+
+def _host_health(paths, item, roots):
+    host = item["id"]
+    result = dict(id=host, name=item["name"], status="unregistered", read="unknown", write="unknown",
+                  duplicate_root=False, old_path=False, reload=False)
+    if host not in roots:
+        return result
+    try:
+        servers = _host_servers(paths, host, roots[host])
+        found = {}
+        for key in dict.fromkeys((item["server_name"], DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME)):
+            if key not in servers:
+                continue
+            entry = servers[key]
+            if not isinstance(entry, dict):
+                invalid("配置段格式错误")
+            args = entry.get("args", [])
+            if not isinstance(args, list) or not all(isinstance(s, str) for s in args):
+                invalid("宿主参数格式错误")
+            # 同名第三方服务不能仅凭键名判为冲突。仅词法比较，不探测目标库或解释器。
+            script = next((Path(s) for s in args if Path(s).name.casefold() == "hub.py"), None)
+            command = Path(entry.get("command", ""))
+            shim = command.name.casefold() == "memobridgemcp.exe"
+            if (not shim and (not script or "mcp" not in args)) or args.count("--root") != 1:
+                continue
+            root = Path(args[args.index("--root") + 1])
+            base = desktop_root(paths.install_root)
+            old = (command != base / "MemoBridgeMcp.exe" if base else script != ENTRY or command != PYTHON)
+            found[key] = (entry, root, old)
+        if not found:
+            return dict(result, status="unrecognized" if servers.keys() & {
+                item["server_name"], DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME} else "missing")
+        legacy, current = found.get(LEGACY_SERVER_NAME), found.get(DEFAULT_SERVER_NAME)
+        duplicate = bool(legacy and current and legacy[1].is_absolute() and legacy[1] == current[1])
+        old = any(value[2] for value in found.values())
+        entry, root, stale = next(iter(found.values()))
+        status = ("conflict" if duplicate else "other_root" if root != paths.user_root else
+                  "old_path" if stale else "configured")
+        enabled = entry.get("enabled_tools")
+        disabled = entry.get("disabled_tools", entry.get("disabledTools", []))
+        if not isinstance(disabled, list) or enabled is not None and not isinstance(enabled, list):
+            invalid("工具开关格式错误")
+
+        def capability(tool):
+            if "--work" in entry["args"] or tool == "memory_record" and "--readonly" in entry["args"]:
+                return "blocked"
+            if entry.get("disabled") or entry.get("enabled") is False or tool in disabled or (
+                    enabled is not None and tool not in enabled):
+                return "blocked"
+            return "configured" if status == "configured" else "unknown"
+
+        return dict(result, status=status, duplicate_root=duplicate, old_path=old, reload=old or duplicate,
+                    read=capability("memory_recall"), write=capability("memory_record"))
+    except (HubError, OSError, ValueError, TypeError, IndexError, RecursionError):
+        return dict(result, status="unavailable")
+
+
+def host_health(hub):
+    """配置证据和接力授权分列，不启动宿主，不模拟一次记忆写入。"""
+    from importlib.metadata import PackageNotFoundError, version
+
+    from .config import test_host
+    from .history import History, _fingerprint
+    from .prompts import get_prompt_roots
+    from .version import VERSION
+
+    if test_host() is not None and not hub.runtime.isolated:
+        invalid("隔离模式必须指定模拟宿主")
+    roots = get_prompt_roots(hub.runtime)["host_roots"]
+    hosts = [_host_health(hub.runtime, item, roots) for item in _read(hub.root).values()]
+    history = History(hub)
+    relay = history.status()
+    grants = history._load()
+    directions = []
+    for project in relay["projects"]:
+        for row in project["directions"]:
+            grant = grants.get(_fingerprint([row["source"], row["reader"], project["primary_workspace"]]), {})
+            permission = "none"
+            if row["status"] == "enabled" and grant.get("agent") and grant.get("scope") == project["scope"]:
+                permission = "fragments" if grant.get("fragments") else "list"
+            directions.append(dict(scope=project["scope"], source=row["source"], reader=row["reader"],
+                                   status=row["status"], permission=permission))
+    try:
+        sdk = version("mcp")
+    except PackageNotFoundError:
+        sdk = None
+    return dict(version=VERSION, mcp_version=sdk, hosts=hosts, auto_grant=relay["auto_grant"], directions=directions)
 
 
 def _get(items, key):

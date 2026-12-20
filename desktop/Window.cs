@@ -1,15 +1,22 @@
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
+using Microsoft.Win32.SafeHandles;
+using InstallLayout = global::Layout;
 
 internal sealed class HubWindow : DpiForm
 {
@@ -19,20 +26,25 @@ internal sealed class HubWindow : DpiForm
     };
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly Process server = new Process();
-    private readonly string options;
+    private readonly string options, userRoot, installRoot, restartOptions;
+    private SafeFileHandle job;
+    private readonly TaskCompletionSource<bool> browserExited = new TaskCompletionSource<bool>();
+    private readonly TaskCompletionSource<bool> serverExited = new TaskCompletionSource<bool>();
+    private CoreWebView2Environment browser;
+    private EventWaitHandle ready, abort;
     private readonly EventWaitHandle wake, instance;
     private readonly Label legacyNotice = new Label {
         Dock = DockStyle.Top, AutoSize = true, Visible = false, Padding = new Padding(8),
         BackColor = SystemColors.Info, ForeColor = SystemColors.InfoText, UseMnemonic = false
     };
-    private RegisteredWaitHandle listener, legacyListener;
-    private bool serverStarted;
-    private bool closing;
+    private RegisteredWaitHandle listener, legacyListener, abortListener;
+    private bool serverStarted, closing, drained;
 
     [STAThread]
     static int Main(string[] args)
     {
         Application.EnableVisualStyles();
+        string health = null;
         try {
             string standard = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "MemHub");
             string root = standard;
@@ -42,22 +54,32 @@ internal sealed class HubWindow : DpiForm
                 if (args[i] == "--root" && ++i < args.Length) root = args[i];
                 else if (args[i] == "--no-pet") pet = false;
                 else if (args[i] == "--port" && ++i < args.Length) port = int.Parse(args[i]);
+                else if (args[i] == "--health" && ++i < args.Length) {
+                    health = args[i];
+                    if (!Regex.IsMatch(health, @"\A[0-9a-f]{32}\z"))
+                        throw new ArgumentException("更新检查标识无效");
+                }
                 else throw new ArgumentException("启动选项无效");
             }
-            if (root.Length < 4 || root[1] != ':' || root[2] != '\\' || root.IndexOf('"') >= 0)
-                throw new ArgumentException("用户资料目录必须为本机绝对路径");
-            root = Path.GetFullPath(root).TrimEnd('\\');
-            string executable = Assembly.GetExecutingAssembly().Location;
+            root = InstallLayout.Plain(root.TrimEnd('\\'));
+            string executable = InstallLayout.Plain(Assembly.GetExecutingAssembly().Location);
             EventWaitHandle wake;
+            using (var ready = health == null ? null : EventWaitHandle.OpenExisting(@"Local\MemoBridge-Ready-" + health))
+            using (var abort = health == null ? null : EventWaitHandle.OpenExisting(@"Local\MemoBridge-Abort-" + health))
             using (var instance = AcquireInstance(root, executable, out wake)) {
-                if (instance == null) return 0;
+                if (instance == null) return health == null ? 0 : 1;
                 string argsRoot = String.Equals(root, standard, StringComparison.OrdinalIgnoreCase) ? "" : "--root \"" + root + "\"";
                 using (wake)
-                using (var window = new HubWindow(root, argsRoot, executable, port, pet, wake, instance)) Application.Run(window);
+                using (var window = new HubWindow(root, argsRoot, executable, port, pet, wake, instance)) {
+                    window.ready = ready;
+                    window.abort = abort;
+                    Application.Run(window);
+                    return window.ready == null ? 0 : 1;
+                }
             }
-            return 0;
         } catch (Exception ex) {
-            MessageBox.Show(ex.Message, "忆桥 MemoBridge 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (health == null)
+                MessageBox.Show(ex.Message, "忆桥 MemoBridge 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
@@ -117,6 +139,9 @@ internal sealed class HubWindow : DpiForm
     internal HubWindow(string root, string argsRoot, string executable, int port, bool pet,
                        EventWaitHandle wake, EventWaitHandle instance)
     {
+        userRoot = root;
+        installRoot = Directory.GetParent(Path.GetDirectoryName(executable)).Parent.FullName;
+        restartOptions = argsRoot + (pet ? "" : " --no-pet");
         options = argsRoot + " web --desktop-host --port " + port + (pet ? "" : " --no-pet");
         this.wake = wake;
         this.instance = instance;
@@ -144,7 +169,7 @@ internal sealed class HubWindow : DpiForm
         });
         menu.Items.Add("创建桌面快捷方式", null, delegate {
             try {
-                MessageBox.Show(this, Shortcuts.Desktop(Path.GetDirectoryName(executable), argsRoot), Text);
+                MessageBox.Show(this, Shortcuts.Desktop(installRoot, argsRoot), Text);
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, Text); }
         });
@@ -156,9 +181,86 @@ internal sealed class HubWindow : DpiForm
 
     void RestoreWindow()
     {
+        if (closing) return;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
+    }
+
+    private void StartServer()
+    {
+        if ((userRoot + "\\").StartsWith(installRoot + "\\", StringComparison.OrdinalIgnoreCase)
+            || (installRoot + "\\").StartsWith(userRoot + "\\", StringComparison.OrdinalIgnoreCase))
+            throw new IOException("用户资料目录必须与安装目录相互独立。");
+        Directory.CreateDirectory(InstallLayout.Plain(userRoot));
+        InstallLayout.Plain(userRoot);
+        var home = InstallLayout.Home;
+        // 先让随包解释器等待一个字节。绑定 Job 前即使窗口异常退出，管道 EOF 也不会启动业务。
+        job = WebJob.Create();
+        server.StartInfo = new ProcessStartInfo {
+            FileName = Path.Combine(home, @"runtime\python.exe"),
+            Arguments = "-B -u -X utf8 -c \"import sys; sys.stdin.buffer.read(1)==b'1' or sys.exit(1); "
+                + "import runpy; sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')\" \""
+                + Path.Combine(home, "hub.py") + "\" " + options,
+            WorkingDirectory = userRoot, CreateNoWindow = true, UseShellExecute = false,
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+        };
+        server.Start();
+        serverStarted = true;
+        using (var input = server.StandardInput.BaseStream) {
+            server.Exited += delegate {
+                try { BeginInvoke((Action)delegate {
+                    serverExited.TrySetResult(true);
+                    if (closing) return;
+                    if (ready != null) Close();
+                    else if (view.CoreWebView2 != null) {
+                        message.Text = "本机服务已退出，请重新打开 忆桥 MemoBridge。";
+                        message.Show();
+                    }
+                }); } catch (InvalidOperationException) { }
+            };
+            server.EnableRaisingEvents = true;
+            if (!WebJob.AssignProcessToJobObject(job, server.Handle)) throw new Win32Exception();
+            input.WriteByte((byte)'1');
+        }
+    }
+
+    internal static ProcessStartInfo UpdateCommand(string installRoot, string restartOptions, string json)
+    {
+        var fields = new JavaScriptSerializer().Deserialize<Dictionary<string, string>>(json);
+        string stage = fields["stage"], version = InstallLayout.Version(fields["version"]), digest = fields["digest"];
+        string prefix = Path.Combine(installRoot, "staging") + "\\";
+        if (fields.Count != 3 || !Regex.IsMatch(digest, @"\A[0-9a-f]{64}\z")
+            || !stage.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            || !Directory.Exists(InstallLayout.Plain(stage))
+            || !Regex.IsMatch(stage.Substring(prefix.Length), @"\A[0-9a-f]{32}\\versions\\" + Regex.Escape(version) + @"\z"))
+            throw new InvalidDataException("更新暂存位置或清单标识无效。");
+        var updater = InstallLayout.Plain(Path.Combine(installRoot, "MemoBridgeUpdater.exe"));
+        using (var self = Process.GetCurrentProcess())
+            return new ProcessStartInfo {
+                FileName = updater, WorkingDirectory = installRoot, UseShellExecute = false,
+                Arguments = InstallLayout.Args(new[] {"--stage", stage, "--version", version, "--digest", digest,
+                    "--wait", self.Id.ToString()}) + " " + restartOptions
+            };
+    }
+
+    async Task CheckReady()
+    {
+        // 导航成功可能只是错误页。等本机概览确实加载后才允许更新器确认新版。
+        var wait = Stopwatch.StartNew();
+        while (!closing && ready != null && wait.Elapsed < TimeSpan.FromSeconds(15)) {
+            string online = await view.ExecuteScriptAsync(
+                "document.readyState === 'complete' && !!document.querySelector('#onlineDot.online') && !!state.overview.app_mode");
+            if (closing || ready == null) return;
+            if (online == "true" && !server.HasExited) {
+                ready.Set();
+                ready = null;
+                return;
+            }
+            await Task.Delay(150);
+        }
+        if (!closing && ready != null) Close();
     }
 
     protected override async void OnShown(EventArgs e)
@@ -174,27 +276,12 @@ internal sealed class HubWindow : DpiForm
             }); } catch (InvalidOperationException) { }
         }, null, Timeout.Infinite, false);
         try {
+            if (abort != null)
+                abortListener = ThreadPool.RegisterWaitForSingleObject(abort, delegate {
+                    try { BeginInvoke((Action)Close); } catch (InvalidOperationException) { }
+                }, null, Timeout.Infinite, true);
             CoreWebView2Environment.GetAvailableBrowserVersionString();
-            var home = AppDomain.CurrentDomain.BaseDirectory;
-            server.StartInfo = new ProcessStartInfo {
-                FileName = Path.Combine(home, @"runtime\python.exe"),
-                Arguments = "-B -u -X utf8 hub.py " + options,
-                WorkingDirectory = home, CreateNoWindow = true, UseShellExecute = false,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
-            };
-            server.Start();
-            serverStarted = true;
-            server.Exited += delegate {
-                try { BeginInvoke((Action)delegate {
-                    if (closing) Close();
-                    else if (view.CoreWebView2 != null) {
-                        message.Text = "本机服务已退出，请重新打开 忆桥 MemoBridge。";
-                        message.Show();
-                    }
-                }); } catch (InvalidOperationException) { }
-            };
-            server.EnableRaisingEvents = true;
+            StartServer();
             var errors = server.StandardError.ReadToEndAsync();
             var url = await server.StandardOutput.ReadLineAsync();
             var profile = await server.StandardOutput.ReadLineAsync();
@@ -208,6 +295,8 @@ internal sealed class HubWindow : DpiForm
                 throw new InvalidDataException("无法确认本机管理台地址");
             var env = await CoreWebView2Environment.CreateAsync(null, profile);
             if (closing) return;
+            browser = env;
+            browser.BrowserProcessExited += delegate { browserExited.TrySetResult(true); };
             await view.EnsureCoreWebView2Async(env);
             if (closing) return;
             var core = view.CoreWebView2;
@@ -219,24 +308,43 @@ internal sealed class HubWindow : DpiForm
             core.NavigationStarting += (s, a) => { a.Cancel = !a.Uri.StartsWith(origin, StringComparison.Ordinal); };
             core.NewWindowRequested += (s, a) => { a.Handled = true; };
             core.DownloadStarting += (s, a) => { a.Cancel = true; };
-            core.NavigationCompleted += (s, a) => {
+            core.NavigationCompleted += async (s, a) => {
                 if (closing) return;
                 message.Visible = !a.IsSuccess;
                 if (a.IsSuccess) view.Focus();
                 else message.Text = "管理台未能载入，请关闭窗口后重试。";
+                if (ready == null) return;
+                if (!a.IsSuccess) { BeginInvoke((Action)Close); return; }
+                try { await CheckReady(); }
+                catch (Exception) { if (!closing) Close(); }
             };
             core.Navigate(url);
+            while (!closing) {
+                string command = await server.StandardOutput.ReadLineAsync();
+                if (command == null || closing) return;
+                try {
+                    // 由窗体启动，更新器不属于 Web 服务的 Job，并等待本进程完全退出。
+                    using (Process.Start(UpdateCommand(installRoot, restartOptions, command))) { }
+                    Close();
+                }
+                catch (Exception error) {
+                    legacyNotice.Text = "更新未启动，当前版本可继续使用。请重新打开管理台后重试。\n" + error.Message;
+                    legacyNotice.Show();
+                    RestoreWindow();
+                }
+            }
         } catch (WebView2RuntimeNotFoundException) {
             message.Text = "需要 Microsoft Edge WebView2 Runtime。请从微软官网安装后重新启动。";
         } catch (Exception ex) {
             if (!closing) message.Text = "无法启动 忆桥 MemoBridge\n" + ex.Message;
         }
+        if (!closing && ready != null) Close();
     }
 
-    protected override void OnFormClosing(FormClosingEventArgs e)
+    protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
-        if (e.Cancel || !serverStarted || server.HasExited) return;
+        if (e.Cancel || drained) return;
         // 断开生命周期流。保留消息循环和两个事件，直到服务完成在途保存并自行退出。
         e.Cancel = true;
         Hide();
@@ -246,6 +354,11 @@ internal sealed class HubWindow : DpiForm
         view.Dispose();
         message.Text = "正在等待本机服务保存并退出，请稍后重新打开 忆桥 MemoBridge。";
         message.Show();
+        // 继续泵送 WinForms 消息。共享浏览器可能还被别的窗口持有，不能无限等待或直接终止。
+        if (browser != null) await Task.WhenAny(browserExited.Task, Task.Delay(8000));
+        if (serverStarted && !server.HasExited) await serverExited.Task;
+        drained = true;
+        BeginInvoke((Action)Close);
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
@@ -253,10 +366,51 @@ internal sealed class HubWindow : DpiForm
         closing = true;
         if (listener != null) listener.Unregister(null);
         if (legacyListener != null) legacyListener.Unregister(null);
+        if (abortListener != null) abortListener.Unregister(null);
         tray.Visible = false;
         tray.Dispose();
         view.Dispose();
         server.Dispose();
+        if (job != null) job.Dispose();
         base.OnFormClosed(e);
+    }
+}
+
+internal static class WebJob
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct ExtendedLimits {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr WorkingSetMin, WorkingSetMax;
+        public uint ProcessLimit;
+        public UIntPtr Affinity;
+        public uint Priority, Scheduling;
+        public ulong Reads, Writes, Others, ReadBytes, WrittenBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcess, PeakJob;
+    }
+
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern SafeFileHandle CreateJobObjectW(IntPtr attributes, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool SetInformationJobObject(SafeFileHandle job, int type, ref ExtendedLimits limits, int size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    internal static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+
+    internal static SafeFileHandle Create()
+    {
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+        // 只管理直接启动的 Web 服务。由它启动的独立浮窗已有自己的生命周期。
+        const uint JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK = 0x1000;
+        var limits = new ExtendedLimits {
+            Flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK
+        };
+        var handle = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (handle.IsInvalid || !SetInformationJobObject(handle, 9, ref limits, Marshal.SizeOf(limits))) {
+            var error = new Win32Exception();
+            handle.Dispose();
+            throw error;
+        }
+        return handle;
     }
 }

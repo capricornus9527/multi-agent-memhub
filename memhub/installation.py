@@ -50,7 +50,8 @@ def _has_entries(root, name):
 
 
 def partial_main(root):
-    return (_has_entries(root, "views") or _has_entries(root, "data/backups") or any(
+    return (_has_entries(root, "views") or _has_entries(root, "data/backups")
+            or any(data_path(root, "data").glob("hub.sqlite3.v4.*.bak")) or any(
         data_path(root, "data", "hub.sqlite3" + suffix).exists()
         for suffix in ("-wal", "-shm", "-journal", ".v3.bak")))
 
@@ -101,10 +102,15 @@ def preflight(paths):
             raise HubError("RECOVERY_REQUIRED", "数据集缺少主库，禁止重新初始化")
         with db.read_strict() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION or not conn.execute(
+            if version == 4:
+                from .migration_db import _main
+                _main(conn, version)
+                state = "upgrade_required"
+            elif version != SCHEMA_VERSION or not conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE name='memory' AND type='table'").fetchone():
                 raise HubError("RECOVERY_REQUIRED", "数据库版本或结构不受支持，请预检升级")
-        state = "ready"
+            else:
+                state = "ready"
     elif db.path.exists() or partial_main(root):
         state = "unidentified"
     elif _has_entries(root, "data") or data_path(root, "integrations/platforms.json").exists():
@@ -145,12 +151,32 @@ def preflight(paths):
                 mode="isolated" if paths.isolated else "normal", database_version=version)
 
 
-def check_start(paths, *, independent=False):
+def check_start(paths, *, independent=False, allow_upgrade=False):
     state = preflight(paths)["state"]
+    if state == "upgrade_required":
+        if allow_upgrade:
+            return state
+        raise HubError("UPGRADE_REQUIRED", "主库需要升级，请停止其他宿主后运行 init")
     if state == "legacy":
         raise HubError("MIGRATION_REQUIRED", "发现程序内旧资料，请先预检迁出")
     if state not in ("empty", "ready", "modules") and not (independent and state == "unmarked_modules"):
         raise HubError("RECOVERY_REQUIRED", "存在未标识的数据库或多份资料，请核验恢复点")
+    return state
+
+
+def upgrade_installed(paths):
+    from .coordination import access
+    from .db import Database
+
+    with access(paths, exclusive=True):
+        state = check_start(paths, allow_upgrade=True)
+        if state == "ready":
+            return
+        if state != "upgrade_required":
+            raise HubError("RECOVERY_REQUIRED", "数据集已变化，请重新预检")
+        Database(paths).initialize(backup_v4=True)
+        if check_start(paths) != "ready":
+            raise HubError("RECOVERY_REQUIRED", "升级后主库未就绪")
 
 
 def register_module(paths):

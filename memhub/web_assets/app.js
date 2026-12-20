@@ -74,8 +74,9 @@ async function copyText(text, successMsg) {
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand('copy');
-      ta.remove();
+      try {
+        if (!document.execCommand('copy')) throw new Error('复制未完成');
+      } finally { ta.remove(); }
     }
     showToast(successMsg || '✓ 已复制到剪贴板，直接 Ctrl+V 粘贴发给 AI');
     return true;
@@ -327,10 +328,15 @@ function builtinPrompts() {
       category: '学习助手',
       title: '📚 组会伴读',
       desc: '发预告截图、标题或摘要，逐篇看懂跨方向论文，随时追问。',
-      template:
+      version: 2,
+      previousTemplate:
         '我会发组会预告、截图或论文摘要。请逐篇核对标题、作者、版本和原文来源。同名论文先列候选，只有摘要就说明，缺失的信息标待核实。\n' +
         '把我当作跨方向听众。先用一句直觉或具体例子解释，再讲问题、方法、证据和必要术语。每篇留一个值得现场追问的问题和一点可迁移的启发。\n' +
-        '会中我会短问，请结合当前论文简短作答，分清作者结论和你的推断。'
+        '会中我会短问，请结合当前论文简短作答，分清作者结论和你的推断。',
+      template:
+        '我会发组会预告截图、标题或摘要。请按预告顺序逐篇识别，列出不确定项。同名论文先列候选，优先匹配原文并注明作者、版本和出处。只有摘要就标明，别推测实验结果。\n' +
+        '把我当作跨方向听众。先用一句直觉或具体例子解释，再讲问题、方法、证据和必要术语。每篇留一个值得现场追问的问题和一点可迁移的启发。\n' +
+        '会中我会短问，请结合当前论文简短作答，分清作者结论和你的推断。准备正式报告时我会另开多轮任务。'
     },
     {
       id: 'desktop_organize_prompt',
@@ -359,6 +365,7 @@ function configuredBuiltins() {
         desc: override.desc || b.desc,
         template: override.template,
         category: override.category || b.category,
+        builtinTemplate: b.template,
         customized: true
       });
     }
@@ -636,6 +643,7 @@ async function refreshAll() {
     ]);
     if (id !== state.refreshId) return;
     state.overview = results[0];
+    schedulePatrol();
     if (!updateReport) loadUpdates('status');
     state.topIds = projectOrder(activeProjectScopes(), state.topIds);
     if (state.uiPrefs === startingPrefs) state.uiPrefs = results[1];
@@ -893,7 +901,10 @@ function renderDynamicBanner() {
     box.className = 'banner welcome';
     const copy = el('div', 'banner-copy');
     copy.appendChild(el('strong', '', '欢迎使用忆桥'));
-    copy.appendChild(el('span', '', '资料保存在本机用户目录。先选一个项目和两位助手，历史读取可不开启。可跳过，稍后从快捷口令恢复向导。'));
+    copy.appendChild(el('span', '', '资料保存在本机用户目录。先选一个项目和两位助手，可跳过，稍后从快捷口令恢复向导。'));
+    const relay = el('div', 'stack-sm');
+    copy.appendChild(relay);
+    loadRelaySettings(relay, true);
     const actions = el('div', 'row wrap gap-xs');
     actions.appendChild(btn('🌱 复制分步新手总向导', () => copyBuiltin('init_interview'), 'btn primary'));
     actions.appendChild(btn('接入两位助手', () => { navigate('settings'); switchSettingsTab('platforms'); }, 'btn ghost'));
@@ -946,6 +957,8 @@ function renderCommandStats() {
 
 function selectPreset(preset) {
   state.preset = preset;
+  $('optIndependent').checked = preset === 'cold_review';
+  $('optCard').disabled = $('optIndependent').checked;
   document.querySelectorAll('#presetTabs button[data-preset]').forEach(function (b) {
     b.setAttribute('aria-pressed', b.dataset.preset === preset ? 'true' : 'false');
   });
@@ -966,6 +979,7 @@ function attachmentRef(it) {
 function packRequest() {
   return {
     purpose: 'context', recipient: 'web', preset: state.preset, scope: state.cmdScope || undefined,
+    independent: $('optIndependent').checked,
     include_global: $('optGlobal').checked, include_user_card: $('optCard').checked,
     include_portfolio: $('optPortfolio').checked,
     playbooks: $('optPlaybook').value ? [$('optPlaybook').value] : [],
@@ -1035,6 +1049,7 @@ function renderAttachedFiles() {
 /* 网页简报独立选择接收方。复制不等于已提供，确认时仍需核对刚才看的版本。 */
 let briefRequest = 0;
 let briefRevision = null;
+let copiedBrief = null;
 
 function selectBriefScope() {
   const purpose = $('briefPurpose').value;
@@ -1052,6 +1067,7 @@ function selectBriefScope() {
 }
 
 async function showWebBrief(action) {
+  if (action === 'confirm' && (!copiedBrief || copiedBrief !== briefRevision)) return;
   const id = ++briefRequest;
   const purpose = $('briefPurpose').value;
   const scope = purpose === 'personal' ? 'global' : $('briefScope').value;
@@ -1063,6 +1079,7 @@ async function showWebBrief(action) {
     if (action === 'confirm') request.confirm = true;
   }
   briefRevision = null;
+  copiedBrief = null;
   $('briefCopy').disabled = $('briefConfirm').disabled = true;
   $('briefPreview').textContent = '';
   if (!$('webBrief').open) return;
@@ -1078,13 +1095,16 @@ async function showWebBrief(action) {
     briefRevision = data.revision;
     $('briefPreview').textContent = data.markdown;
     $('briefCopy').disabled = !data.markdown;
-    status.textContent = data.markdown ? (data.incremental ? '自上次提供以来' : '首次简报') + ' · ' + data.count + ' 条'
+    const delta = data.changes;
+    status.textContent = data.markdown ? (data.incremental ? '自上次提供以来' : '首次简报') +
+      ' · 新增 ' + delta.added + ' · 更正 ' + delta.corrected + ' · 撤回 ' + delta.withdrawn
       : (data.incremental ? '暂时没有新的变化。' : '当前范围暂无可共享的材料。');
     if (action === 'copy' && data.markdown) {
       const ok = await copyText(data.markdown, '已复制，请粘贴到所选平台');
       if (id !== briefRequest) return;
-      $('briefConfirm').disabled = false;
-      status.textContent = (ok ? '已复制。' : '请手动复制预览。') + '粘贴并发出后，再点「确认已提供」。';
+      if (ok) copiedBrief = data.revision;
+      $('briefConfirm').disabled = !ok;
+      status.textContent = ok ? '已复制。粘贴并发出后，再点「确认已提供」。' : '未能复制，基线未变。请重试。';
     }
   } catch (err) {
     if (id === briefRequest) status.textContent = err.message;
@@ -1111,6 +1131,30 @@ $('briefCopy').onclick = () => showWebBrief('copy');
 $('briefConfirm').onclick = () => showWebBrief('confirm');
 
 /* ==================== 动态快捷口令墙 ==================== */
+function appendPromptDiff(card, p) {
+  if (!p.previousTemplate && !p.customized) return;
+  const current = p.customized ? p.builtinTemplate : p.template;
+  const personal = p.customized && p.template !== current;
+  if (!personal && !p.previousTemplate) return;
+  const details = el('details', 'hint');
+  const title = p.previousTemplate ? '内置口令更新 · v' + (p.version - 1) + ' → v' + p.version :
+    '与内置 v' + (p.version || 1) + ' 对照';
+  details.appendChild(el('summary', '', title + (p.customized ? ' · 已保留个人版' : '')));
+  if (p.previousTemplate) {
+    const oldLines = p.previousTemplate.split('\n'), newLines = current.split('\n');
+    const changes = [];
+    for (let i = 0; i < Math.max(oldLines.length, newLines.length); i++) {
+      if (oldLines[i] === newLines[i]) continue;
+      if (i < oldLines.length) changes.push('- ' + oldLines[i]);
+      if (i < newLines.length) changes.push('+ ' + newLines[i]);
+    }
+    details.appendChild(el('pre', 'code-box sm', changes.join('\n')));
+  }
+  if (personal) details.append(el('strong', '', '我的版本'), el('pre', 'code-box sm', p.template),
+    el('strong', '', '当前内置版'), el('pre', 'code-box sm', current));
+  card.appendChild(details);
+}
+
 function renderPromptGrid() {
   const grid = $('promptGrid');
   $('restorePrompts').hidden = !(state.uiPrefs.hidden_prompts || []).length;
@@ -1131,6 +1175,7 @@ function renderPromptGrid() {
     card.appendChild(top);
     card.appendChild(el('h3', '', p.title));
     card.appendChild(el('p', '', p.desc || '点下方复制动态提示词发给 AI'));
+    appendPromptDiff(card, p);
 
     const foot = el('div', 'prompt-foot');
     const leftBtns = el('div', 'row gap-xs');
@@ -1748,7 +1793,30 @@ function openQuickAdd(preset) {
 
 function updateQaSlotHint() {
   const k = $('qaKind').value;
-  $('qaPath').replaceChildren(pathControl(k === 'handoff' ? $('qaScope').value.trim() : ''));
+  const scope = k === 'handoff' ? $('qaScope').value.trim() : '';
+  $('qaPath').replaceChildren(pathControl(scope));
+  const archived = !qaEditItem && allProjectScopes().find(s => s.scope === scope && s.archived_at);
+  const hint = $('qaArchiveHint');
+  hint.hidden = !archived;
+  if (archived) {
+    const message = el('span', '', '项目已归档，新交接不会出现在日常列表中。恢复使用会保留所有旧交接。');
+    const keep = btn('保持归档', () => { hint.hidden = true; }, 'btn link xs');
+    const restore = btn('恢复使用', async function () {
+      keep.disabled = restore.disabled = true;
+      try {
+        const data = await api('/api/projects/update', {scope: scope, restore: true,
+          expected_archived_at: archived.archived_at});
+        message.textContent = data.status === 'ok' ? '已恢复使用，交接草稿尚未保存。' :
+          '未能恢复使用，请在管理项目中核对归档状态。';
+        if (hint.children[0] === message) hint.replaceChildren(message);
+        await refreshAll();
+      } catch (err) {
+        message.textContent = err.message;
+        keep.disabled = restore.disabled = false;
+      }
+    }, 'btn link xs');
+    hint.replaceChildren(message, restore, keep);
+  }
   const needSlot = k === 'decision' || k === 'preference' || k === 'handoff';
   $('qaSlot').required = needSlot && !qaEditItem;
   if (k === 'handoff') $('qaSlot').placeholder = '填写简短任务代号（如：proposal-review）';
@@ -2337,7 +2405,11 @@ async function loadPortfolio(doCopy) {
 }
 
 /* ==================== 第四页：设置与同步 ==================== */
-let updateReport = null, checkingUpdates = false, autoChecked = false;
+let updateReport = null, checkingUpdates = false, restarting = false, lastUpdateProbe = 0;
+
+function updateProbeDue() {
+  return !lastUpdateProbe || Date.now() - lastUpdateProbe >= 3600000;
+}
 
 function showStableNotice(data) {
   const notice = $('stableNotice');
@@ -2371,24 +2443,39 @@ document.onvisibilitychange = () => {
 };
 
 function renderUpdates(data) {
-  showStableNotice(data);
-  $('toggleMcpUpdates').textContent = data.mcp ? '关闭普通 MCP 周检' : '开启普通 MCP 周检';
-  updateReport = data;
   const release = data.release;
+  if (!release || !updateReport || !updateReport.release || release.version !== updateReport.release.version) {
+    $('upgradeResult').hidden = true;
+  }
+  updateReport = data;
+  showStableNotice(data);
+  $('oldVersionNotice').textContent = data.cleanup_message || '';
+  $('oldVersionNotice').hidden = !data.cleanup_message;
+  $('toggleMcpUpdates').textContent = data.mcp ? '关闭普通 MCP 周检' : '开启普通 MCP 周检';
   const summary = data.status === 'unknown' && data.last_attempt ? '暂时无法确认新版' + (release ? ' · 上次发现 ' + release.version : '') :
     release && data.deferred_until ? '已暂缓至 ' + fmtDate(data.deferred_until) :
     release ? '发现稳定版 ' + release.version :
     data.status === 'current' ? '未发现更新的稳定版' : data.last_attempt ? '暂时无法确认新版' : '尚未检查';
   $('updateStatus').textContent = (data.channel === 'stable' ? '稳定版 ' : '预演版 ') + data.current +
-    ' · ' + (data.enabled ? '每周检查已开启' : '自动检查已关闭') + ' · ' + summary;
-  $('toggleUpdates').textContent = data.enabled ? '关闭每周检查' : '开启每周检查';
+    ' · ' + (data.enabled ? '每日检查已开启' : '自动检查已关闭') + ' · ' + summary;
+  $('toggleUpdates').textContent = data.enabled ? '关闭每日检查' : '开启每日检查';
   $('deferUpdates').hidden = !release || !!data.deferred_until;
+  $('preflightUpdates').hidden = !release || data.mode !== 'git';
+  $('installUpdates').hidden = !release || data.mode !== 'desktop' || !data.desktop_host ||
+    data.status !== 'available' || !release.package_sha256 || !release.manifest_sha256;
   const info = $('releaseInfo');
   info.replaceChildren();
+  if (data.cleanup_message) info.appendChild(el('small', 'hint', data.cleanup_message));
   if (data.last_success) info.appendChild(el('small', 'hint', '上次成功检查于 ' + fmtDate(data.last_success, true)));
   if (!release) return;
   info.append(el('p', '', release.summary), el('small', 'hint', '适用源版本 · ' + release.source_versions),
     el('small', 'hint', '兼容风险 · ' + release.risk));
+  if (data.mode === 'git') {
+    info.appendChild(el('small', 'hint', '预检只核对本地分支、标签和改动，不拉取或改写文件。'));
+  } else if (data.mode === 'desktop' && $('installUpdates').hidden) {
+    info.appendChild(el('small', 'hint', !data.desktop_host ? '请从 MemoBridge.exe 打开桌面管理台后更新。' :
+      '尚未核实正式版与完整的校验值，暂不能下载。请重新检查或查看发布说明。'));
+  }
   const url = 'https://github.com/capricornus9527/multi-agent-memhub/releases/tag/' + release.version;
   if (/^v\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(release.version) && release.url === url) {
     info.appendChild(btn('复制 GitHub 发布说明地址', () => copyText(url, '已复制，请在浏览器打开'), 'btn ghost sm'));
@@ -2397,27 +2484,49 @@ function renderUpdates(data) {
   if (data.notify && state.page === 'settings') $('updatePanel').open = true;
 }
 
-async function loadUpdates(action) {
-  if (checkingUpdates || !state.overview.csrf_token) return;
+async function loadUpdates(action, version) {
+  if (checkingUpdates || restarting || !state.overview.csrf_token) return;
   checkingUpdates = true;
-  const controls = [$('checkUpdates'), $('toggleUpdates'), $('toggleMcpUpdates'), $('deferUpdates')];
+  const controls = [$('checkUpdates'), $('toggleUpdates'), $('toggleMcpUpdates'), $('deferUpdates'),
+    $('preflightUpdates'), $('installUpdates')];
   controls.forEach(b => { b.disabled = true; });
+  const result = $('upgradeResult');
   try {
     const body = {action: action};
-    if (['enable', 'mcp_enable', 'check', 'defer'].includes(action)) body.confirm = true;
-    if (action === 'defer') body.version = updateReport.release.version;
-    let data = await api('/api/updates', action === 'status' ? undefined : body);
-    if (data.enabled && !autoChecked && (action === 'status' || action === 'enable')) {
-      renderUpdates(data);
-      $('updateStatus').textContent = '正在核对每周检查时间…';
-      data = await api('/api/updates', {action: 'auto'});
-      autoChecked = true;
+    if (['enable', 'mcp_enable', 'check', 'defer', 'install'].includes(action)) body.confirm = true;
+    if (action === 'preflight' || action === 'install') {
+      body.version = version;
+      result.hidden = false;
+      result.textContent = action === 'install' ? '正在下载并核验 ' + version + '，请稍候…' : '正在检查本地仓库…';
+      const report = await api('/api/updates', body);
+      if (action === 'install') {
+        restarting = report.restarting;
+        result.textContent = '已通过校验，正在重启管理台…';
+      } else {
+        result.replaceChildren(el('strong', '', version + ' · ' + report.message), el('pre', '', report.guidance));
+        if (report.conflicts && report.conflicts.length) {
+          result.appendChild(el('pre', 'hint', '需核对的文件（共 ' + report.conflicts.length + ' 项，最多显示 10 项）\n' +
+            report.conflicts.slice(0, 10).join('\n')));
+        }
+      }
+      return;
     }
+    if (action === 'defer') body.version = updateReport.release.version;
+    const started = Date.now();
+    let data = await api('/api/updates', action === 'status' ? undefined : body);
+    if ((data.enabled || data.mode === 'desktop') &&
+        (action === 'enable' || (action === 'status' && updateProbeDue()))) {
+      renderUpdates(data);
+      data = await api('/api/updates', {action: 'auto'});
+      lastUpdateProbe = started;
+    }
+    if (action === 'auto') lastUpdateProbe = started;
     renderUpdates(data);
   } catch (err) {
-    $('updateStatus').textContent = '无法确认版本 · ' + err.message;
+    if (action === 'preflight' || action === 'install') result.textContent = err.message;
+    else $('updateStatus').textContent = '无法确认版本 · ' + err.message;
   } finally {
-    controls.forEach(b => { b.disabled = false; });
+    controls.forEach(b => { b.disabled = restarting; });
     checkingUpdates = false;
   }
 }
@@ -2425,10 +2534,19 @@ async function loadUpdates(action) {
 $('checkUpdates').onclick = () => confirmAction('检查稳定版',
   '本次将连接 GitHub，仅读取忆桥官方发布信息。', () => loadUpdates('check'));
 $('toggleUpdates').onclick = () => updateReport && updateReport.enabled ? loadUpdates('disable') :
-  confirmAction('开启每周检查', '开启后，管理台首屏或设置页就绪时最多每 7 天连接 GitHub 检查一次稳定版，可随时关闭。', () => loadUpdates('enable'));
+  confirmAction('开启每日检查', '管理台每 24 小时连接 GitHub 检查一次稳定版，失败后稍晚重试。可随时关闭。', () => loadUpdates('enable'));
 $('toggleMcpUpdates').onclick = () => updateReport && updateReport.mcp ? loadUpdates('mcp_disable') :
-  confirmAction('开启普通 MCP 周检', '普通 MCP 连接启动后异步连接 GitHub，与管理台共用 7 天间隔。只读席及 Work 不触发。', () => loadUpdates('mcp_enable'));
+  confirmAction('开启普通 MCP 周检', '普通 MCP 连接启动后每周可在后台查询 GitHub 正式版。只读席及 Work 不触发。', () => loadUpdates('mcp_enable'));
 $('deferUpdates').onclick = () => loadUpdates('defer');
+$('preflightUpdates').onclick = () => loadUpdates('preflight', updateReport.release.version);
+$('installUpdates').onclick = () => {
+  const version = updateReport.release.version;
+  confirmAction('下载并重启', '从 GitHub 下载忆桥 ' + version +
+    '，核验通过后自动重启管理台。请先保存编辑。已连接的 MCP 客户端可继续使用旧版，重启客户端后生效。', () => {
+      $('modal').close();
+      return loadUpdates('install', version);
+    });
+};
 
 const CONFIG_STATUS = {
   aligned: '已同步', unilateral: '单方漂移', conflict: '漂移冲突', linked: '链接项',
@@ -2585,6 +2703,108 @@ async function verifyReceipt() {
 }
 $('receiptKey').oninput = $('receiptVersion').oninput = () => { receiptGeneration++; $('receiptResult').textContent = ''; };
 $('verifyReceipt').onclick = verifyReceipt;
+
+const relayLabels = {pending:'等待会话或配置', verifying:'核验中', enabled:'已开通', suspended:'已暂停', disabled:'已关闭'};
+
+function renderHostHealth(box, data) {
+  const status = {unregistered:'未登记宿主目录', missing:'未找到配置', unavailable:'无法安全读取',
+    unrecognized:'同名配置待核对', other_root:'指向其他库', old_path:'旧路径', conflict:'同库双条目冲突',
+    configured:'已配置，待实测', blocked:'配置已禁用', unknown:'待验证'};
+  box.appendChild(el('p', 'hint', '本机忆桥 ' + data.version + ' · MCP SDK ' + (data.mcp_version || '未知') +
+    ' · 宿主实际加载版本待核对，升级后请重载连接。'));
+  for (const h of data.hosts) {
+    const row = el('div', 'sub-box stack-sm');
+    row.append(el('strong', '', h.name + ' · ' + status[h.status]),
+      el('span', '', '记忆召回 ' + status[h.read] + ' · 新增记忆 ' + status[h.write]));
+    if (h.duplicate_root) row.appendChild(el('span', 'hint', 'memhub 与 capricornus_memobridge 指向同一库，请核对并保留所需入口。'));
+    if (h.reload) row.appendChild(el('span', 'hint', (h.old_path ? '发现旧路径。' : '') + '请核对接入片段，修正后重载宿主。'));
+    box.appendChild(row);
+  }
+  box.appendChild(el('strong', '', '自动双向接力' + (data.auto_grant ? '已开启' : '已关闭') + ' · 主目录历史权限'));
+  const permissions = {list:'仅列表', fragments:'可读片段', none:'未授权'};
+  if (!data.directions.length) box.appendChild(el('span', 'hint', '暂无绑定主目录的项目。'));
+  for (const d of data.directions) box.appendChild(el('span', 'hint',
+    d.scope + ' · ' + d.source + ' → ' + d.reader + ' · ' + relayLabels[d.status] + ' · ' + permissions[d.permission]));
+}
+
+function renderSlimming(box, data) {
+  const reasons = {duplicate:'重复条款', long:'超长段落', move_down:'建议下沉'};
+  const levels = {global:'全局', domain:'领域', project:'项目'};
+  box.appendChild(el('p', 'hint', data.truncated ? '仅显示前 100 条建议。' : '本次分析发现 ' + data.findings.length + ' 条建议。'));
+  if (data.unavailable.length || data.withheld) box.appendChild(el('p', 'hint',
+    '未纳入分析的宿主 ' + data.unavailable.length + ' 个，敏感条目 ' + data.withheld + ' 条。'));
+  for (const item of data.findings) {
+    const detail = el('details', 'sub-box');
+    detail.append(el('summary', '', levels[item.level] + ' · ' + reasons[item.reason] + ' · ' + item.source + ' 第 ' + item.line + ' 行'),
+      el('pre', 'code-box', item.diff));
+    box.appendChild(detail);
+  }
+}
+
+for (const [button, target, path, render] of [
+  ['checkHostHealth', 'healthResults', '/api/host-health', renderHostHealth],
+  ['checkSlimming', 'slimmingResults', '/api/config-diff/slim', renderSlimming]
+]) {
+  $(button).onclick = async () => {
+    const box = $(target);
+    $(button).disabled = true;
+    box.replaceChildren();
+    try { render(box, await api(path)); }
+    catch (err) { box.textContent = err.message; }
+    finally { $(button).disabled = false; }
+  };
+}
+
+async function loadRelaySettings(box, welcome = false) {
+  try {
+    const data = await api('/api/relay/status');
+    function toggle(title, enabled, scope) {
+      const label = el('label', 'row gap-xs');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = enabled;
+      input.onchange = async () => {
+        input.disabled = true;
+        try {
+          await api('/api/relay/configure', {scope, enabled:input.checked});
+          await loadRelaySettings(box, welcome);
+        } catch (err) {
+          input.checked = enabled;
+          input.disabled = false;
+          showToast(err.message);
+        }
+      };
+      label.append(input, el('span', '', title));
+      return label;
+    }
+    box.replaceChildren(toggle('自动双向接力', data.auto_grant),
+      el('span', 'hint', '仅新项目主目录。' + (data.source_labels || []).join(' 与 ') + ' 分别核验最近会话，样例最多 256 字符。开通后对方可读取近期片段，不自动写入长期记忆。附加目录不自动授权。'));
+    if (welcome) return;
+    for (const p of data.projects) {
+      const row = el('div', 'stack-sm');
+      row.appendChild(toggle(p.scope + ' · ' + (p.primary_workspace || '未登记主目录'), p.enabled, p.scope));
+      if (p.primary_workspace) {
+        for (const d of p.directions) row.appendChild(el('span', 'hint',
+          d.source + ' → ' + d.reader + ' · ' + relayLabels[d.status] + (d.reason ? ' · ' + d.reason : '')));
+        if (p.enabled && data.auto_grant) {
+          const refresh = async force => {
+            try {
+              await api('/api/relay/refresh', {scope:p.scope, force});
+              await loadRelaySettings(box);
+            } catch (err) { showToast(err.message); }
+          };
+          row.appendChild(btn('刷新状态', () => refresh(false), 'btn ghost sm'));
+          row.appendChild(btn('重新核验', () => confirmAction('重新核验接力', p.primary_workspace +
+            ' · 确认当前账号与主目录，重新核验暂停或等待中的方向，读取样例最多 256 字符。', () => refresh(true)), 'btn ghost sm'));
+        }
+      }
+      box.appendChild(row);
+    }
+  } catch (err) { box.textContent = err.message; }
+}
+$('relayPanel').ontoggle = () => {
+  if ($('relayPanel').open) loadRelaySettings($('relaySettings'));
+};
 
 function renderRelayHosts(directions) {
   const matrix = $('hostMatrix');
@@ -3060,7 +3280,8 @@ async function probeProjects() {
 }
 
 function renderProjects() {
-  const query = $('projectSearch').value.trim().toLowerCase();
+  const name = $('projectSearch').value.trim();
+  const query = name.toLowerCase();
   const groups = [[], []];
   const projects = allProjectScopes();
   const active = projects.filter(s => !s.archived_at);
@@ -3083,6 +3304,12 @@ function renderProjects() {
         btn('扫描与整理', () => switchProjectTab('organizer'), 'btn ghost sm mt-sm'));
     } else {
       empty.textContent = query ? '没有匹配的项目' : index ? '暂无归档项目' : '当前项目均已归档';
+      if (query && groups[1 - index].length) {
+        empty.appendChild(btn(index ? '查看在用项目' : '查看已归档项目',
+          () => switchProjectTab(index ? 'projectList' : 'archivedList'), 'btn link sm'));
+      } else if (query) {
+        empty.appendChild(btn('添加「' + name + '」', () => projectTask(() => addProject(name)), 'btn ghost sm'));
+      }
     }
     list.appendChild(empty);
   });
@@ -3302,6 +3529,16 @@ function modalDirectory(box, label, value, required, title, selected, initial) {
 bindPicker($('sourcePick'), $('srcLocation'), '选择资料目录', null, '', $('srcStatus'));
 bindPicker($('airdropPick'), $('airdropTargetDir'), '选择项目目录', () => $('airdropTargetDir').oninput());
 
+async function addProject(displayName, path) {
+  const body = {display_name: displayName};
+  if (path) body.workspace_path = path;
+  const data = await api('/api/projects', body);
+  feedback(data.status === 'pending' ? '项目已创建，文件夹待重新关联' : '已添加项目');
+  $('projectSearch').value = '';
+  switchProjectTab('projectList');
+  await refreshProjects();
+}
+
 function editProject(project, oldPath) {
   const binding = oldPath !== undefined;
   const title = !project ? '添加项目' : binding ? (oldPath ? '重新定位' : '关联文件夹') : '修改显示名称';
@@ -3329,13 +3566,7 @@ function editProject(project, oldPath) {
       }, readablePath(oldPath));
     return async function () {
       if (!project) {
-        const body = {display_name: name.value.trim()};
-        if (path.value.trim()) body.workspace_path = path.value.trim();
-        const data = await api('/api/projects', body);
-        feedback(data.status === 'pending' ? '项目已创建，文件夹待重新关联' : '已添加项目');
-        $('projectSearch').value = '';
-        switchProjectTab('projectList');
-        await refreshProjects();
+        await addProject(name.value.trim(), path.value.trim());
       } else {
         const body = binding ? {new_path: path.value.trim()} : {display_name: name.value.trim()};
         if (oldPath) body.old_path = oldPath;
@@ -3784,6 +4015,11 @@ document.querySelectorAll('#presetTabs button[data-preset]').forEach(function (b
 ['optGlobal', 'optCard', 'optPortfolio', 'optPlaybook'].forEach(function (id) {
   $(id).onchange = loadContextPack;
 });
+$('optIndependent').onchange = function () {
+  $('optCard').disabled = this.checked;
+  if (this.checked) $('optCard').checked = false;
+  loadContextPack();
+};
 $('customTaskInput').oninput = function () {
   ++state.packReqId;
   state.packData = null;
@@ -4061,6 +4297,142 @@ $('mergeScopeBtn').onclick = function () {
     };
   });
 };
+
+/* 低频整理。管理台关闭时不保留任何调度进程。 */
+let patrolTimer = null;
+function schedulePatrol() {
+  if (patrolTimer !== null || typeof window.setTimeout !== 'function') return;
+  let lastInput = 0;
+  const active = function () { lastInput = Date.now(); };
+  window.addEventListener('pointerdown', active);
+  window.addEventListener('keydown', active);
+  patrolTimer = window.setTimeout(async function tick() {
+    const idle = Date.now() - lastInput >= 15000;
+    // 首屏及空闲时只请求本机，联网周期与失败退避由后端统一判断。
+    if (idle && updateProbeDue() && (!updateReport || updateReport.enabled || updateReport.mode === 'desktop')) {
+      loadUpdates('auto');
+    }
+    if ($('stewardPanel').open || !idle) {
+      patrolTimer = window.setTimeout(tick, 60000);
+      return;
+    }
+    try {
+      const r = await api('/api/steward', {action:'idle', confirm:true});
+      if (r.status === 'processed' && state.page === 'profile') await loadMemories();
+    } catch (err) {
+      $('stewardNote').textContent = err.message;
+    } finally {
+      patrolTimer = window.setTimeout(tick, 3600000);
+    }
+  }, 15000);
+}
+
+async function stewardAction(action, options) {
+  const note = $('stewardNote');
+  try {
+    const response = action && await api('/api/steward', Object.assign({action:action, confirm:true}, options));
+    const data = await api('/api/steward');
+    const policy = data.policy, configured = !!data.host;
+    const messages = {backoff:'额度不足、状态未知或无可用隔离执行器，已退避。', cooldown:'仍在对话冷却期。', unchanged:'没有变化。'};
+    note.textContent = (response && messages[response.status] || '') +
+      ' 上次巡检 ' + fmtDate(data.last_run, true) + ' · 每次最多 20 条 · 仅在本机管理台或手动触发';
+    const box = $('stewardSettings'), form = el('div','row wrap gap-xs');
+    const host = el('select','select-sm'), scopes = el('div','row wrap gap-xs');
+    data.hosts.forEach(function (h) {
+      const opt = el('option','', h.name + (h.models ? ' · 支持无头巡检' : ' · 仅本地'));
+      opt.value = h.id;
+      opt.selected = configured ? h.id === data.host : h.models;
+      host.appendChild(opt);
+    });
+    host.disabled = configured;
+    const scopeBoxes = [];
+    const names = new Set(['global'].concat(data.scopes || [], state.overview.scopes.filter(s => !s.archived_at).map(s => s.scope)));
+    names.forEach(function (s) {
+      const input = el('input'), label = el('label','',s);
+      input.type = 'checkbox';
+      input.checked = (data.scopes || []).includes(s);
+      input.disabled = configured;
+      label.appendChild(input);
+      scopes.appendChild(label);
+      scopeBoxes.push([s, input]);
+    });
+    const fields = {};
+    function field(key, title, min, max) {
+      const label = el('label','',title), input = fields[key] = el('input','');
+      if (typeof policy[key] === 'string') {
+        input.type = 'text';
+        input.value = policy[key];
+        input.placeholder = '留空沿用 CLI 默认模型';
+      } else if (min === undefined) {
+        input.type = 'checkbox';
+        input.checked = policy[key];
+      } else {
+        input.type = 'number';
+        input.min = min;
+        input.max = max;
+        input.value = policy[key];
+      }
+      label.appendChild(input);
+      form.appendChild(label);
+    }
+    field('enabled','管理台空闲巡检');
+    field('interval_hours','巡检间隔（1–168 小时）',1,168);
+    field('cooldown_minutes','对话冷却（分钟）',0,1440);
+    field('min_remaining','剩余额度下限（%）',1,100);
+    field('models','L2 · 允许发送可分享摘录给无头模型');
+    field('light_model','轻量模型');
+    field('auto_upgrade','L3 · 自动精核（每周期最多一次）');
+    field('strong_model','精核模型');
+    const buttons = el('div','row wrap gap-xs');
+    buttons.appendChild(btn('保存巡检设置', function () {
+      const changes = {};
+      Object.keys(fields).forEach(function (key) {
+        const input = fields[key];
+        changes[key] = input.type === 'checkbox' ? input.checked : input.type === 'text' ? input.value.trim() : Number(input.value);
+      });
+      if (configured) return stewardAction('policy', {policy:changes});
+      return stewardAction('configure', {host:host.value, scopes:scopeBoxes.filter(p => p[1].checked).map(p => p[0]), policy:changes});
+    }, 'btn primary sm'));
+    if (configured) buttons.append(btn('立即巡检', () => stewardAction('patrol')),
+      btn('停用管家', () => stewardAction('disable', {host:data.host})));
+    box.replaceChildren(host, scopes, el('small','hint','L1 · 本机核验证据与到期项。默认只存重要提案，规则采纳仅保留本机建议。'), form, buttons);
+    const recent = $('stewardRecent'), cards = $('stewardCards');
+    recent.replaceChildren();
+    cards.replaceChildren();
+    const actions = {merge:'归并重复事实', draft:'L0 导航草稿', expiry:'到期归档', review:'标复查', level:'调整约束', git:'更新 HEAD', rule:'规则建议', correct:'更正', conflict:'冲突裁决'};
+    function control(title, op, item) {
+      const params = {entry_id:item.id};
+      if (op === 'accept') params.proposal_rev = item.proposal_rev;
+      return btn(title, () => stewardAction(op, params));
+    }
+    data.recent.forEach(function (item) {
+      const row = el('div','row wrap gap-xs');
+      row.appendChild(el(item.level === 'L3' ? 'mark' : 'span','',fmtDate(item.time,true) + ' · ' + item.level + ' ' + actions[item.action] + ' · ' + item.title));
+      if (item.body) row.appendChild(el('pre','',item.body));
+      row.appendChild(item.undone ? el('small','hint','已撤回') : control('一键撤回','undo',item));
+      recent.appendChild(row);
+    });
+    Object.keys(data.checks).forEach(function (mid) {
+      const check = data.checks[mid];
+      if (check.due || check.evidence.length || check.git_changed) recent.appendChild(el('small','hint',
+        (check.title || mid) + (check.due ? ' · 到期复查' : '') + (check.git_changed ? ' · HEAD 已变化' : '') + ' ' + check.evidence.join(' / ')));
+    });
+    data.proposals.forEach(function (item) {
+      const row = el('div','stack'), choice = item.choice;
+      row.appendChild(el('strong','',item.title + ' · ' + actions[choice.action] + (item.reviewed ? ' · 已精核' : '')));
+      row.appendChild(el('small','hint',item.scope + ' · 当前约束 ' + item.constraint_level + ' · ' + item.excerpt));
+      row.appendChild(el('pre','',choice.body || choice.constraint_level || choice.target || ''));
+      const tools = el('div','row wrap gap-xs');
+      tools.append(control('一键采纳','accept',item), control('一键忽略','ignore',item), control('用强模型精核','refine',item));
+      row.appendChild(tools);
+      cards.appendChild(row);
+    });
+    if (!recent.children.length) recent.appendChild(el('small','hint','暂无整理记录'));
+    if (!cards.children.length) cards.appendChild(el('small','hint','暂无提案'));
+    if (['undo','accept','patrol'].includes(action)) await refreshAll();
+  } catch (err) { note.textContent = err.message; }
+}
+$('stewardPanel').ontoggle = function () { if (this.open) return stewardAction(); };
 
 /* ==================== 启动与独立窗口保活 ==================== */
 if (document.documentElement.dataset.appMode === 'true' && typeof EventSource !== 'undefined') {

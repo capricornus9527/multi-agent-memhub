@@ -13,7 +13,7 @@ import weakref
 from .config import LOCK_TIMEOUT, WAL_LIMIT, checked_path, data_path, runtime
 from .models import HubError, fault
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
@@ -164,6 +164,40 @@ def _upgrade_v4(conn, sql):
     conn.execute("DROP TABLE _vuid_map")
     conn.executescript(objects)
     fault("v4_rebuilt")
+    _finish_upgrade(conn)
+
+
+def restore_local_tables(conn):
+    """仅在已验证的云盘临时库上恢复本机结构。"""
+    sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    conn.executescript(sql.split("-- v5 local")[1].split("-- end v5 local")[0])
+
+
+def upgrade_v4(conn):
+    # 与新库共用列定义，ALTER 不重建不可变版本链，不改旧的元数据修订。
+    sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    for table, names in (("memory", ("constraint_level", "state")), ("version", ("review_after", "evidence_json"))):
+        for name in names:
+            definition = next(s.strip().rstrip(",") for s in sql.splitlines() if s.startswith(f"    {name} "))
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+    seq = conn.execute("SELECT int_val FROM hub_meta WHERE key='change_seq'").fetchone()
+    if not seq or type(seq[0]) is not int or seq[0] < 0:
+        raise HubError("MIGRATION_FAILED", "旧库缺少有效变更水位")
+    conn.execute("UPDATE memory SET constraint_level='core' WHERE pinned=1")
+    conn.execute("UPDATE hub_meta SET int_val=? WHERE key='change_seq'", (seq[0],))
+    conn.executescript(sql.split("-- v5 indexes")[1].split("-- end v5 local")[0])
+    _finish_upgrade(conn)
+    conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _finish_upgrade(conn):
+    from .search import rebuild_dedup
+
+    rebuild_dedup(conn)
+    fault("v5_indexed")
+    if conn.execute("SELECT count(*) FROM memory").fetchone()[0] != conn.execute(
+            "SELECT count(*) FROM dedup_index").fetchone()[0]:
+        raise HubError("MIGRATION_FAILED", "当前版本与记忆数量不一致")
     _check_fk(conn)
     if [r[0] for r in conn.execute("PRAGMA integrity_check")] != ["ok"]:
         raise HubError("MIGRATION_FAILED", "迁移完整性检查失败")
@@ -206,15 +240,23 @@ class Database:
             except (OSError, sqlite3.Error):
                 logging.exception("WAL 检查点推迟至下次写入")
 
-    def initialize(self):
+    def initialize(self, *, backup_v4=False):
         checked_path(self.directory).mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock), _busy_errors():
             with self._writer() as src:
                 version = src.execute("PRAGMA user_version").fetchone()[0]
+                if backup_v4 and version != 4:
+                    raise HubError("MIGRATION_FAILED", "主库版本已变化，请重新预检")
                 if version == SCHEMA_VERSION:
                     return
-                if version not in (0, 1, 2, 3):
+                if version not in (0, 1, 2, 3, 4):
                     raise HubError("SCHEMA_VERSION", f"不支持的数据库版本 {version}")
+                if version == 4:
+                    if backup_v4:
+                        self._backup_v4(src)
+                    with _transaction(src):
+                        upgrade_v4(src)
+                    return
                 sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
                 if version == 0:
                     with _transaction(src):
@@ -243,6 +285,24 @@ class Database:
                 finally:
                     _foreign_keys(conn, True)
                 _check_fk(conn)
+
+    def _backup_v4(self, src):
+        # 与原库共用写锁。每次尝试保留独立恢复点，绝不覆盖上次备份。
+        backup = data_path(self.directory, f"hub.sqlite3.v4.{uuid.uuid4().hex}.bak")
+        temp = backup.with_suffix(".tmp")
+        with temp.open("xb"):
+            pass
+        try:
+            with closing(sqlite3.connect(temp, autocommit=True)) as dest:
+                dest.execute("PRAGMA wal_autocheckpoint=0")
+                src.backup(dest)
+                if (dest.execute("PRAGMA user_version").fetchone()[0] != 4
+                        or dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
+                        or dest.execute("PRAGMA foreign_key_check").fetchone()):
+                    raise HubError("MIGRATION_FAILED", "v4 恢复点完整性检查失败")
+            temp.rename(backup)
+        finally:
+            temp.unlink(missing_ok=True)
 
     @contextmanager
     def read(self):

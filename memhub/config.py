@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import stat
 
 from .models import HubError, invalid
@@ -43,6 +44,15 @@ def checked_path(raw):
     return path
 
 
+def desktop_root(install):
+    """仅从正在运行的版本目录定位稳定入口，不解析不受信的当前工作目录。"""
+    if (install.parent.name == "versions" and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", install.name)
+            and checked_path(install / "MANIFEST.json").is_file()
+            and checked_path(install / "MemoBridgeWindow.exe").is_file()):
+        return checked_path(install.parent.parent)
+    return None
+
+
 def desktop_program(install):
     """仅认随包清单中的本地入口，不从同名文件或快捷方式推断安装身份。"""
     manifest = checked_path(install / "MANIFEST.json")
@@ -51,7 +61,8 @@ def desktop_program(install):
         return None
     try:
         files = json.loads(manifest.read_bytes())["files"]
-        names = [name for name in DESKTOP_NAMES if name in files]
+        base = desktop_root(install)
+        names = ["MemoBridgeWindow.exe"] if base else [name for name in DESKTOP_NAMES if name in files]
         if isinstance(files, dict) and not names and not runtime_exe.is_file():
             return None  # 仅源码包也带清单。
         name, = names
@@ -59,6 +70,11 @@ def desktop_program(install):
             path = checked_path(install / member)
             if sha256(path.read_bytes()).hexdigest() != files[member]:
                 raise ValueError
+        if base:
+            for entry in ("MemoBridge.exe", "MemoBridgeMcp.exe", "MemoBridgeUpdater.exe"):
+                if not checked_path(base / entry).is_file():
+                    raise ValueError
+            return base / "MemoBridge.exe"
         return install / name
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise HubError("RECOVERY_REQUIRED", "桌面安装缺失或与清单不符，请核对安装目录后重建入口。") from exc
@@ -105,7 +121,7 @@ def worker_root(raw):
 
 def project_path(path):
     resolved = _strip_extended(Path(path).resolve())
-    if not resolved.is_relative_to(ROOT):
+    if not resolved.is_relative_to(desktop_root(ROOT) or ROOT):
         raise HubError("INVALID_ARGUMENT", "路径必须位于项目内")
     return resolved
 
@@ -151,7 +167,7 @@ class Runtime:
 
     @property
     def integration_output(self):
-        return self.install_root / "integrations" / "generated"
+        return (desktop_root(self.install_root) or self.install_root) / "integrations" / "generated"
 
     @property
     def control_root(self):
@@ -207,7 +223,7 @@ def runtime(root=None, *, isolated=False):
     path = checked_path(root)
     if path == ROOT:
         raise HubError("MIGRATION_REQUIRED", "旧安装仅作迁移来源，请先预检迁出并重新生成启动入口")
-    if overlaps(path, ROOT) or path.exists() and not path.is_dir():
+    if overlaps(path, desktop_root(ROOT) or ROOT) or path.exists() and not path.is_dir():
         invalid("用户目录必须与程序目录相互独立")
     for key in ("OneDrive", "OneDriveCommercial", "OneDriveConsumer"):
         folder = os.getenv(key)

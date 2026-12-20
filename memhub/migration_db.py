@@ -69,6 +69,15 @@ def _main(conn, version):
         indexes += ["memory_active_slot", "sync_conflict_open_fp"]
         triggers += [f"change_seq_{table}_{op}" for table in ("memory", "version", "scope_meta", "sync_conflict")
                      for op in ("insert", "update", "delete")]
+    if version >= 5:
+        tables["memory"] += " constraint_level state"
+        tables["version"] += " review_after evidence_json"
+        tables.update(memory_usage="mid last_recalled_at recall_count",
+                      dedup_index="mid scope kind title_fp body_fp norm_ver")
+        indexes += ["dedup_title", "scope_aliases", "memory_scope"]
+        triggers.append("dedup_move")
+        _require([r[2] for r in conn.execute("PRAGMA index_info(dedup_title)")] ==
+                 ["scope", "kind", "title_fp"], "查重索引结构错误")
     _structure(conn, tables, indexes=indexes, triggers=triggers, views=["current_version"],
                rebuilt=("memory", "version") if version < 4 else ())
     counts = {name: _count(conn, name) for name in ("memory", "version", "request_log", "md_intent", "md_outbox")}
@@ -246,6 +255,8 @@ def _verify_retained(source, target, name, version):
         _ROUND: ("rt_meeting", "rt_task", "rt_message", "rt_seat", "rt_prefs", "rt_idempotency", "sqlite_sequence"),
         _CATALOG: ("catalog_meta", "catalog_item", "inbox_move_log"),
     }
+    if name == _MAIN and version >= 4:
+        tables[_MAIN] += ("hub_meta", "scope_meta", "sync_conflict")
     with _reader(data_path(source, "data", name)) as before, _reader(data_path(target, "data", name)) as after:
         for table in tables[name]:
             if table == "rt_prefs" and version < 3:
@@ -258,6 +269,11 @@ def _verify_retained(source, target, name, version):
             for old in before.execute(sql):
                 new = current.fetchone()
                 _require(new is not None, f"{table} 升级后记录丢失")
+                if name == _MAIN and version == 4 and table == "memory":
+                    _require(new["constraint_level"] == ("core" if old["pinned"] else "none")
+                             and new["state"] == "active", "v4 置顶或确定态转换错误")
+                if name == _MAIN and version < 5 and table == "version":
+                    _require(new["review_after"] is None and new["evidence_json"] == "[]", "版本复查字段转换错误")
                 changed = {key for key in old.keys() if old[key] != new[key]}
                 _require(not changed or changed <= _upgrade_changes(table, old, new, version),
                          f"{table} 升级后旧记录内容不符")
@@ -318,7 +334,7 @@ def copy_databases(source: Path, stage: Runtime, expected: dict, *, allow_missin
                     current = report[name]["counts"][key]
                     _require(current == count or key in upgraded[name] and current > count,
                              f"{name} 升级前后记录数量不符")
-        if _MAIN in upgraded:
+        if _MAIN in upgraded and original[_MAIN]["version"] < 4:
             # 空暂存区中仅本批升级会生成此中间副本。原安装和原有 .bak 由上层保持不变。
             with file_lock(directory / _LOCKS[_MAIN]):
                 backup = data_path(directory, "hub.sqlite3.v3.bak")

@@ -1,5 +1,7 @@
 """在独立项目上启动两对真实 Windows stdio 进程。"""
 
+from contextlib import contextmanager
+from unittest.mock import patch
 import asyncio
 import json
 import os
@@ -19,7 +21,7 @@ from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 TOOLS = {
     "memory_recall", "memory_record", "memory_supersede", "memory_archive",
     "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
-    "roundtable_read", "roundtable_act",
+    "roundtable_read", "roundtable_act", "memory_relay",
 }
 SCOPE = "双进程共享"
 TEXT = "第一行 🌏\n\n## 次级标题\n- 项目路径 E:\\测试\n- 标识符 memory_recall"
@@ -95,7 +97,7 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
-        self.case.assertEqual(len(tools), 10)
+        self.case.assertEqual(len(tools), len(TOOLS))
         self.case.assertCountEqual([t["name"] for t in tools], TOOLS)
         return {t["name"]: t["inputSchema"] for t in tools}
 
@@ -134,7 +136,93 @@ class PipePeer:
         self.proc.stdout.close()
 
 
+class FixtureSource:
+    """由测试进程和长连接子进程显式注入，同一夹具内记录每次来源访问。"""
+    def __init__(self, hub):
+        self.root = hub.root
+
+    @contextmanager
+    def open(self, source, profile, workspace, **kwargs):
+        self.workspace = workspace
+        with (self.root / "access").open("a") as stream:
+            stream.write("open\n")
+        yield self
+
+    def identity(self):
+        return "fixture"
+
+    def recent(self, limit):
+        return [dict(id="case", title="测试会话", cwd=str(self.workspace), updated="1", revision="r")]
+
+    def read(self, candidate, limit, before_read):
+        before_read()
+        return dict(messages=[dict(role="user", text="隔离片段")], truncated=False)
+
+
 class MCPTests(HubCase):
+    def test_lazy_roundtable_import_and_nonblocking_startup(self):
+        from memhub.db import file_lock
+        command = ("import sys,memhub.mcp_server as m; m._tools('codex'); "
+                   "assert 'memhub.roundtable.web_api' not in sys.modules; "
+                   "assert 'memhub.roundtable.adapters' not in sys.modules")
+        subprocess.run([PYTHON, *FLAGS, "-c", command], cwd=ROOT, env=environment(self.root), check=True)
+        self.hub.record(SCOPE, "fact", "同步等待测试", "待导出", sync=False)
+        with file_lock(self.hub.db.directory / "sync.lock"):
+            peer = PipePeer(self, "startup")
+            peer.initialize()
+            self.assertEqual(self.hub.sync(check=True)["pending"], 1)
+        peer.proc.stdin.close()
+        self.assertEqual(peer.proc.wait(timeout=5), 0)
+        self.assertEqual(self.hub.sync(check=True)["pending"], 0)
+
+    def test_relay_live_permission_and_hint_read_boundary(self):
+        from memhub.history import History
+        workspace = self.root / "项目"
+        workspace.mkdir()
+        self.hub.create_project(SCOPE, str(workspace))
+        args = dict(workspace_path=str(workspace))
+        grant = dict(**args, source="codex", reader="antigravity")
+        service = History(self.hub, opener=FixtureSource(self.hub).open, executables={"codex": self.root / "fake.exe"})
+        bootstrap = """
+import sys, runpy
+import memhub.history as history
+from tests.test_mcp import FixtureSource
+original = history.History
+history.History = lambda hub: original(hub, opener=FixtureSource(hub).open, executables={"codex":hub.root/"fake.exe"})
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        command = arguments(self.root)
+        command[len(FLAGS):len(FLAGS)] = ["-c", bootstrap]
+        with patch("tests.test_mcp.arguments", return_value=command):
+            peer = PipePeer(self, "dynamic", agent="Antigravity")
+        peer.initialize()
+        access = self.root / "access"
+        self.assertEqual(peer.call(3, "memory_relay", **args)["status"], "unavailable")
+        self.assertFalse(access.exists())
+        service.grant(**grant, profile=self.root, confirm=True)
+        before = access.read_bytes()
+        hint = dict(available=True, sources=["codex"])
+        self.assertEqual(peer.call(4, "memory_meta", **args)["relay_hint"], hint)
+        self.assertEqual(peer.call(5, "memory_meta", detail="compact", **args)["relay_hint"], hint)
+        self.assertEqual(peer.call(6, "memory_recall", **args)["relay_hint"], hint)
+        self.assertNotIn("relay_hint", peer.call(7, "memory_recall", mode="independent", **args))
+        self.hub.record(SCOPE, "fact", "记录", "普通记忆")
+        self.assertEqual(peer.call(8, "memory_recall", **args)["relay_hint"], hint)
+        self.hub.handoff(SCOPE, "交接", "有待办", "继续测试")
+        self.assertNotIn("relay_hint", peer.call(9, "memory_recall", **args))
+        self.assertNotIn("relay_hint", peer.call(10, "memory_meta", **args))
+        self.assertEqual(peer.call(11, "memory_recall", query="不存在的精确文本", **args)["relay_hint"], hint)
+        self.assertEqual(peer.call(12, "memory_relay", source="antigravity", **args)["status"], "unavailable")
+        self.assertEqual(access.read_bytes(), before)
+        self.assertEqual(peer.call(13, "memory_relay", **args)["messages"][0]["text"], "隔离片段")
+        service.revoke(**grant)
+        before = access.read_bytes()
+        self.assertEqual(peer.call(14, "memory_relay", **args)["status"], "unavailable")
+        self.assertNotIn("relay_hint", peer.call(15, "memory_recall", query="不存在的精确文本", **args))
+        self.assertEqual(access.read_bytes(), before)
+
+
     def test_archived_handoff_canonical_scope_replay_and_recall_budget(self):
         self.hub.create_project("旧名")
         self.hub.merge_scope("旧名", SCOPE)
@@ -480,17 +568,21 @@ class MCPTests(HubCase):
             Client(params, mode="auto", read_timeout_seconds=15) as a,
             Client(params, mode="legacy", read_timeout_seconds=15) as b,
         ):
-            with self.hub.db.read() as conn:
-                # 两个新进程各自最多消费 16 条，不在启动时扫描导入全部视图。
-                self.assertEqual(conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0], 1)
             for peer in (a, b):
                 tools = (await peer.list_tools()).tools
-                self.assertEqual(len(tools), 10)
+                self.assertEqual(len(tools), len(TOOLS))
                 self.assertCountEqual([t.name for t in tools], TOOLS)
                 self.assertTrue(all(t.output_schema is None for t in tools))
                 await call(peer, "memory_sync_md", check_only=True, error="INVALID_ARGUMENT")
                 await call(peer, "memory_unknown", error="UNKNOWN_TOOL")
 
+            # 后台同步与握手解耦。两个进程各自最多消费 16 条。
+            async with asyncio.timeout(10):
+                while True:
+                    with self.hub.db.read() as conn:
+                        if conn.execute("SELECT count(*) FROM md_outbox").fetchone()[0] == 1:
+                            break
+                    await asyncio.sleep(.025)
             first = await call(a, "memory_record", **RECORD, request_id="record-A")
             self.assertEqual(first["sync_status"], "synced")
             replay = await call(b, "memory_record", **RECORD, request_id="record-A")

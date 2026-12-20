@@ -18,18 +18,18 @@ import zipfile
 from . import cloud_devices as devices, lineage, platforms, receipts, retention
 from .catalog import plain_file, verified_info
 from .config import ENTRY, PYTHON, checked_path, data_path, generate, overlaps, protected_storage
-from .db import SCHEMA_VERSION, _transaction, file_lock, invalid_parents
+from .db import SCHEMA_VERSION, _transaction, file_lock, invalid_parents, restore_local_tables, upgrade_v4
 from .markdown import digest, relative_path, render
 from .models import HubError, compact, fault, invalid, is_uuid4, now
 from .scope import is_reserved_scope
-from .search import index_differences, index_version
+from .search import index_differences, index_version, rebuild_dedup
 from .sync import Sync
 
 PUSH_POINTS = ("push_pending", "push_zip", "push_manifest", "push_head", "push_state")
 MESSAGE = "已写入本地云盘目录，待 Google Drive 同步"
 RESOLUTIONS = ("keep_remote", "keep_local", "merged", "archive_both")
 _LOCAL_TABLES = ("md_intent", "md_outbox", "md_state", "md_conflict", "request_log")
-_META = ("scope", "archived_at", "visibility", "pinned", "meta_updated_at", "meta_device")
+_META = ("scope", "archived_at", "visibility", "pinned", "constraint_level", "state", "meta_updated_at", "meta_device")
 
 
 def _digest(data):
@@ -123,6 +123,18 @@ def _syncing():
     raise HubError("CLOUD_SYNCING", "云盘同步中，快照或校验信息尚未就绪")
 
 
+def snapshot_compatible(manifest, snapshots=None):
+    """包体接收可隔离升级 v4。选择拉取目标时还须排除旧端覆盖新版父链。"""
+    version = manifest["schema_version"]
+    if version != 4 or snapshots is None:
+        return version in (4, SCHEMA_VERSION)
+    try:
+        ancestors = validate_graph(snapshots, manifest["snapshot_id"])
+    except HubError:
+        return False
+    return all(snapshots[s]["schema_version"] <= 4 for s in ancestors)
+
+
 def _schema(conn):
     if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
@@ -152,6 +164,9 @@ def _blocked(conn):
 
 def _checked(conn):
     _schema(conn)
+    for table, expected in (("memory", {"constraint_level", "state"}), ("version", {"review_after", "evidence_json"})):
+        if not expected <= {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            raise HubError("INVALID_SNAPSHOT", "快照缺少 v5 字段")
     if (conn.execute("PRAGMA foreign_key_check").fetchone()
             or [r[0] for r in conn.execute("PRAGMA integrity_check")] != ["ok"]
             or invalid_parents(conn)):
@@ -459,8 +474,9 @@ class Cloud:
     def reconfig(self, cloud_dir):
         report = self.config(cloud_dir)
         files = generate(self.hub.runtime, all_platforms=True)["files"]
+        snapshots = {m["snapshot_id"]: m for m in report["snapshots"]}
         remote = [m for m in report["snapshots"] if m["device_id"] != report["device_id"]
-                  and m["schema_version"] == SCHEMA_VERSION and not m["has_open_conflicts"]]
+                  and snapshot_compatible(m, snapshots) and not m["has_open_conflicts"]]
         return dict(device_id=report["device_id"], cloud_dir=report["cloud_dir"],
                     files=files, available_snapshots=remote, warnings=report["warnings"])
 
@@ -497,6 +513,7 @@ class Cloud:
             parents = _get(live, "pending_merge_parents") or ([base] if base else [])
             live.backup(copy)
             copy.execute("PRAGMA journal_mode=DELETE")
+            copy.executescript("DROP TRIGGER dedup_move; DROP TABLE dedup_index; DROP TABLE memory_usage;")
             for table in _LOCAL_TABLES:
                 copy.execute(f"DELETE FROM {table}")
             copy.execute("DELETE FROM hub_meta WHERE key IN ('pending_push','pending_merge_parents','pending_pull')")
@@ -509,10 +526,11 @@ class Cloud:
             with (temp / "memories_latest.jsonl").open("wb") as stream:
                 for row in copy.execute("""
                         SELECT m.scope,m.kind,m.slot,m.created_at AS memory_created_at,m.archived_at,
-                               m.visibility,m.pinned,m.meta_updated_at,m.meta_device,v.*
+                               m.visibility,m.pinned,m.meta_updated_at,m.meta_device,m.constraint_level,m.state,v.*
                         FROM memory m JOIN current_version v USING(mid) ORDER BY v.vid"""):
                     item = dict(row)
                     item["tags"] = json.loads(item.pop("tags_json"))
+                    item["evidence"] = json.loads(item.pop("evidence_json"))
                     stream.write((compact(item) + "\n").encode())
         manifest["db_sha256"] = _hash_file(db_path)
         package = temp / (sid + ".zip")
@@ -663,7 +681,7 @@ class Cloud:
         return source
 
     def _receive(self, directory, m, temp):
-        if m["schema_version"] != SCHEMA_VERSION:
+        if not snapshot_compatible(m):
             raise HubError("SCHEMA_MISMATCH", "快照架构版本不匹配")
         if m["has_open_conflicts"]:
             raise HubError("OPEN_CONFLICTS", "远端快照含未决冲突")
@@ -691,6 +709,15 @@ class Cloud:
         except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as exc:
             raise HubError("CLOUD_SYNCING", "云盘同步中，无法读取完整快照") from exc
         with _working_db(db_path) as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] != m["schema_version"]:
+                raise HubError("SCHEMA_MISMATCH", "快照架构与清单不一致")
+            if conn.execute("""SELECT 1 FROM sqlite_schema WHERE lower(name) IN
+                    ('memory_usage','dedup_index','dedup_title','dedup_move')""").fetchone():
+                raise HubError("INVALID_SNAPSHOT", "快照含本机派生表")
+            # 只升级通过包体和清单核对的隔离副本，原包保持不变。
+            if m["schema_version"] == 4:
+                with _transaction(conn):
+                    upgrade_v4(conn)
             _checked(conn)
             if _blocked(conn):
                 raise HubError("OPEN_CONFLICTS", "远端库含未决冲突")
@@ -700,6 +727,10 @@ class Cloud:
                     or _get(conn, "pending_push") or _get(conn, "pending_merge_parents")
                     or _get(conn, "pending_pull")):
                 raise HubError("INVALID_SNAPSHOT", "快照含本机工作状态")
+            if m["schema_version"] == SCHEMA_VERSION:
+                with _transaction(conn):
+                    restore_local_tables(conn)
+                    rebuild_dedup(conn)
         return db_path, registry
 
     def pull(self, snapshot_id=None, *, device_id=None):
@@ -747,6 +778,8 @@ class Cloud:
                     raise HubError("INVALID_SNAPSHOT", "已合入的快照包体校验失败")
                 return dict(snapshot_id=snapshot_id, merged=False, already_included=True,
                             change_seq=seq, has_open_conflicts=False)
+            if m["schema_version"] == 4 and not snapshot_compatible(m, snapshots):
+                raise HubError("SCHEMA_MISMATCH", "旧版快照不能覆盖已升级的父链")
             with self.db.read() as conn:
                 old = sync.clean_before_replace(conn)
                 registry = _registry(self.hub.root)
@@ -768,14 +801,14 @@ class Cloud:
                     with self.db.read() as local, _working_db(target) as dest:
                         if _seq(local) != seq:
                             _changed()
-                        log = _merge(local, dest, [snapshot_id, local_id], old)
+                        log = _merge(local, dest, [snapshot_id, local_id], old, legacy=m["schema_version"] == 4)
                     _publish_json(self.backups / f"merge_log.{stamp}.json", log)
                     incoming, conflicts = _merge_registry(registry, incoming)
                     if conflicts:
                         _publish_json(self.backups / f"platforms.conflict.{stamp}.json", conflicts)
                 else:
                     target = remote
-                # 只校验，不重写快进快照，确保同步水位对应实际落盘的原始字节。
+                # 本机派生数据不参与共享水位。
                 if incoming is not None:
                     platforms.parse_registry(incoming)
                 fault("pull_before_replace")
@@ -900,6 +933,10 @@ class Cloud:
                     _checked(bak)
                     # 无内容变更的请求也会新增回执，不能仅依据早先的 change_seq。
                     with _transaction(dest):
+                        # 与回执同样须在最后的写锁内读取，热度变动不会推进共享水位。
+                        dest.executemany("""INSERT INTO memory_usage(mid,last_recalled_at,recall_count)
+                            SELECT mid,?,? FROM memory WHERE mid=?""",
+                            live.execute("SELECT last_recalled_at,recall_count,mid FROM memory_usage"))
                         intent["local_receipts"] = receipts.carry_over(live, dest)
                         _put(dest, "pending_pull", intent)
                     dest.backup(live)
@@ -912,12 +949,14 @@ class Cloud:
             items = []
             for row in conn.execute("SELECT * FROM sync_conflict WHERE resolved_at IS NULL ORDER BY id"):
                 remote = json.loads(row["remote_json"])
-                head = conn.execute("SELECT * FROM current_version WHERE mid=?",
+                head = conn.execute("SELECT v.*,m.constraint_level,m.state FROM current_version v "
+                                    "JOIN memory m USING(mid) WHERE mid=?",
                                     (remote["memory"]["mid"],)).fetchone()
                 if not head:
                     raise HubError("INVALID_STATE", "冲突对应的主链不存在")
                 current = dict(head)
                 current["tags"] = json.loads(current.pop("tags_json"))
+                current["evidence"] = json.loads(current.pop("evidence_json"))
                 items.append(dict(row, current=current, current_vuid=head["vuid"],
                                   db_advanced=head["vuid"] != remote["versions"][-1]["vuid"]))
             return {"items": items}
@@ -977,6 +1016,8 @@ class Cloud:
                                      body=tip["body"] if use_local else body,
                                      tags=json.loads(tip["tags_json"]) if use_local else tags,
                                      importance=tip["importance"] if use_local else None,
+                                     review_after=(tip.get("review_after") or "") if use_local else None,
+                                     evidence=json.loads(tip.get("evidence_json", "[]")) if use_local else None,
                                      expires_at=(tip["expires_at"] or "") if use_local else None)
                     if slot:
                         source = remote if use_local_slot else local
@@ -1060,6 +1101,9 @@ def _signature(payload):
     memory = payload["memory"]
     # 不使用本库 vid、重新打包时间或快照 ID。
     fields = [memory[k] for k in ("mid", "scope", "kind", "slot", "archived_at", "visibility", "pinned")]
+    level = memory.get("constraint_level", "core" if memory["pinned"] else "none")
+    if level == "redline" or memory.get("state", "active") != "active":
+        fields.extend([level, memory.get("state", "active")])
     return [payload["versions"][-1]["vuid"], _digest(compact(fields).encode())]
 
 
@@ -1090,24 +1134,33 @@ def _conflict(conn, kind, key, local, remote, *, reopen=False):
 
 
 def _insert_memory(conn, m):
+    # 旧版未决冲突的 JSON 仍保留在迁移后的库中。
+    m.setdefault("constraint_level", "core" if m["pinned"] else "none")
+    m.setdefault("state", "active")
     conn.execute("""
-        INSERT INTO memory(mid,scope,kind,slot,created_at,archived_at,visibility,pinned,meta_updated_at,meta_device)
-        VALUES(:mid,:scope,:kind,:slot,:created_at,:archived_at,:visibility,:pinned,:meta_updated_at,:meta_device)
+        INSERT INTO memory(mid,scope,kind,slot,created_at,archived_at,visibility,pinned,meta_updated_at,meta_device,
+                           constraint_level,state)
+        VALUES(:mid,:scope,:kind,:slot,:created_at,:archived_at,:visibility,:pinned,:meta_updated_at,:meta_device,
+               :constraint_level,:state)
     """, m)
 
 
 def _update_memory(conn, m):
     conn.execute("""UPDATE memory SET scope=:scope,archived_at=:archived_at,visibility=:visibility,
+                    constraint_level=:constraint_level,state=:state,
                     pinned=:pinned,meta_updated_at=:meta_updated_at,meta_device=:meta_device WHERE mid=:mid""", m)
 
 
 def _replay(conn, versions):
     for row in versions:
+        row.setdefault("review_after", None)
+        row.setdefault("evidence_json", "[]")
         conn.execute("""
             INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,actor,reason,created_at,
-                                expires_at,vuid,parent_vuid,origin_device)
+                                expires_at,vuid,parent_vuid,origin_device,review_after,evidence_json)
             VALUES(:mid,:rev,(SELECT vid FROM version WHERE vuid=:parent_vuid),:title,:body,:tags_json,
-                   :importance,:actor,:reason,:created_at,:expires_at,:vuid,:parent_vuid,:origin_device)
+                   :importance,:actor,:reason,:created_at,:expires_at,:vuid,:parent_vuid,:origin_device,
+                   :review_after,:evidence_json)
         """, row)
 
 
@@ -1142,7 +1195,8 @@ def _adopt_slot(conn, local, device, aliases, *, active):
 
 def _alias_owners(conn):
     aliases = {}
-    for row in conn.execute("SELECT scope,aliases_json FROM scope_meta ORDER BY updated_at,updated_device,scope"):
+    for row in conn.execute("""SELECT scope,aliases_json FROM scope_meta
+            WHERE aliases_json <> '[]' ORDER BY updated_at,updated_device,scope"""):
         for name in json.loads(row["aliases_json"]):
             if name != row["scope"] and not is_reserved_scope(name):
                 aliases[name] = row["scope"]
@@ -1243,7 +1297,7 @@ def _restore_forks(local, dest):
     return winners, opposed
 
 
-def _merge(local, dest, parents, old):
+def _merge(local, dest, parents, old, *, legacy=False):
     """远端库为底。先释放被归档/移走的槽位，再依次应用共享元数据和新增记忆。"""
     final_seq = max(_seq(local), _seq(dest)) + 1
     log = []
@@ -1277,6 +1331,11 @@ def _merge(local, dest, parents, old):
         if latest and (a["archived_at"] or a["scope"] != b["scope"]):
             dest.execute("UPDATE memory SET archived_at='moving' WHERE mid=?", (a["mid"],))
         chosen = dict(a if latest else b)
+        if legacy:
+            # 旧端只能表达普通置顶，不能用默认态清除 v5 的明确决定。
+            chosen["state"] = a["state"]
+            if a["constraint_level"] == "redline":
+                chosen.update(constraint_level="redline", pinned=1)
         if "private" in (a["visibility"], b["visibility"]):
             chosen["visibility"] = "private"
         shared.append(chosen)
@@ -1300,7 +1359,7 @@ def _merge(local, dest, parents, old):
             _update_memory(dest, m)
             chain = b["versions"]
             if any(x["vuid"] != y["vuid"] for x, y in zip(a["versions"], chain)):
-                _conflict(dest, "version_fork", mid, a, _payload(dest, mid), reopen=mid in opposed)
+                _conflict(dest, "version_fork", mid, a, b, reopen=mid in opposed)
                 continue
             _replay(dest, a["versions"][len(chain):])
         else:

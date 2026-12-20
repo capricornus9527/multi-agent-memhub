@@ -2,24 +2,34 @@
 
 from collections import defaultdict
 from datetime import datetime, timedelta
+from hashlib import sha256
 import json
 import re
 from unicodedata import normalize
 
-from .budget import HAN, fold_text, pack, validate_budget
-from .models import KINDS, expiration, invalid, line, meta_revision, now, validate_body, validate_tags
+from .budget import HAN, _center, fold_text, pack, select_groups, validate_budget
+from .models import KINDS, compact, expiration, invalid, line, meta_revision, now, validate_body, validate_tags
 
 PINNED_HEADING = "⚠️ 已排除方案与硬红线"
+# 独立召回与白纸冷审共用，先于候选排名、计数和预算分配。
+INDEPENDENT_SQL = """m.kind<>'handoff' AND m.state IN ('active','implemented')
+    AND m.slot IS NOT 'user_card'
+    AND coalesce(m.slot,'') NOT GLOB 'prompt.*'
+    AND coalesce(m.slot,'') NOT GLOB 'profile.*'
+    AND (m.constraint_level='redline' OR
+         (m.kind='fact' AND m.constraint_level='none' AND m.pinned=0))"""
 _CHINESE = re.compile(f"[{HAN}]+")
 _WORD = re.compile(r"[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*(?:\+\+|#)?")
 _PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _MAX_TERMS = 48
+NORM_VER = 1
 _HALF_LIFE = {"decision": 365, "preference": 365, "pitfall": 180, "fact": 90, "handoff": 7}
 _HALF_SQL = "CASE m.kind " + " ".join(
     f"WHEN '{kind}' THEN {days}" for kind, days in _HALF_LIFE.items()) + " END"
 _WEIGHT_SQL = f"""
     (CASE WHEN m.scope='global' THEN 1.0 ELSE 1.25 END)
-    * (1 + 0.2 * pow(2, -max(0, julianday(?) - julianday(v.created_at)) / ({_HALF_SQL})))
+    * (CASE WHEN m.constraint_level='redline' THEN 1.2
+       ELSE 1 + 0.2 * pow(2, -max(0, julianday(?) - julianday(v.created_at)) / ({_HALF_SQL})) END)
     * (0.9 + 0.2 * v.importance)
 """
 
@@ -58,6 +68,13 @@ def index_version(conn, row, old_vid=None):
     conn.execute("INSERT INTO fts_terms(rowid,terms,singles,identifiers) VALUES(?,?,?,?)",
                  (row["vid"], *terms))
     conn.execute("INSERT INTO fts_tri(rowid,raw) VALUES(?,?)", (row["vid"], raw))
+    # 旧库夹具也会在迁移前单独生成 FTS。
+    if "mid" not in row.keys():
+        row = conn.execute("SELECT * FROM version WHERE vid=?", (row["vid"],)).fetchone()
+    if "evidence_json" in row.keys():
+        conn.execute("""INSERT OR REPLACE INTO dedup_index(mid,scope,kind,title_fp,body_fp,norm_ver)
+            SELECT mid,scope,kind,?,?,? FROM memory WHERE mid=?""",
+                     (_fingerprint(row["title"]), _fingerprint(row["body"]), NORM_VER, row["mid"]))
 
 
 def index_differences(conn, current):
@@ -148,21 +165,22 @@ def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, cloc
     return scores
 
 
-def _items(conn, scores, successors, limit, *, pinned=()):
-    top = sorted(scores, key=lambda vid: (vid in pinned, scores[vid], vid), reverse=True)[:limit]
+def _items(conn, scores, successors):
+    top = list(scores)
     if not top:
         return []
     slots = ",".join("?" for _ in top)
     rows = conn.execute(f"""
         SELECT m.scope, m.kind, m.slot, v.mid, v.vid, v.rev, v.title, v.body, v.tags_json,
                v.importance, v.created_at, v.expires_at, v.vuid, v.parent_vuid, v.origin_device,
-               m.archived_at, m.visibility, m.pinned
+               m.archived_at, m.visibility, m.pinned, m.constraint_level, m.state, v.review_after, v.evidence_json
         FROM version v JOIN memory m ON m.mid=v.mid WHERE v.vid IN ({slots})
     """, top)
     by_vid = {row["vid"]: dict(row) for row in rows}
     result = []
     for vid in top:
         row = by_vid[vid]
+        row["evidence"] = json.loads(row.pop("evidence_json"))
         row.update(tags=json.loads(row.pop("tags_json")), score=scores[vid],
                    is_superseded=vid in successors, superseded_by_vid=successors.get(vid))
         result.append(row)
@@ -173,6 +191,25 @@ def _duplicate_key(text):
     text = fold_text(text)
     normalized = "".join(c for c in text if c.isalnum() or c in "+#")
     return normalized, re.findall(r"\d+", text)
+
+
+def _fingerprint(text):
+    return sha256(compact(_duplicate_key(text)).encode()).hexdigest()
+
+
+def rebuild_dedup(conn):
+    conn.execute("DELETE FROM dedup_index")
+    rows = conn.execute("SELECT mid,scope,kind,title,body FROM memory JOIN current_version USING(mid)")
+    conn.executemany("INSERT INTO dedup_index VALUES(?,?,?,?,?,?)",
+                     ((mid, scope, kind, _fingerprint(title), _fingerprint(body), NORM_VER)
+                      for mid, scope, kind, title, body in rows))
+
+
+def dedup_differences(conn):
+    rows = conn.execute("""SELECT m.scope,m.kind,v.title,v.body,d.scope,d.kind,d.title_fp,d.body_fp,d.norm_ver
+        FROM memory m JOIN current_version v USING(mid) LEFT JOIN dedup_index d USING(mid)""")
+    return sum((scope, kind, _fingerprint(title), _fingerprint(body), NORM_VER) != tuple(index)
+               for scope, kind, title, body, *index in rows)
 
 
 def _features(text):
@@ -215,21 +252,23 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
     tri = " OR ".join(_quote(s) for s in list(phrases)[:_MAX_TERMS])
     filters, params = _filters(line(scope, "scope"), False, [kind], [], clock)
     scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, limit, clock)
-    # 两路 FTS 都可能截掉同模板的旧记录。只为标题命中的候选比对完整正文。
+    # FTS 候选有上限。另走指纹索引找旧模板，哈希相同仍须核对原文。
     added = 0
-    for vid, candidate in conn.execute(f"""
-            SELECT v.vid,v.title FROM current_version v JOIN memory m USING(mid)
-            WHERE {filters} ORDER BY v.vid DESC""", params):
+    for vid, candidate, candidate_body in conn.execute(f"""
+            SELECT v.vid,v.title,v.body FROM dedup_index d INDEXED BY dedup_title
+            CROSS JOIN memory m USING(mid) CROSS JOIN current_version v USING(mid)
+            WHERE d.scope=? AND d.kind=? AND d.title_fp=? AND d.body_fp=? AND d.norm_ver=?
+              AND {filters} ORDER BY v.vid DESC""",
+            (scope.strip(), kind, _fingerprint(title), _fingerprint(body), NORM_VER, *params)):
         if vid in scores or _duplicate_key(candidate) != (title_key[0], title_key[2]):
             continue
-        candidate_body = conn.execute("SELECT body FROM version WHERE vid=?", (vid,)).fetchone()[0]
         if _duplicate_key(candidate_body) == (body_key[0], body_key[2]):
             scores[vid] = 1.0
             added += 1
             if added >= limit:
                 break
     matches = []
-    for row in _items(conn, scores, {}, len(scores)):
+    for row in _items(conn, scores, {}):
         row_title_key = _features(row["title"])
         title_score = _similarity(title_key, row_title_key)
         if title_score < (0.85 if short else 0.65):
@@ -335,23 +374,79 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
         SELECT m.mid, v.vid, v.rev, m.scope, m.kind, m.slot, v.title, v.body, v.tags_json,
                v.importance, v.actor, v.reason, v.created_at, v.expires_at,
                v.vuid, v.parent_vuid, v.origin_device, m.archived_at, m.visibility, m.pinned,
-               m.meta_updated_at, m.meta_device
+               m.meta_updated_at, m.meta_device, m.constraint_level, m.state, v.review_after, v.evidence_json
         FROM json_each(?) page JOIN version v ON v.vid=page.value JOIN memory m ON m.mid=v.mid
         ORDER BY page.key
     """, (json.dumps(top),)):
         item = dict(row)
         item["meta_revision"] = meta_revision(row)
+        item["evidence"] = json.loads(item.pop("evidence_json"))
         item["scope_archived"] = item["scope"] in archived_scopes
         item["tags"] = json.loads(item.pop("tags_json"))
         items.append(item)
     return {"items": items, "total_matched": total}
 
 
+def _path_hit(tags, query):
+    target = fold_text(query).replace("\\", "/")
+    for tag in tags:
+        if tag.lower().startswith("path:"):
+            path = fold_text(tag[5:]).replace("\\", "/").strip("/")
+            if path and path in target:
+                return True
+    return False
+
+
+def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
+    """分组前只取排序字段，避免把 FTS 全部候选的正文和证据读入内存。"""
+    groups = dict(constraint=[], related=[], handoff=[], review=[])
+    reasons = {}
+    for r in conn.execute("""SELECT v.vid,v.tags_json,v.review_after,m.kind,m.constraint_level,m.mid,
+                v.importance,coalesce(u.recall_count,0) AS hits
+            FROM json_each(?) ids JOIN version v ON v.vid=ids.value JOIN memory m USING(mid)
+            LEFT JOIN memory_usage u USING(mid)""", (compact(list(scores)),)):
+        vid, level = r["vid"], r["constraint_level"]
+        due = bool(r["review_after"] and r["review_after"] <= clock)
+        path = bool(query and _path_hit(json.loads(r["tags_json"]), query))
+        if vid in successors:
+            group, reason = "related", "历史命中"
+        elif level != "none":
+            group, reason = "constraint", "红线" if level == "redline" else "核心约束"
+        elif r["kind"] == "handoff":
+            group, reason = "handoff", "续作交接" if mode == "resume" else "交接"
+        elif due:
+            group, reason = "review", "到期复查"
+        else:
+            group, reason = "related", "全文命中" if query else "活跃记忆"
+        if group == "constraint":
+            # 静态前缀与当次查询、热度、各机 vid 无关。
+            scores[vid] = r["importance"]
+            order = (level == "redline", scores[vid], r["mid"])
+        else:
+            if variant == "weighted":
+                if path:
+                    scores[vid] *= 1.6
+                    reason = "路径命中"
+                if due and level != "redline":
+                    scores[vid] *= 0.85
+                if len(scores) > 1 and r["hits"] and vid not in successors:
+                    scores[vid] *= 1 + min(20, r["hits"]) / 100
+            order = (scores[vid], vid)
+        reasons[vid] = (reason, due)
+        groups[group].append((order, vid))
+    for key, candidates in groups.items():
+        groups[key] = [vid for _, vid in sorted(candidates, reverse=True)]
+    return select_groups(groups, limit), reasons
+
+
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
-           variant="weighted", reference_time=None, extra_meta=None, archived_scopes=()):
+           variant="weighted", reference_time=None, extra_meta=None, archived_scopes=(),
+           mode="normal", detail="full", exclude_vuids=()):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
+    if mode not in ("normal", "resume", "independent") or detail not in ("full", "summary"):
+        invalid("无效的召回模式或详情级别")
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
     if type(include_superseded) is not bool or type(include_global) is not bool:
@@ -368,17 +463,34 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
     if not clock:
         invalid("评测参考时间不能为空")
     filters, params = _filters(scope, include_global, kinds, validate_tags(tags), clock)
+    if mode == "independent":
+        filters += " AND " + INDEPENDENT_SQL
+        include_superseded = False
+    if exclude_vuids:
+        filters += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
+        params.append(compact(exclude_vuids))
     successors = {}
     if query:
         terms, tri, identifiers, needles = _queries(query)
         scores = _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock)
     else:
         needles = []
-        scores = dict(conn.execute(f"""
-            SELECT v.vid, {_WEIGHT_SQL} AS score
-            FROM current_version v JOIN memory m ON m.mid=v.mid
-            WHERE {filters} ORDER BY score DESC, v.vid DESC LIMIT ?
-        """, (clock, *params, limit)))
+        scores = {}
+    # 空查询和续作分池取候选，避免大量置顶或交接占满主检索窗口。
+    pools = []
+    if not query:
+        pools.append("m.kind<>'handoff' AND (v.review_after IS NULL OR v.review_after>?)")
+    if not query or mode == "resume":
+        pools.extend(["m.kind='handoff'", "m.kind<>'handoff' AND v.review_after<=?"])
+    for pool in pools:
+        bounds = (clock,) if "?" in pool else ()
+        for vid, score in conn.execute(f"""
+                SELECT v.vid, {_WEIGHT_SQL} AS score FROM memory m JOIN current_version v USING(mid)
+                LEFT JOIN memory_usage u USING(mid)
+                WHERE m.constraint_level='none' AND {filters} AND {pool}
+                ORDER BY score * (1 + min(20, coalesce(u.recall_count,0)) / 100.0) DESC, v.vid DESC LIMIT ?
+                """, (clock, *params, *bounds, limit)):
+            scores.setdefault(vid, score / 100 if query else score)
     if include_superseded:
         # SQLite 内置 lower 仅处理 ASCII。与当前版 trigram 统一使用 NFKC 和 casefold。
         conn.create_function("memhub_fold", 1, fold_text, deterministic=True)
@@ -395,16 +507,31 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
             successors[vid] = successor
             scores[vid] = score
     # 红线不依赖全文命中，仍须遵守作用域覆盖、标签、类型和过期规则。历史版本不置顶。
+    constraint = "m.constraint_level='redline'" if mode == "independent" else "m.constraint_level<>'none'"
     pinned = {r[0] for r in conn.execute(f"""
         SELECT v.vid FROM memory m JOIN current_version v USING(mid)
-        WHERE m.pinned=1 AND {filters} ORDER BY v.vid DESC LIMIT ?
+        WHERE {constraint} AND {filters}
+        ORDER BY m.constraint_level DESC, v.importance DESC, m.mid DESC LIMIT ?
     """, (*params, limit))}
     for vid in pinned:
         scores.setdefault(vid, 0.0)
-    rows = _items(conn, scores, successors, limit, pinned=pinned)
-    for row in rows:
+    selection, reasons = _rank_groups(conn, scores, successors, query, clock, limit, variant, mode)
+    chosen = {vid: scores[vid] for _, vid in selection}
+    items = {r["vid"]: r for r in _items(conn, chosen, successors)}
+    rows = []
+    for group, vid in selection:
+        row = items[vid]
+        row["recall_reason"], row["review_due"] = reasons[vid]
+        row["freshness"] = "review_due" if row["review_due"] else "unchecked" if row["evidence"] else "current"
+        if detail == "summary":
+            start = max(0, _center(row["body"], needles) - 80)
+            row["body"] = row["body"][start:start + 160]
+            row["evidence_count"] = len(row.pop("evidence"))
+            for key in ("origin_device", "parent_vuid", "archived_at", "superseded_by_vid"):
+                row.pop(key)
         if row["scope"] in archived_scopes:
             row["scope_archived"] = True
-    if pinned:
+        rows.append(row)
+    if any(group == "constraint" for group, _ in selection):
         extra_meta = dict(extra_meta or {}, pinned_heading=PINNED_HEADING)
-    return pack(rows, needles, token_budget, budget_mode, extra_meta)
+    return pack(rows, needles, token_budget, budget_mode, extra_meta, groups=[k for k, _ in selection])

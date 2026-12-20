@@ -88,6 +88,7 @@
       <!-- ================= 1. 首页：发给 AI（总控驾驶舱） ================= -->
       <section id="page-command" class="page stack">
         <button id="stableNotice" class="btn primary" hidden></button>
+        <small id="oldVersionNotice" class="hint" role="status" hidden></small>
         <!-- 动态建议横幅（空库冷启动 / 日常时间感知建议） -->
         <div id="dynamicBanner" class="banner" hidden></div>
 
@@ -148,6 +149,7 @@
             </div>
             <div class="row wrap gap-md">
               <span class="label-muted">顺便带上：</span>
+              <label class="check-pill" title="只保留硬红线和基础事实，排除旧判断、交接和个人说明书"><input type="checkbox" id="optIndependent"> 白纸冷审 / 独立探索</label>
               <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局习惯与共识</label>
               <label class="check-pill"><input type="checkbox" id="optCard" checked> 300 字个人说明书</label>
               <label class="check-pill"><input type="checkbox" id="optPortfolio"> 真实成果证据</label>
@@ -252,6 +254,17 @@
 
         <!-- 5 维度个人画像卡片墙 -->
         <div id="profileCards" class="profile-grid"></div>
+
+        <details class="card stack" id="stewardPanel">
+          <summary>记忆管家 · 近期整理与提案盒</summary>
+          <p class="hint" id="stewardNote">仅在本机管理台空闲或手动巡检时运行。每次最多处理 20 条变化。</p>
+          <small class="hint">默认 5 天省额度，有免费额度可缩短至 1 小时。</small>
+          <div id="stewardSettings" class="stack"></div>
+          <h3>近期整理</h3>
+          <div id="stewardRecent" class="stack"></div>
+          <h3>整理提案盒</h3>
+          <div id="stewardCards" class="stack"></div>
+        </details>
 
         <!-- 全部已记住的内容：直观备忘录浏览 + 页内直改 -->
         <article class="card stack">
@@ -438,24 +451,34 @@
         <details id="updatePanel" class="sub-box">
           <summary><strong>稳定版提醒</strong> · <span id="updateStatus" role="status">读取本机设置中…</span></summary>
           <div class="stack-sm mt-sm">
-            <p class="hint">默认关闭。检查时只读取 GitHub 官方发布信息，不上传记忆，不自动下载或安装。</p>
+            <p class="hint">新装默认每 24 小时检查一次。管理台只向 GitHub 查询忆桥的公开发布信息，不上传记忆。可随时关闭，下载和重启前会请你确认。</p>
             <div id="releaseInfo" class="stack-sm" aria-live="polite"></div>
             <div class="row wrap gap-xs">
+              <button id="installUpdates" class="btn primary sm" hidden>下载并重启</button>
+              <button id="preflightUpdates" class="btn primary sm" hidden>只读预检 Git 升级</button>
               <button id="checkUpdates" class="btn primary sm">检查稳定版</button>
-              <button id="toggleUpdates" class="btn ghost sm">开启每周检查</button>
+              <button id="toggleUpdates" class="btn ghost sm" disabled>每日检查</button>
               <button id="toggleMcpUpdates" class="btn ghost sm">开启普通 MCP 周检</button>
               <button id="deferUpdates" class="btn ghost sm" hidden>7 天后再提醒</button>
             </div>
+            <div id="upgradeResult" class="stack-sm" role="status" hidden></div>
           </div>
         </details>
 
         <!-- 设置 1：接入 AI 工具 -->
         <article id="stab-platforms" class="card stack">
+          <details class="sub-box">
+            <summary>宿主能力与接入健康矩阵</summary>
+            <p class="hint">仅读取已登记的宿主配置与本机授权状态。配置可用性仍需在宿主内验证，不会启动助手或读取对话。</p>
+            <button id="checkHostHealth" class="btn ghost sm">只读体检</button>
+            <div id="healthResults" class="stack-sm mt-sm" role="status"></div>
+          </details>
           <details class="sub-box" id="relayPanel">
             <summary>接力检查与写入回执</summary>
+            <div id="relaySettings" class="stack-sm"></div>
             <p class="hint">生成片段不代表工具可见。没有可信轮次事件，无法判断本轮是否调用。下表仅用于本次人工核对，刷新清空。只在实际调用或跨窗读回后勾选已验证。CLI 自建样例不能证明桌面可读。</p>
             <div id="hostMatrix" class="stack-sm"></div>
-            <p class="hint">活动、列目录、读片段、交给模型、保存、分享分开授权。桌宠和 MCP 不代授。完整授权会读取首个候选至多 256 字符，请先在专用项目核对无敏感样例。开通后重启接手端核对 memory_relay，撤权后须重新检查。</p>
+            <p class="hint">开通后接手方可直接调用 memory_relay。手动授权与自动总开关独立，关闭单项目会立即阻止该项目的全部接力。</p>
             <label>项目根绝对路径<input id="relayPath" type="text" autocomplete="off"></label>
             <select id="relaySource" class="select-sm"></select>
             <button id="checkRelay" class="btn ghost sm">手动检查接力</button>
@@ -480,6 +503,12 @@
             <div id="platformGroups" class="stack-sm"></div>
             <article id="platformPreview" class="mem-detail"></article>
           </div>
+          <details class="sub-box">
+            <summary>全局 / 领域 / 项目规则瘦身</summary>
+            <p class="hint">比较已登记的全局共享规则与三层可分享的活跃约定。仅展示建议 Diff，不改动宿主文件或记忆。</p>
+            <button id="checkSlimming" class="btn ghost sm">分析规则</button>
+            <div id="slimmingResults" class="stack-sm mt-sm" role="status"></div>
+          </details>
           <details class="sub-box config-diff">
             <summary>跨平台规则一致性检查（只读 Diff）</summary>
             <div class="row wrap gap-xs mt-sm">
@@ -644,6 +673,7 @@
         </label>
       </div>
       <div id="qaPath" class="project-copy"></div>
+      <div id="qaArchiveHint" class="hint" role="status" hidden></div>
       <div class="form-grid" id="qaSlotRow">
         <label id="qaSlotLabel">固定槽位 / 任务代号（选填，决定/偏好/进度必填）
           <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">

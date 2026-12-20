@@ -54,9 +54,9 @@ def parser(json_errors=False):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     command("init", "初始化数据库")
-    p = command("updates", "检查正式发布、暂缓通知或预检本地升级")
+    p = command("updates", "管理每日稳定版检查、暂缓通知或只读预检 Git 和本地升级包")
     p.add_argument("action", choices=("status", "check", "enable", "disable", "defer", "preflight"))
-    p.add_argument("--version", help="用于预检或暂缓的正式版本，例如 v1.2.3")
+    p.add_argument("--version", help="用于预检或暂缓的正式版本。预检默认使用上次成功检查发现的新版")
     p.add_argument("--target", type=Path, help="待核验的已解压程序目录")
     p.add_argument("--confirm", action="store_true")
     p = command("migrate", "只读预检程序内旧资料。确认停写后才可迁出")
@@ -181,6 +181,14 @@ def parser(json_errors=False):
         return sub
 
     history = command("history", "本机近期会话授权及接力").add_subparsers(dest="operation", required=True)
+    subcommand(history, "probe", help="重新自检并缓存本机 codex.exe / agy.exe")
+    subcommand(history, "status", help="查看自动接力与各主目录的双向状态").add_argument("--scope")
+    p = subcommand(history, "configure", help="切换自动接力，指定项目时关闭可阻断该项目全部接力")
+    p.add_argument("--scope")
+    p.add_argument("--enabled", action=argparse.BooleanOptionalAction, required=True)
+    p = subcommand(history, "refresh", help="核验指定项目的主目录，样例最多 256 字符")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--force", action="store_true", help="确认重新核验已暂停的来源或跳过等待")
     for op in ("grant", "revoke", "relay"):
         p = subcommand(history, op)
         p.add_argument("--workspace-path", required=True)
@@ -195,13 +203,23 @@ def parser(json_errors=False):
             for key in ("scope", "conversation", "revision", "hint"):
                 p.add_argument("--" + key)
     steward = command("steward", "按变化整理记忆").add_subparsers(dest="operation", required=True)
-    for op in ("configure", "check", "apply", "disable"):
+    for op in ("configure", "check", "apply", "disable", "policy", "status", "patrol",
+               "accept", "ignore", "refine", "undo"):
         p = subcommand(steward, op)
         p.add_argument("--host", required=True)
         if op == "check":
             p.add_argument("--limit", type=int, default=20)
-        else:
+        elif op != "status":
             p.add_argument("--confirm", action="store_true")
+        if op in ("configure", "policy"):
+            settings = p.add_mutually_exclusive_group(required=op == "policy")
+            settings.add_argument("--policy", type=json.loads, help="巡检配置 JSON，支持 interval_hours 或旧版 interval_days")
+            settings.add_argument("--interval-hours", type=int, help="巡检间隔 1–168 小时，默认 120")
+            settings.add_argument("--interval-days", type=int, help="兼容旧版 3–7 天")
+        if op in ("accept", "ignore", "refine", "undo"):
+            p.add_argument("--entry-id", required=True)
+        if op == "accept":
+            p.add_argument("--proposal-rev", required=True)
         if op == "configure":
             p.add_argument("--scope", dest="scopes", action="append", required=True)
         if op == "apply":
@@ -334,7 +352,7 @@ def doctor(hub):
 
 def dispatch(command, root, *, isolated=False, **params):
     from .coordination import access, control
-    from .installation import check_start, preflight
+    from .installation import check_start, preflight, upgrade_installed
 
     paths = runtime(root, isolated=isolated)
     if command == "preflight":
@@ -347,6 +365,11 @@ def dispatch(command, root, *, isolated=False, **params):
         with access(paths, readonly=params["action"] in ("status", "preflight")):
             if params["action"] not in ("status", "preflight"):
                 check_start(paths)
+            elif params["action"] == "preflight" and params.get("version") is None:
+                report = run(paths)
+                if report["status"] != "available" or not report["release"]:
+                    raise HubError("INVALID_ARGUMENT", "请用 --version 指定目标版本，或先执行 updates check")
+                params["version"] = report["release"]["version"]
             return run(paths, **params)
     if command == "migrate":
         with access(paths, exclusive=params["apply"] or params["rollback"],
@@ -359,9 +382,10 @@ def dispatch(command, root, *, isolated=False, **params):
                 or command in ("sync", "merge_scope") and (params.get("check") or params.get("dry_run"))
                 or command == "conflicts" and params["action"] == "list"
                 or command == "mcp" and params.get("readonly")
+                or command == "history" and params["operation"] == "status"
                 or command == "catalog" and params["operation"] in ("sources", "search")
                 or command == "inbox" and params["operation"] in ("history", "scan")
-                or command == "steward" and params["operation"] == "check"
+                or command == "steward" and params["operation"] in ("check", "status")
                 or command == "prompts" and (params.get("readonly") or params.get("dry_run")
                                              or params.get("list_bundles")
                                              or params["operation"] in ("roots", "brief"))
@@ -372,18 +396,23 @@ def dispatch(command, root, *, isolated=False, **params):
                                            or params["operation"] == "schedule" and params.get("dry_run")
                                            or params["operation"] == "conflicts" and params.get("action") == "list"))
     # 首次启动先判定是否需要迁出，以免失败也产生协调文件。取得登记后须复查。
+    independent = command in ("catalog", "inbox", "prompts", "config", "launcher", "pet")
     if not readonly and not control(paths).exists():
-        check_start(paths, independent=command in ("catalog", "inbox", "prompts", "config", "launcher", "pet"))
+        check_start(paths, independent=independent, allow_upgrade=True)
     with access(paths, readonly=readonly):
+        # 只读规则治理不依赖主库，即使主库离线也能核对已授权的宿主。
+        if command == "prompts" and params["operation"] == "check" and readonly:
+            return _dispatch(command, paths, params)
+        if check_start(paths, independent=independent, allow_upgrade=not readonly) != "upgrade_required":
+            return _dispatch(command, paths, params)
+    # 先释放本进程共享登记，独占升级后重新登记整个宿主寿命。
+    upgrade_installed(paths)
+    with access(paths):
+        check_start(paths)
         return _dispatch(command, paths, params)
 
 
 def _dispatch(command, paths, params):
-    from .installation import check_start
-
-    # 只读规则治理不依赖主库，即使主库离线也能核对已授权的宿主。
-    if not (command == "prompts" and params["operation"] == "check" and params.get("readonly")):
-        check_start(paths, independent=command in ("catalog", "inbox", "prompts", "config", "launcher", "pet"))
     if command == "pet":
         from addons.pet.cli import handle_cli
         try:
@@ -398,6 +427,9 @@ def _dispatch(command, paths, params):
             from .history import History
             return getattr(History(hub), operation)(**params)
         from .steward import run
+        for key in ("interval_hours", "interval_days"):
+            if (value := params.pop(key, None)) is not None:
+                params["policy"] = {key: value}
         return run(hub, operation, **params)
     if command == "prompts":
         from . import portable, prompts

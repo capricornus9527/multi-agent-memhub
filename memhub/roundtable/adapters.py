@@ -273,9 +273,10 @@ class CodexCliAdapter(_CliAdapter):
     required = ("--sandbox", "--ephemeral", "--skip-git-repo-check", "--output-last-message", "--disable")
     _probes = {}
 
-    def __init__(self, root: Path, *, explicit_bin=None, timeout_s=None, readonly_mcps=None):
+    def __init__(self, root: Path, *, explicit_bin=None, timeout_s=None, readonly_mcps=None, models=None):
         super().__init__(root, explicit_bin=explicit_bin, timeout_s=timeout_s)
         self.readonly_mcps = _READONLY_MCPS if readonly_mcps is None else tuple(readonly_mcps)
+        self.models = models or {}
 
     def discover_binary(self, *, cancel_event=None, deadline=None):
         binary = self._find_binary()
@@ -297,6 +298,8 @@ class CodexCliAdapter(_CliAdapter):
     def _turn(self, binary, cwd, temp_dir, prompt, effort, cancel_event, deadline, scope, timeout_s):
         output = temp_dir / "reply.txt"
         overrides = _mcp_overrides(cwd, self.readonly_mcps if scope is not None else (), self.runtime)
+        if model := self.models.get(effort):
+            overrides.extend(("-c", "model=" + json.dumps(model)))
         args = [binary, "exec", "-C", str(cwd), "--skip-git-repo-check", "--sandbox", "read-only",
                 "--ephemeral", "--color", "never", "--disable", "plugins", "--disable", "apps", *overrides,
                 "-c", f'model_reasoning_effort="{_EFFORT[effort]}"', "-o", str(output), "-"]

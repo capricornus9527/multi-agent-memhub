@@ -13,11 +13,15 @@ else:
 # 运行白名单与源码附加项分开，后者永不自动进入运行包。
 SOURCE_ONLY = frozenset({
     ".gitignore", "desktop/README.md", "desktop/Window.cs", "desktop/Shortcuts.cs", "desktop/Setup.cs",
+    "desktop/Layout.cs", "desktop/Shim.cs", "desktop/McpShim.cs", "desktop/Updater.cs",
     "tools/source_inventory.py", "tools/build_desktop.py", "tools/release_check.py", "tools/audit_desktop.py",
     "tools/render_icon.ps1", "tools/probe_packaged_mcp.py", "tools/probe_desktop.ps1",
     "tools/probe_shortcuts.ps1", "tools/probe_release_link.ps1",
     "tests/__init__.py", "tests/common.py", "tests/test_mcp.py", "tests/test_release_check.py",
     "tests/test_brand_platforms.py", "tests/test_pet_release.py",
+    "tests/test_desktop_updater.py", "tests/test_updates.py", "tests/test_web_and_platforms.py",
+    "tests/test_interfaces.py", "tests/test_v5_migration.py", "tests/test_v11_quality_gates.py",
+    "tests/test_wave3_web.py", "tests/test_wave6_cockpit.py",
     "desktop/app.manifest", "desktop/DpiForm.cs", "tools/probe_dpi.ps1",
 })
 
