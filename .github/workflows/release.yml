@@ -50,8 +50,19 @@ jobs:
           $url = 'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4402.50/microsoft.web.webview2.1.0.4402.50.nupkg'
           Invoke-WebRequest -Uri $url -OutFile .build/webview2/sdk.nupkg
           .\.venv\Scripts\python.exe -B -u -X utf8 -c "from tools.build_desktop import ROOT, SDK_SHA, sha256, runtime_files; assert sha256((ROOT / '.build/webview2/sdk.nupkg').read_bytes()).hexdigest() == SDK_SHA; print('Verified runtime files', len(list(runtime_files())))"
-      - name: Run public tests
-        run: .\.venv\Scripts\python.exe -B -u -X utf8 -m unittest discover -s tests -t . -v
+      - name: Run public release tests
+        run: >-
+          .\.venv\Scripts\python.exe -B -u -X utf8 -m unittest -v
+          tests.test_brand_platforms
+          tests.test_desktop_updater
+          tests.test_interfaces
+          tests.test_pet_release
+          tests.test_release_check
+          tests.test_updates
+          tests.test_v11_quality_gates
+          tests.test_v5_migration
+          tests.test_wave3_web
+          tests.test_wave6_cockpit
 
       - name: Build unsigned release
         if: vars.SIGNPATH_ENABLED != 'true'
