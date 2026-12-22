@@ -1269,12 +1269,11 @@
             error.textContent = '已重新读取通道，请核对后建会';
           } catch (refreshError) {
             error.textContent = '无法确认当前通道，请重新选择通道';
-            mode.disabled = false;
-            return;
           }
+        } finally {
+          mode.disabled = start.disabled = false;
         }
         syncMode();
-        mode.disabled = start.disabled = false;
       };
       people.append(group('rt-mode', field('ChatGPT 通道', mode), el('small', '', '切换后仅影响新会议')), warning);
     }

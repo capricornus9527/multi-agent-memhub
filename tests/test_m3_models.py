@@ -20,6 +20,61 @@ class Runner:
 
 
 class ModelGroups(HubCase):
+    def test_workbuddy_draft_survives_missing_cli_but_cannot_be_enabled(self):
+        with patch("memhub.steward._external", return_value=True), patch(
+                "memhub.roundtable.adapters.WorkBuddyCliAdapter.discover_binary", return_value=None):
+            steward.configure_groups(self.hub, models={"L2": dict(
+                platform="workbuddy", enabled=False, app_data_dir="antigravity")})
+            with self.assertRaisesRegex(HubError, "WorkBuddy.*CLI"):
+                steward.configure_groups(self.hub, models={"L2": dict(enabled=True)})
+            route = steward.groups(self.hub)["models"]["L2"]
+            self.assertFalse(route["enabled"])
+            self.assertIsNone(route.get("app_data_dir"))
+
+    def test_workbuddy_checks_help_before_enable_and_can_reprobe_draft(self):
+        from memhub.roundtable.adapters import WorkBuddyCliAdapter
+        binary = self.root / "fake.exe"
+        binary.touch()
+        adapter = "memhub.roundtable.adapters"
+        with patch("memhub.steward._external", return_value=True), \
+                patch.dict(os.environ, WORKBUDDY_HOME=str(self.root), WORKBUDDY_CLI_BIN=str(binary)), \
+                patch(adapter + "._execute", return_value=(0, "--print --output-format", "")) as run:
+            steward.configure_groups(self.hub, models={"L3": dict(platform="workbuddy", enabled=False)})
+            report = steward.probe_model(self.hub, "L3")
+            self.assertEqual(report["execution_state"], "disabled")
+            self.assertIn("--no-session-persistence", report["execution_reason"])
+            with self.assertRaisesRegex(HubError, "--strict-mcp-config"):
+                steward.configure_groups(self.hub, models={"L3": dict(enabled=True)})
+            self.assertEqual(run.call_args.args[0], [str(binary), "--help"])
+            run.return_value = (0, " ".join(WorkBuddyCliAdapter.required), "")
+            self.assertEqual(steward.probe_model(self.hub, "L3", refresh=True)["execution_state"], "ok")
+            self.assertTrue(steward.configure_groups(self.hub, models={"L3": dict(enabled=True)})["models"]["L3"]["enabled"])
+
+    def test_verified_models_follow_current_account(self):
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=True, model="old-model",
+                                                             source_identity="old-account")})
+        steward._call(self.hub, "L2", "test", lambda _: "done", executor=Runner(remaining=90))
+        self.assertEqual(model_catalog.discover(self.hub, "codex")["verified"], ["old-model"])
+        steward.configure_groups(self.hub, models={"L2": dict(source_identity="new-account")})
+        self.assertEqual(model_catalog.discover(self.hub, "codex")["verified"], [])
+
+    def test_model_discovery_and_quota_keep_redacted_business_reason(self):
+        error = HubError("CLI_REVERIFY_REQUIRED", "CLI 已更新，请重新核验 token=synthetic-private")
+        with patch("memhub.model_catalog._live", side_effect=error) as live, \
+                patch("memhub.model_catalog.test_host", return_value=None), \
+                patch.object(type(self.hub.runtime), "isolated", False):
+            result = model_catalog.discover(self.hub, "codex", refresh=True)
+        live.assert_called_once_with(self.hub, refresh=True)
+        self.assertEqual(result["error_details"][0]["code"], "CLI_REVERIFY_REQUIRED")
+        self.assertIn("请重新核验", result["errors"][0])
+        self.assertNotIn("synthetic-private", result["errors"][0])
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=True)})
+        with patch.object(Runner, "health", side_effect=error), self.assertRaises(HubError):
+            steward._call(self.hub, "L2", "test", lambda _: "sent", executor=Runner())
+        reason = steward.groups(self.hub)["models"]["L2"]["reason"]
+        self.assertIn("额度查询失败：CLI 已更新", reason)
+        self.assertNotIn("synthetic-private", reason)
+
     def test_dsh_execution_only_verifies_default_model(self):
         route = {"L2": dict(enabled=True, platform="dsh", model="not-sent")}
         with self.assertRaisesRegex(HubError, "默认"):
@@ -43,7 +98,7 @@ class ModelGroups(HubCase):
                     route = dict(platform=platform, model="", app_data_dir="")
                     runner = steward._executor(self.hub, route)
                     self.assertIsNone(runner.idle_minutes())
-                    with patch.object(runner.adapter, "discover_binary", return_value="fake"):
+                    with patch.object(runner.adapter, "check_execution"):
                         state = steward._health(self.hub, route, runner, steward._DEFAULTS, False)
                     self.assertEqual(state[:2], ("quota_unexposed", "cooldown"))
                     bad_file = project / "bad.jsonl" if platform == "workbuddy" else self.root / "bad.json"
@@ -128,7 +183,7 @@ class ModelGroups(HubCase):
         reply = '{"keywords":["数据结构","模型回顾","预训练"]}'
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", return_value=self.root), \
-                patch("memhub.roundtable.adapters.DshCliAdapter.discover_binary", return_value="mock"), \
+                patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"), \
                 patch("memhub.roundtable.adapters.DshCliAdapter.run_turn") as send:
             send.return_value.raw_text = reply
             self.assertTrue(steward.is_idle(self.hub))
@@ -152,7 +207,7 @@ class ModelGroups(HubCase):
                 patch("memhub.model_catalog._default_path", return_value=projects), \
                 patch("memhub.model_catalog.test_host", return_value=None), \
                 patch.object(type(self.hub.runtime), "isolated", False), \
-                patch("memhub.roundtable.adapters.WorkBuddyCliAdapter.discover_binary", return_value="fake"), \
+                patch("memhub.roundtable.adapters.WorkBuddyCliAdapter.check_execution"), \
                 patch("memhub.steward.time.time", return_value=clock):
             steward.configure_groups(self.hub, models={"L2": dict(enabled=True, platform="workbuddy", model="model-a")})
             self.assertTrue(steward.is_idle(self.hub))
@@ -170,7 +225,7 @@ class ModelGroups(HubCase):
         clock = 1800000000
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", return_value=self.root), \
-                patch("memhub.roundtable.adapters.DshCliAdapter.discover_binary", return_value="fake"), \
+                patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"), \
                 patch("memhub.steward.time.time", return_value=clock):
             steward.configure_groups(self.hub, models={"L2": dict(enabled=True, platform="dsh")})
             os.utime(cache, (clock - 60, clock - 60))
@@ -179,7 +234,7 @@ class ModelGroups(HubCase):
             self.assertTrue(steward.is_idle(self.hub))
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", side_effect=PermissionError), \
-                patch("memhub.roundtable.adapters.DshCliAdapter.discover_binary", return_value="fake"):
+                patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"):
             self.assertFalse(steward.is_idle(self.hub))
             self.assertEqual(steward.probe_model(self.hub, "L2")["quota_state"], "quota_unexposed")
 

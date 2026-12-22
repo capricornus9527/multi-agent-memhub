@@ -1,8 +1,8 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 正式版 v1.2.0](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.2.0) · [版本说明](docs/V1-NOTES.md) · [开发历史](HISTORY.md)
+[下载 Windows x64 正式版 v1.2.2](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.2.2) · [版本变更](HISTORY.md) · [v1.2.1 发布说明](docs/V1-NOTES.md)
 
-本版未签名。下载后请核对发布页 SHA256。**v1.1.0 用户可直接应用内一键升级至 v1.2.0**（主库冻结 Schema v5，新增对话档案与遗忘墓碑独立存于副库，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
+本版未签名。下载后请核对发布页 SHA256。**v1.1.0 用户可直接应用内一键升级至 v1.2.2**（主库冻结 Schema v5，新增对话档案与遗忘墓碑独立存于副库，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
 
 - **Windows x64 桌面版**双击 `MemoBridge-Setup.exe` 安装（支持全新安装与旧版升级，默认提供立即启动与桌面快捷方式）。也可完整解压 `MemoBridge-portable.zip` 后双击 `MemoBridge.exe`。两者均附带预编译 Python 环境，独立窗口需要微软 WebView2 Runtime。无需在浏览器打开。
 - **应用内自动更新与稳定入口**默认开启静默版本检查（24 小时节拍，可随时关闭），发现新版自动弹窗提醒（支持 7 天后再提醒一次，随后转为侧栏安静入口），弹窗内即可一键更新并重启，失败自动回退；双稳定入口 `MemoBridge.exe` 与 `MemoBridgeMcp.exe` 让后续升级无需再改各 AI 客户端的 MCP 配置。

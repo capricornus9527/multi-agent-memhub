@@ -82,6 +82,7 @@
         </div>
       </header>
 
+      <small id="oldVersionNotice" class="hint" role="status" hidden></small>
       <section id="page-projects" class="page stack">
         <div id="upgradeWelcome" class="banner" role="status" hidden></div>
         <div id="projectNotices" class="banner" role="status" hidden></div>
@@ -125,13 +126,13 @@
             <button id="archiveImport" class="btn sm">导入 ChatGPT 导出包</button>
           </details>
           <div id="archiveResults" class="stack-sm" aria-live="polite"></div>
+          <div><button id="archiveMore" class="btn ghost sm" type="button" hidden>加载更多</button></div>
         </article>
         <!-- 全部条目：直观备忘录浏览 + 页内直改 -->
         <article id="personalEntries" class="plate stack" role="tabpanel" aria-labelledby="personalEntriesTab" hidden>
           <div class="row wrap between">
             <div>
               <h2>全部条目</h2>
-              <div id="profileCards" hidden></div>
             </div>
             <div class="row wrap gap-xs">
               <button id="copyCalibratePrompt" class="btn ghost sm">复制记忆校准口令</button>
@@ -167,6 +168,7 @@
 
           <div class="row wrap between">
             <div id="memCount" class="hint"></div>
+            <button id="memMore" class="btn ghost sm" type="button" hidden>加载更多</button>
           </div>
 
           <div id="memSplit" class="split">
@@ -187,34 +189,46 @@
       </section>
 
       <section id="page-steward" class="page stack" hidden>
-        <article class="plate stack"><h2>内置自动记忆</h2><div id="builtinCards" class="v3-grid"></div></article>
-        <article class="plate stack"><h2>模型设置</h2><div id="modelCards" class="v3-grid"></div></article>
-        <article class="plate stack"><div class="row between wrap"><h2>自定义任务</h2><button id="newPatrolPrompt" class="btn ghost sm">复制新建任务提示词</button></div><div id="patrolCards" class="stack-sm"></div></article>
-        <article class="plate stack">
-          <h2>待确认</h2>
-          <div id="ruleProposals" class="stack-sm"></div>
-          <div id="stewardCards" class="stack"></div>
-          <h2>近期整理</h2>
-          <div id="ruleJournal" class="stack-sm"></div>
-          <div id="stewardRecent" class="stack"></div>
-        </article>
-        <details class="card stack" id="stewardPanel">
-          <summary>原有巡检设置</summary>
-          <p class="hint" id="stewardNote">仅在本机管理台空闲或手动巡检时运行。每次最多处理 20 条变化。</p>
-          <small class="hint">默认 5 天省额度，有免费额度可缩短至 1 小时。</small>
-          <div id="stewardSettings" class="stack"></div>
-        </details>
-
-
+        <p id="stewardError" class="steward-error" role="alert" hidden></p>
+        <fieldset id="stewardControls" class="stack">
+          <article class="plate stack" id="stewardPanel">
+            <h2>巡检范围与频率</h2>
+            <p class="hint" id="stewardNote" aria-live="polite">每次最多处理 20 条变化。</p>
+            <div id="stewardSettings" class="stack"></div>
+          </article>
+          <article class="plate stack"><h2>内置自动记忆</h2><div id="builtinCards" class="v3-grid"></div></article>
+          <article class="plate stack"><h2>模型执行平台与预算</h2><p class="hint">启用后，可在对应级别的任务中向所选平台发送可分享内容。</p><div id="modelCards" class="v3-grid"></div></article>
+          <article class="plate stack"><div class="row between wrap"><h2>自定义任务</h2><button id="newPatrolPrompt" class="btn ghost sm">复制新建任务提示词</button></div><div id="patrolCards" class="stack-sm"></div></article>
+          <article class="plate stack">
+            <h2>待确认</h2>
+            <div id="ruleProposals" class="stack-sm"></div>
+            <div id="stewardCards" class="stack"></div>
+            <h2>近期整理</h2>
+            <div id="ruleJournal" class="stack-sm"></div>
+            <div id="stewardRecent" class="stack"></div>
+          </article>
+        </fieldset>
       </section>
       <section id="page-platforms" class="page stack" hidden>
-        <article class="plate stack"><h2>四端接入</h2><div id="platformCards" class="v3-grid"></div></article>
-        <article class="plate stack"><h2>MCP 矩阵</h2><div id="mcpMatrix" class="table-scroll" tabindex="0" aria-label="MCP 矩阵"></div></article>
-        <article class="plate stack"><h2>接入新平台</h2>
+        <article class="plate stack">
+          <div class="row wrap between">
+            <h2>已知平台</h2>
+            <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+          </div>
+          <p class="hint">登记目录后可核对本机 MCP 配置。历史访问和自动规则同步需要另行授权。</p>
+          <div id="platformRefreshStatus" role="status"></div>
+          <div id="platformCards" class="platform-grid"></div>
+        </article>
+        <article class="plate stack"><h2>MCP 服务矩阵</h2>
+          <div id="mcpMatrix" class="table-scroll" tabindex="0" aria-label="MCP 服务矩阵"></div>
+          <div id="mcpMatrixResult" class="stack-sm" aria-live="polite"></div>
+        </article>
+        <article class="plate stack"><h2>迁移平台配置</h2>
           <form id="migrationForm" class="row wrap gap-xs"><label>来源<select id="migrationSource"></select></label><label>目标<select id="migrationTarget"></select></label><button class="btn sm" type="submit">扫描并预览</button></form>
           <div id="migrationResult" class="stack-sm" aria-live="polite"></div>
         </article>
-        <article id="stab-platforms" class="card stack">
+        <details class="plate stack platform-advanced">
+          <summary>高级诊断与规则运维</summary>
           <details class="sub-box">
             <summary>宿主能力与接入健康矩阵</summary>
             <p class="hint">仅读取已登记的宿主配置与本机授权状态。配置可用性仍需在宿主内验证，不会启动助手或读取对话。</p>
@@ -224,7 +238,7 @@
           <details class="sub-box" id="relayPanel">
             <summary>接力检查与写入回执</summary>
             <div id="relaySettings" class="stack-sm"></div>
-            <p class="hint">生成片段不代表工具可见。没有可信轮次事件，无法判断本轮是否调用。下表仅用于本次人工核对，刷新清空。只在实际调用或跨窗读回后勾选已验证。CLI 自建样例不能证明桌面可读。</p>
+            <p class="hint">请在宿主中调用忆桥工具，再记录实际通过的项目。下表用于本次人工核对。</p>
             <div id="hostMatrix" class="stack-sm"></div>
             <p class="hint">开通后接手方可直接调用 memory_relay。手动授权与自动总开关独立，关闭单项目会立即阻止该项目的全部接力。</p>
             <label>项目根绝对路径<input id="relayPath" type="text" autocomplete="off"></label>
@@ -237,20 +251,7 @@
             <p id="receiptResult" role="status"></p>
           </details>
           <button id="reviewDraft" class="btn ghost sm">核对私有草稿</button>
-          <div class="row wrap between">
-            <div>
-              <h2>接入更多 AI 工具</h2>
-              <p class="hint">一键复制配置片段和协作规则，让支持 MCP 的工具共用这份本机记忆</p>
-            </div>
-            <div class="row wrap gap-xs">
-              <button id="copyMigrationGuide" class="btn ghost sm">🚀 复制跨平台习惯迁移向导</button>
-              <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
-            </div>
-          </div>
-          <div class="split">
-            <div id="platformGroups" class="stack-sm"></div>
-            <article id="platformPreview" class="mem-detail"></article>
-          </div>
+          <button id="copyMigrationGuide" class="btn ghost sm">复制跨平台习惯迁移向导</button>
           <details class="sub-box">
             <summary>全局 / 领域 / 项目规则瘦身</summary>
             <p class="hint">比较已登记的全局共享规则与三层可分享的活跃约定。仅展示建议 Diff，不改动宿主文件或记忆。</p>
@@ -265,7 +266,7 @@
             </div>
             <div id="configDiffResult" class="stack-sm" aria-live="polite"></div>
           </details>
-        </article>
+        </details>
 
         <!-- 设置 2：换电脑云盘同步 -->
       </section>
@@ -278,7 +279,6 @@
       </section>
       <!-- ================= 1. 首页：发给 AI（总控驾驶舱） ================= -->
       <section id="page-command" class="page stack" hidden>
-        <small id="oldVersionNotice" class="hint" role="status" hidden></small>
         <!-- 动态建议横幅（空库冷启动 / 日常时间感知建议） -->
         <div id="dynamicBanner" class="banner" hidden></div>
 
@@ -418,7 +418,7 @@
         <article class="card stack">
           <div class="row wrap between">
             <div>
-              <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷派活口令（点一下复制发给 AI）</h2>
+              <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷口令</h2>
               <p class="hint">已接入的 AI 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
             </div>
             <div class="row wrap gap-xs">

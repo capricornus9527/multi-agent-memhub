@@ -11,7 +11,7 @@ from .archive import TombstoneFilter, _hash, _time
 from .config import data_path
 from .coordination import read_state, save_state
 from .db import file_lock
-from .models import HubError, compact, invalid, now
+from .models import HubError, compact, diagnostic_error, invalid, normalize_runtime_errors, now
 from .search import _tokens
 
 
@@ -108,13 +108,25 @@ class Dreaming:
             AND NOT EXISTS(SELECT 1 FROM tombstones
             WHERE target_key IN (c.cid,c.content_hash) OR fingerprint=c.content_hash)""", args
 
+    def progress(self):
+        return normalize_runtime_errors(read_state(self.path) or dict(paused=False))
+
     def _state(self, **updates):
+        from .steward import _group_path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(self.path.with_suffix(".lock")):
             data = read_state(self.path) or dict(paused=False, cursor=None)
             data.update(updates)
+            model_revision = (read_state(_group_path(self.hub)) or {}).get("model_revision")
+            if data.get("error_revision") != model_revision or not data.get("current_error"):
+                data.update(error=None, current_error=None)
+            data = normalize_runtime_errors(data)
             save_state(self.path, data)
             return data
+
+    def invalidate_error(self):
+        if self.path.exists():
+            self._state()
 
     def pause(self):
         return self._state(paused=True)
@@ -136,30 +148,53 @@ class Dreaming:
         """每个空闲节拍至多处理 limit 个会话。游标以已提交指纹重新校准。"""
         if type(limit) is not int or limit < 1:
             invalid("批量上限必须是正整数")
-        with self.archive._write() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS dream_progress(
-                cid TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE, revision TEXT)""")
-            db.execute("""CREATE TABLE IF NOT EXISTS dream_extract(
-                cid TEXT REFERENCES conversations ON DELETE CASCADE, seq INTEGER,
-                content_hash TEXT, fingerprints TEXT, raw_extract TEXT, PRIMARY KEY(cid,seq))""")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(self.path.with_name("dreaming.lock")):
-            pending, _ = self._queue()
-            for row in pending[:limit]:
-                if (read_state(self.path) or {}).get("paused") or not idle():
-                    break
-                try:
-                    if self._stage_one(row, idle):
-                        self._stage_two(row)
-                except Exception as exc:
-                    if (isinstance(exc, HubError) and
-                            (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
-                             or getattr(exc, "runtime_state", None) in ("paused_quota", "cooldown"))):
+            from .steward import _settings
+            _, routes, _, saved = _settings(self.hub)
+            revision = saved.get("model_revision")
+            stage = "queue"
+            state, completed = None, set()
+            try:
+                with self.archive._write() as db:
+                    db.execute("""CREATE TABLE IF NOT EXISTS dream_progress(
+                        cid TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE, revision TEXT)""")
+                    db.execute("""CREATE TABLE IF NOT EXISTS dream_extract(
+                        cid TEXT REFERENCES conversations ON DELETE CASCADE, seq INTEGER,
+                        content_hash TEXT, fingerprints TEXT, raw_extract TEXT, PRIMARY KEY(cid,seq))""")
+                pending, state = self._queue()
+                if not pending and not state["paused"]:
+                    return self._state(last_success=now())
+                for row in pending[:limit]:
+                    if (read_state(self.path) or {}).get("paused") or not idle():
                         break
-                    self._state(error=type(exc).__name__)
-                    raise
-                self._state(error=None)
-            return self._queue()[1]
+                    stage = "extract"
+                    try:
+                        if not self._stage_one(row, idle):
+                            continue
+                        stage = "integrate"
+                        if self._stage_two(row):
+                            completed.add(row["cid"])
+                            self._state(error=None, current_error=None, last_success=now())
+                    except HubError as exc:
+                        if (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
+                                or getattr(exc, "runtime_state", None) in ("paused_quota", "cooldown")):
+                            break
+                        raise
+                stage = "queue"
+                return self._queue()[1]
+            except Exception as exc:
+                level = getattr(exc, "model_level", "L2")
+                error = dict(diagnostic_error(exc), platform=routes[level]["platform"], level=level,
+                             stage="review" if level == "L3" else stage)
+                progress = {}
+                if state is not None:
+                    progress.update(pending=state["pending"] - len(completed),
+                                    covered=state["covered"] + len(completed),
+                                    cursor=next((r["cid"] for r in pending if r["cid"] not in completed), None))
+                self._state(error=error["message"], current_error=error, last_error=error,
+                            error_revision=revision, **progress)
+                raise
 
     def _valid(self, db, row):
         where, args = self._eligible()
@@ -261,6 +296,7 @@ class Dreaming:
                                        (cid, item["slot"], kind, text, item["event_time"], item["action"], aid))
             db.execute("INSERT OR REPLACE INTO archive_meta VALUES('last_aid',?)", (str(next_id-1),))
             db.execute("INSERT OR REPLACE INTO dream_progress VALUES(?,?)", (cid, row["content_hash"]))
+        return True
 
     def _merged(self, scope):
         if not self.archive.path.exists():

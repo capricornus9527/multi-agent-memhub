@@ -20,9 +20,11 @@ def cockpit_script(scenario):
     """执行实际控件事件，仅提供所需的浏览器节点，省略页面启动请求。"""
     return run_dialog_script("""
         function node() {
-          return {children: [], value: '', dataset: {}, setAttribute() {}, removeAttribute() {},
+          return {children: [], value: '', dataset: {}, setAttribute() {}, removeAttribute() {}, addEventListener() {},
             scrollIntoView() {}, showModal() { this.open = true; }, close() { this.open = false; },
-            appendChild(child) { this.children.push(child); },
+            appendChild(child) { this.children.push(child); return child; },
+            contains(target) { return this === target || this.children.some(child => child.contains(target)); },
+            matches(selector) { return selector.split(', ').includes(this.tag); },
             querySelector(tag) {
               for (const child of this.children) {
                 const found = child.tag === tag || '.' + child.className === tag ? child : child.querySelector(tag);
@@ -33,13 +35,16 @@ def cockpit_script(scenario):
             replaceChildren() { this.children = Array.from(arguments); }};
         }
         function nodeText(n) { return (n.textContent || '') + n.children.map(nodeText).join(''); }
-        const nodes = {}, window = {}, document = {
+        const nodes = {}, windowEvents = {}, documentEvents = {}, intervals = new Map();
+        const window = {addEventListener(name, action) { windowEvents[name] = action; }}, document = {
           documentElement: node(), querySelectorAll() { return []; },
+          addEventListener(name, action) { documentEvents[name] = action; },
           createElement(tag) { return Object.assign(node(), {tag:tag}); },
           createTextNode(text) { return Object.assign(node(), {textContent:text}); },
           createElementNS: node,
           getElementById(id) { return nodes[id] || (nodes[id] = node()); }
         };
+        function setInterval(action, delay) { intervals.set(delay, action); }
     """ + APP.read_text(encoding="utf-8").rsplit("refreshAll();", 1)[0] + scenario)
 
 
@@ -130,14 +135,89 @@ class Wave6CockpitTests(WebCase):
             state.overview = {memories:0};
             renderDynamicBanner();
             const result = {welcome:nodeText($('dynamicBanner'))};
-            state.platformsList = [{id:'a', name:'A', builtin:true, format:'cli', previews:{cli:'example'}}];
-            state.selectedPlatformId = 'a';
-            renderPlatformDetail();
-            result.card = nodeText($('platformPreview'));
+            result.card = nodeText(renderPlatformCard({id:'a', name:'A', builtin_host:true,
+              format:'cli', previews:{cli:'example'}, root:null, root_status:'not_found', candidates:[],
+              health:{status:'unregistered'}, cli:{status:'unchecked'}}));
         """)
         self.assertIn("接入两位助手", result["welcome"])
         self.assertIn("选择稳定版提醒", result["welcome"])
-        self.assertIn("邻项目应无命中", result["card"])
+        self.assertIn("在宿主中调用忆桥工具验证连接", result["card"])
+
+    def test_platform_refresh_preserves_inputs_and_matrix_reports_locally(self):
+        result = cockpit_script("""
+            const result = {calls:[]};
+            const matrix = {platforms:['codex', 'antigravity'], rows:[
+              {server:'sample', states:{codex:'enabled', antigravity:'disabled'}}]};
+            const second = {platforms:{}, matrix};
+            let finish, fail = false;
+            state.page = 'platforms';
+            api = async (path, body) => {
+              result.calls.push(path);
+              if (path === '/api/platforms/overview') {
+                if (!finish) return new Promise(resolve => { finish = resolve; });
+                return second;
+              }
+              if (fail) throw new Error('配置已被编辑');
+              return {status:'applied'};
+            };
+            confirmAction = (title, message, submit) => submit();
+            (async () => {
+              const first = refreshPlatforms(), quiet = refreshPlatforms({quiet:true});
+              result.coalesced = first === quiet;
+              finish(second);
+              await first;
+              const box = $('mcpMatrix');
+              const input = box.querySelector('input');
+              input.checked = true;
+              input.onchange();
+              document.activeElement = input;
+              matrix.rows[0].different = true;
+              await refreshPlatforms();
+              result.keptFocus = box.querySelector('input') === input;
+              document.activeElement = null;
+              renderPlatformOverview();
+              result.keptSelection = box.querySelector('input').checked;
+              $('migrationResult').textContent = '迁移预览';
+              await box.querySelector('button').onclick();
+              result.toggle = nodeText($('mcpMatrixResult'));
+              fail = true;
+              await box.children[1].querySelector('button').onclick();
+              result.sync = nodeText($('mcpMatrixResult'));
+              result.migration = nodeText($('migrationResult'));
+            })();
+        """)
+        self.assertTrue(result["coalesced"] and result["keptFocus"] and result["keptSelection"])
+        self.assertEqual((result["toggle"], result["sync"], result["migration"]),
+                         ("已写入", "配置已被编辑", "迁移预览"))
+        self.assertEqual(result["calls"].count("/api/platforms/matrix"), 2)
+
+    def test_platform_periodic_and_focus_refresh_only_when_visible(self):
+        result = cockpit_script("""
+            const result = {calls:[]};
+            let timer;
+            function setTimeout(action, delay) { timer = action; result.delay = delay; return 1; }
+            function clearTimeout() { timer = null; }
+            refreshPlatforms = options => { result.calls.push(options); };
+            const periodic = intervals.get(45000);
+            state.page = 'projects';
+            periodic();
+            state.page = 'platforms';
+            document.hidden = true;
+            periodic();
+            windowEvents.focus();
+            timer();
+            document.hidden = false;
+            windowEvents.focus();
+            windowEvents.focus();
+            result.beforeTimer = result.calls.length;
+            timer();
+            periodic();
+            documentEvents.visibilitychange();
+            timer();
+        """)
+        self.assertEqual(result["beforeTimer"], 0)
+        self.assertEqual(result["delay"], 350)
+        self.assertEqual(result["calls"], [{"quiet": True}] * 3)
 
     def test_copy_waits_for_server_and_ignores_previous_scope(self):
         result = cockpit_script("""

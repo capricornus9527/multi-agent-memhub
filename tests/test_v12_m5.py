@@ -20,6 +20,210 @@ class V12WebTests(WebCase):
     def post(self, endpoint, action, **fields):
         return self.api(endpoint, dict(action=action, confirm=True, **fields))
 
+    def test_backup_secret_survives_confirmation_and_failure(self):
+        result = cockpit_script("""
+          const result = {requests:[]};
+          const form = $('backupForm'), secret = {value:'isolated test phrase'};
+          form.elements = {cloud_dir:{value:''}, secret, target_root:{value:' '}, expected_clock:{value:''}};
+          let confirmation, fail = true;
+          confirmAction = (_title, _detail, callback) => { confirmation = callback; };
+          loadBackupStatus = async () => {};
+          api = async (_path, body) => {
+            result.requests.push(body);
+            if (fail) throw new Error('offline');
+            return {ok:true};
+          };
+          const submit = () => form.onsubmit({preventDefault(){}, currentTarget:form, submitter:{value:'restore'}});
+          (async () => {
+            submit();
+            result.blank = [Boolean(confirmation), secret.value, nodeText($('backupResult'))];
+            form.elements.target_root.value = 'restore';
+            submit();
+            result.confirm = secret.value;
+            try { await confirmation(); } catch (error) {}
+            result.failed = secret.value;
+            fail = false;
+            await confirmation();
+            result.saved = secret.value;
+          })();
+        """)
+        self.assertFalse(result["blank"][0])
+        self.assertIn("目录", result["blank"][2])
+        self.assertEqual([result["blank"][1], result["confirm"], result["failed"]], ["isolated test phrase"] * 3)
+        self.assertEqual(result["saved"], "")
+        self.assertEqual([item["secret"] for item in result["requests"]], ["isolated test phrase"] * 2)
+
+    def test_markdown_resolution_blocks_double_submit_and_displays_error(self):
+        result = cockpit_script("""
+          const result = {};
+          let reject, calls = 0;
+          api = async (path, body) => {
+            if (body) {
+              calls++;
+              return new Promise((_resolve, fail) => { reject = fail; });
+            }
+            return {items:[{id:4, memory:{scope:'global'}, current:{title:'record', vid:1}, can_use_file:true}]};
+          };
+          (async () => {
+            await loadMdConflicts();
+            const card = $('mdConflicts').children[0], buttons = card.querySelector('.row wrap gap-xs').children;
+            const request = buttons[0].onclick();
+            result.busy = buttons.every(button => button.disabled);
+            if (result.busy) await buttons[1].onclick();
+            reject(new Error('stale version'));
+            try { await request; } catch (error) {}
+            result.calls = calls;
+            result.ready = buttons.every(button => !button.disabled);
+            result.error = nodeText(card);
+          })();
+        """)
+        self.assertTrue(result["busy"])
+        self.assertEqual(result["calls"], 1)
+        self.assertTrue(result["ready"])
+        self.assertIn("stale version", result["error"])
+
+    def test_prompt_description_round_trips_through_editor_and_preferences(self):
+        self.start()
+        path, slot = "/api/ui-prefs", "prompt.u_test"
+        before = self.api(path)
+        saved = self.api(path, dict(revision=before["revision"], field="prompt_descriptions",
+                                    id=slot, expected=None, value="用于保存一句话说明"))
+        self.assertEqual(self.api(path)["prompt_descriptions"], {slot: "用于保存一句话说明"})
+        self.api(path, dict(revision=before["revision"], field="prompt_descriptions",
+                            id=slot, expected=None, value="旧窗口"), status=409)
+        result = cockpit_script("""
+          const result = {writes:[]};
+          state.uiPrefs = Object.assign(state.uiPrefs, %s);
+          state.globalItems = [{slot:'prompt.u_test', mid:'test', title:'口令', actor:'human',
+            body:'正文', tags:['快捷口令','常用']}];
+          api = async (path, body) => {
+            result.writes.push([path, body]);
+            return Object.assign({}, state.uiPrefs, {prompt_descriptions:{[body.id]:body.value}});
+          };
+          refreshAll = async () => {};
+          (async () => {
+            openPromptEditor(getEffectivePrompts().find(p => p.id === 'u_test'));
+            result.before = $('pfDesc').value;
+            $('pfDesc').value = '再次修改的说明';
+            await $('promptForm').onsubmit({preventDefault() {}});
+            openPromptEditor(getEffectivePrompts().find(p => p.id === 'u_test'));
+            result.after = $('pfDesc').value;
+          })();
+        """ % json.dumps(saved, ensure_ascii=False))
+        self.assertEqual(result["before"], "用于保存一句话说明")
+        self.assertEqual(result["after"], "再次修改的说明")
+        (path, body), = result["writes"]
+        self.assertEqual(path, "/api/ui-prefs")
+        self.assertEqual((body["id"], body["value"]), (slot, "再次修改的说明"))
+
+    def test_title_history_reuses_panel_and_keeps_open_archive_row(self):
+        result = cockpit_script("""
+          const result = {actions:[]};
+          let locked = false, title = '巡查后的标题', confirmation;
+          confirmAction = (_label, _message, callback) => { confirmation = callback; };
+          const info = {cid:'chat', platform:'codex', title, updated_at:'2026-12-22'};
+          v3Query = async (_path, params) => params.action === 'chapter'
+            ? {conversation:{title}, chapters:[]}
+            : {title, locked, items:[{previous:'原题', title, action:title === '原题' ? 'undo' : 'rename'}]};
+          v3Post = async (_path, action) => {
+            result.actions.push(action);
+            if (action === 'title_lock') locked = true;
+            if (action === 'title_undo') title = '原题';
+          };
+          (async () => {
+            const box = $('archiveResults');
+            renderArchiveList(box, [info], true);
+            const row = box.children[0], content = row.children[1];
+            row.open = true;
+            await row.ontoggle();
+            const controls = content.querySelector('.row wrap gap-xs');
+            const toggle = controls.children.find(button => nodeText(button) === '标题记录');
+            const history = content.children[content.children.length - 1];
+            await toggle.onclick();
+            toggle.onclick();
+            await toggle.onclick();
+            result.panels = content.children.filter(child => child.className === 'stack-sm').length;
+            history.querySelector('button').onclick();
+            await confirmation();
+            result.locked = nodeText(history);
+            history.children[3].onclick();
+            await confirmation();
+            result.expanded = row.open && !history.hidden && box.children[0] === row;
+            result.title = nodeText(row.children[0]);
+          })().catch(err => { result.scriptError = err.message; });
+        """)
+        self.assertNotIn("scriptError", result)
+        self.assertEqual(result["panels"], 1)
+        self.assertEqual(result["actions"], ["title_lock", "title_undo"])
+        self.assertIn("解锁标题", result["locked"])
+        self.assertTrue(result["expanded"])
+        self.assertIn("原题", result["title"])
+
+    def test_project_drill_shows_redline_and_waits_for_rules(self):
+        result = cockpit_script("""
+          const result = {};
+          v3Query = async (path, options) => ({items: path === '/api/projects/rules' && options.scope === 'file'
+            ? [{status:'ok', workspace:'E:/project', text:'本地规则'}]
+            : path === '/api/memories' && options.scope === 'restricted'
+              ? [{title:'限制', body:'项目红线', constraint_level:'redline'}] : []});
+          (async () => {
+            for (const scope of ['file', 'restricted', 'empty']) {
+              await openProjectDrill({scope});
+              result[scope] = nodeText($('projectDrillBody'));
+            }
+          })();
+        """)
+        self.assertIn("本地规则", result["file"])
+        self.assertIn("项目红线", result["restricted"])
+        for key in ("file", "restricted"):
+            self.assertNotIn("暂无项目规则与置顶共识", result[key])
+        self.assertIn("暂无项目规则与置顶共识", result["empty"])
+
+    def test_navigation_loads_only_the_open_page_and_shows_version_notice(self):
+        result = cockpit_script("""
+          const result = {calls:[]};
+          Object.hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+          state.overview.csrf_token = 'test';
+          loadAboutMe = () => result.calls.push('about');
+          loadMemories = () => result.calls.push('entries');
+          loadContextPack = () => {};
+          loadRelaySettings = () => result.calls.push('relay');
+          loadBackupStatus = () => result.calls.push('backup');
+          loadUpdates = action => result.calls.push(action);
+          switchSettingsTab = () => {};
+          updateReport = {cleanup_message:'旧版文件待清理'};
+          renderDynamicBanner();
+          browseProject('past');
+          result.profile = $('oldVersionNotice').hidden;
+          navigate('projects');
+          result.home = [$('oldVersionNotice').hidden, nodeText($('oldVersionNotice'))];
+          navigate('settings');
+          result.settings = $('oldVersionNotice').hidden;
+        """)
+        self.assertEqual(result["calls"], ["entries", "backup", "status"])
+        self.assertTrue(result["profile"])
+        self.assertEqual(result["home"], [False, "旧版文件待清理"])
+        self.assertFalse(result["settings"])
+
+    def test_cross_page_directory_prompt_opens_visible_picker(self):
+        result = cockpit_script("""
+          const result = {};
+          Object.hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+          state.overview.scopes = [{scope:'project', paths:['E:/one','E:/two']}];
+          state.cmdScope = 'project';
+          state.page = 'profile';
+          loadContextPack = renderDynamicBanner = () => {};
+          showToast = message => { result.notice = message; };
+          const picker = el('select');
+          picker.focus = () => { result.focus = state.page; };
+          $('cmdPath').append(picker);
+          result.stopped = promptReader({id:'custom', template:'{目录}'}) === null;
+          result.page = state.page;
+        """)
+        self.assertTrue(result["stopped"])
+        self.assertEqual(result["page"], "command")
+        self.assertEqual(result["focus"], "command")
+        self.assertIn("目录", result["notice"])
     def test_backup_and_archive_copy_and_recovery_clock_form(self):
         self.start()
         status, _, page = request(self.server.url, target="/", headers=self.auth)
@@ -67,7 +271,7 @@ class V12WebTests(WebCase):
     def test_archive_select_defaults_and_query_preserves_filters(self):
         result = cockpit_script("""
             const result = {migration: [$('migrationSource').value, $('migrationTarget').value], queries: []};
-            state.overview.scopes = [{scope:'project'}];
+            state.overview.scopes = [{scope:'project'}, {scope:'closed', archived_at:'2026-12-22'}];
             const platform = $('archivePlatform'), scope = $('archiveScope');
             for (const selector of [platform, scope]) {
               const replace = selector.replaceChildren;
@@ -81,6 +285,7 @@ class V12WebTests(WebCase):
             v3Query = async (_path, params) => { result.queries.push(params); return {items:[]}; };
             (async () => {
               await loadArchive();
+              result.scopes = scope.children.map(item => item.value);
               platform.value = 'codex';
               scope.value = 'project';
               await $('archiveSearch').onsubmit({preventDefault() {}});
@@ -89,7 +294,33 @@ class V12WebTests(WebCase):
             })();
         """)
         self.assertEqual(result["migration"], ["codex", "antigravity"])
+        self.assertEqual(result["scopes"], ["", "global", "project", "closed"])
         self.assertEqual(result["queries"], [{}, {"platform": "codex", "scope": "project"}, {"platform": "codex"}])
+
+    def test_memory_and_archive_second_pages_preserve_filters_and_order(self):
+        self.start()
+        for number in range(4):
+            self.hub.record("global", "fact", f"paged memory {number}", f"pagination marker {number}", sync=False)
+        self.post("/api/archive", "authorize", platform="codex", enabled=True)
+        self.hub.archive.sync("codex", rows=[chat(str(i), f"paged chat {i}")
+                                            for i in range(4)], account_sig="test")
+        for path, key in (("/api/memories?scope=global&status=active", "mid"),
+                          ("/api/memories?scope=global&query=pagination", "mid"),
+                          ("/api/archive?scope=global&platform=codex", "cid"),
+                          ("/api/archive?scope=global&q=archiveIndex", "cid")):
+            with self.subTest(path=path):
+                expected = [row[key] for row in self.api(path + "&limit=4")["items"]]
+                self.assertEqual(len(set(expected)), 4)
+                first = self.api(path + "&limit=2")
+                second = self.api(path + "&limit=2&offset=2")
+                self.assertEqual([row[key] for row in first["items"] + second["items"]], expected)
+                if "has_more" in first:
+                    self.assertTrue(first["has_more"])
+                    self.assertFalse(second["has_more"])
+                else:
+                    self.assertEqual(second["total_matched"], 4)
+                self.assertEqual(self.api(path + "&limit=2&offset=4")["items"], [])
+                self.api(path + "&offset=-1", status=400)
 
     def test_archive_backup_enforces_expected_clock(self):
         self.start()
@@ -122,7 +353,7 @@ class V12WebTests(WebCase):
         self.assertRegex(css, r"(?s)\.stack > \.btn.*?\.card > \.btn\s*\{[^}]*align-self: flex-start")
         self.assertRegex(css, r"(?s)#archiveSearch > label.*?#backupForm > label\s*\{[^}]*gap:")
         self.assertRegex(html, r'(?s)<div class="row wrap gap-xs">\s*<button id="copyCalibratePrompt"[^>]*>[^<]+</button>\s*<button id="profileAddBtn"')
-        self.assertIn('<div id="profileCards" hidden>', html)
+        self.assertNotIn('id="profileCards"', html)
 
     def test_archive_filters_source_authorization_and_tombstone(self):
         path = "/api/archive"

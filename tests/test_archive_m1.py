@@ -2,6 +2,7 @@
 import json
 import sqlite3
 from datetime import datetime
+from unittest.mock import patch
 from zipfile import ZipFile
 
 from memhub.db import SCHEMA_VERSION
@@ -18,6 +19,26 @@ def chat(key, title="编译", **overrides):
 
 
 class ArchiveTests(HubCase):
+    def test_refresh_reports_unavailable_platform_and_collects_other_platform(self):
+        from memhub.steward import groups
+        self.archive.authorize("codex", True)
+        self.archive.authorize("dsh", True)
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        (sessions / "new.json").write_text('{"identity":{},"rows":{"title":"成功采集"}}', "utf-8")
+        with patch("memhub.archive_collectors._default_path", return_value=sessions), \
+                patch("memhub.history_sources.executable", side_effect=HubError(
+                    "CLI_REVERIFY_REQUIRED", "Codex 已更新，请重新核验 CLI")):
+            result = self.hub.refresh_timeline()
+        self.assertEqual(result["status"], "partial_failure")
+        self.assertEqual([row["platform"] for row in result["failures"]], ["codex"])
+        self.assertEqual(result["failures"][0]["code"], "CLI_REVERIFY_REQUIRED")
+        self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "成功采集")
+        runtime = groups(self.hub)["builtin"]["timeline"]
+        self.assertEqual(runtime["failures"], result["failures"])
+        self.assertEqual(runtime["runtime_state"], "partial_failure")
+        self.assertIsNone(runtime["last_success"])
+
     def test_dsh_unreadable_file_and_surrogate_are_skipped(self):
         from unittest.mock import patch
         sessions = self.root / "sessions"
@@ -255,7 +276,7 @@ class ArchiveTests(HubCase):
         # 暂时损坏的缓存不能触发已入库会话的永久隐藏。
         (sessions / "wrapped.json").write_text("{", "utf-8")
         for _ in range(2):
-            self.assertEqual(self.archive.sync("dsh", path=sessions)["status"], "ok")
+            self.assertEqual(self.archive.sync("dsh", path=sessions)["status"], "partial_failure")
         with self.archive._read() as db:
             state = db.execute("SELECT status,miss_count FROM conversations WHERE external_id='wrapped'").fetchone()
             self.assertEqual(tuple(state), ("active", 0))

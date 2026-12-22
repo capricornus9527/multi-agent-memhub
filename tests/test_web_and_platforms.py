@@ -707,6 +707,75 @@ class WebCase(HubCase):
         return error
 
 
+class PlatformOverviewTests(WebCase):
+    def test_root_registration_conflict_offline_and_removal(self):
+        from memhub import prompts, rules_writer, steward
+        from memhub.briefing import render_l0_pointer
+        from memhub.coordination import save_state
+
+        self.start()
+        original = self.root.parent / "codex-original"
+        replacement = self.root.parent / "codex-replacement"
+        original.mkdir()
+        replacement.mkdir()
+        path = "/api/platforms/roots"
+        overview = "/api/platforms/overview"
+        initial = self.api(overview)
+        self.assertEqual(set(initial["platforms"]), {"codex", "antigravity", "workbuddy", "dsh"})
+        self.assertTrue(all(row["root_status"] == "not_found" for row in initial["platforms"].values()))
+        self.api("/api/platforms", dict(id="custom", name="Custom", format="cli"))
+        self.assertIn("custom", self.api(overview)["platforms"])
+        antigravity = self.root.parent / "antigravity-existing"
+        antigravity.mkdir()
+        prompts.set_host_root(self.root, "antigravity", str(antigravity))
+        body = dict(action="set", confirm=True, platform_id="codex", path=str(original), expected_path=None)
+        # 旧配置可以残留未登记宿主的授权，首次绑定时也必须撤权。
+        settings = steward._group_path(self.hub)
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        save_state(settings, {"builtin": {"live_brief_sync": {"enabled": True, "hosts": ["codex", "antigravity"]}}})
+        self.api(path, body)
+        self.assertEqual(steward.builtin_config(self.hub)["live_brief_sync"]["hosts"], ["antigravity"])
+        self.assertEqual(self.api(path, body, status=409)["code"], "VERSION_CONFLICT")
+        self.assertEqual(self.api(overview)["platforms"]["codex"]["root_status"], "unconfigured")
+        original.rmdir()
+        self.assertEqual(self.api(overview)["platforms"]["codex"]["root_status"], "offline")
+        snapshot = steward.groups(self.hub)["builtin"]["live_brief_sync"]["host_roots_snapshot"]
+        steward.configure_groups(self.hub, builtin={"live_brief_sync": {
+            "hosts": ["codex", "antigravity"], "host_roots_snapshot": snapshot}})
+        self.api(path, body | {"path": str(replacement), "expected_path": str(original)})
+        self.assertEqual(steward.builtin_config(self.hub)["live_brief_sync"]["hosts"], ["antigravity"])
+        conflict = self.api("/api/steward", dict(action="configure_groups", confirm=True, builtin={
+            "live_brief_sync": {"hosts": ["codex"], "tier": "rich", "host_roots_snapshot": snapshot},
+        }), status=409)
+        self.assertEqual(conflict["code"], "VERSION_CONFLICT")
+        self.assertEqual(rules_writer.propose_or_apply(self.hub, host_id="codex", zone="l0",
+                         change="routine", reason="旧任务已排队", content=render_l0_pointer(self.hub),
+                         automatic=True)["status"], "skipped")
+        (replacement / "config.toml").write_text('[mcp_servers.sample]\ncommand="runner"\n', encoding="utf-8")
+        card = self.api(overview)["platforms"]["codex"]
+        self.assertEqual((card["root_status"], card["mcp"]), ("registered", "configured"))
+        probe = self.api("/api/platforms/probe", dict(platform_id="codex", refresh=True))
+        self.assertEqual(probe["cli"]["status"], "isolated")
+        self.api(path, dict(action="remove", confirm=True, platform_id="codex", expected_path=str(replacement)))
+        self.assertNotIn("codex", prompts.get_prompt_roots(self.root)["host_roots"])
+        self.assertEqual(tuple(p.name for p in replacement.iterdir()), ("config.toml",))
+        prompts.remove_host_root(self.root, "antigravity", expected_path=str(antigravity))
+        for host in ("antigravity", "workbuddy", "dsh"):
+            target = self.root.parent / host
+            target.mkdir()
+            args = dict(confirm=True, platform_id=host)
+            self.api(path, args | dict(action="set", path=str(target), expected_path=None))
+            self.assertEqual(self.api(overview)["platforms"][host]["root"], str(target))
+            if host == "dsh":
+                (target / "AGENTS.md").write_text("本项目路径只供 DSH 使用\n", encoding="utf-8")
+                diff = self.api("/api/config-diff")
+                self.assertEqual(diff["portable"]["file_count"], 0)
+                self.assertEqual(diff["assets"], [])
+                self.assertEqual(self.api("/api/config-diff/slim")["unavailable"], [])
+            self.api(path, args | dict(action="remove", expected_path=str(target)))
+        self.assertFalse(self.hub.archive.grants())
+
+
 class UpdatePanelTests(WebCase):
     def test_auto_runs_local_cleanup_with_network_off_but_status_is_read_only(self):
         from dataclasses import replace
@@ -1140,6 +1209,25 @@ class WebDataTests(WebCase):
 
 
 class HotfixWebTests(WebCase):
+    def test_steward_error_codes_and_redacted_internal_diagnostics(self):
+        self.start()
+        path = "/api/steward"
+        for code, status in (("UNAVAILABLE", 503), ("CLI_ERROR", 502), ("CANCELLED", 499),
+                             ("CLI_REVERIFY_REQUIRED", 409)):
+            with self.subTest(code=code), patch("memhub.steward.probe_model", side_effect=HubError(
+                    code, "请重新核验 CLI token=synthetic-secret")) as probe:
+                error = self.api(path, dict(action="probe_model", confirm=True, level="L2", refresh=True), status=status)
+                self.assertEqual(error["code"], code)
+                self.assertIn("重新核验 CLI", error["message"])
+                self.assertNotIn("synthetic-secret", error["message"])
+                probe.assert_called_once_with(self.hub, level="L2", refresh=True)
+        with patch("memhub.steward.probe_model", side_effect=ValueError("private conversation and token")), \
+                self.assertLogs("memhub.web", "WARNING") as caught:
+            error = self.api(path, dict(action="probe_model", confirm=True, level="L2"), status=500)
+        self.assertEqual(error["code"], "INTERNAL_ERROR")
+        self.assertIn("web.py:", caught.output[0])
+        self.assertNotIn("private conversation", caught.output[0])
+
     def test_cancel_timeline_during_dsh_enumeration_preserves_existing_session(self):
         from threading import Event
         from memhub.archive_collectors import _dsh_record

@@ -8,9 +8,9 @@ import time
 from . import history_sources
 from .archive import Archive
 from .archive_collectors import _pages, _default_path, collect_dsh
-from .config import checked_path, data_path, test_host
+from .config import checked_path, test_host
 from .coordination import read_state
-from .models import HubError, invalid
+from .models import HubError, diagnostic_error, invalid
 
 PLATFORMS = ("codex", "antigravity", "workbuddy", "dsh")
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
@@ -21,20 +21,24 @@ def validate(platform, model):
         invalid("无效的平台或模型标识")
 
 
-def _live(hub):
+def _live(hub, *, refresh=False):
     runtime = hub.runtime
     profile = history_sources.default_profile(runtime, "codex")
     with history_sources.open_source("codex", profile, runtime.user_root,
-            binary=history_sources.executable(runtime, "codex"), isolated=runtime.isolated,
+            binary=history_sources.executable(runtime, "codex", refresh=refresh), isolated=runtime.isolated,
             scratch_root=hub.db.directory, account_models=True) as client:
         for row in _pages(client, "model/list"):
             yield row.get("model") or row.get("id")
 
 
-def discover(hub, platform, *, custom_id=None):
+def discover(hub, platform, *, custom_id=None, refresh=False, source_identity=None):
     validate(platform, "" if custom_id is None else custom_id)
+    if type(refresh) is not bool:
+        invalid("刷新核验须为布尔值")
+    if source_identity is not None:
+        validate_source_identity(source_identity)
     result = dict(platform=platform, default="", discovered=[], observed=[], verified=[],
-                  custom=[custom_id] if custom_id else [], errors=[])
+                  custom=[custom_id] if custom_id else [], errors=[], error_details=[])
     if platform == "dsh":
         result.update(default="default", custom=[])
     archive = Archive(hub)
@@ -44,12 +48,17 @@ def discover(hub, platform, *, custom_id=None):
         if isinstance(model, str) and MODEL.fullmatch(model) and model not in result[key]:
             result[key].append(model)
 
+    def failed(stage, label, exc):
+        error = diagnostic_error(exc)
+        result["errors"].append(f"{label}：{error['message']}")
+        result["error_details"].append(dict(error, stage=stage))
+
     if live and platform == "codex":
         try:
-            for model in _live(hub):
+            for model in _live(hub, refresh=refresh):
                 add("discovered", model)
         except (HubError, OSError, ValueError, RuntimeError) as exc:
-            result["errors"].append("实时模型发现失败：" + type(exc).__name__)
+            failed("live", "实时模型发现失败", exc)
     try:
         if platform in archive.grants():
             if archive.path.exists():
@@ -66,15 +75,22 @@ def discover(hub, platform, *, custom_id=None):
                 for row in collect_dsh(checked_path(_default_path(hub.runtime, platform, ""))):
                     add("observed", row["model_observed"])
     except (HubError, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        result["errors"].append("模型发现未完成：" + type(exc).__name__)
-    directory = data_path(hub.root, "data", "steward")
-    for path in directory.glob("account-*.json"):
-        record = read_state(checked_path(path)) or {}
-        if record.get("platform") == platform:
-            for model, stamp in record.get("verified", {}).items():
-                if (platform != "dsh" or model == "default") and stamp >= time.time() - 30 * 86400:
-                    add("verified", model)
+        failed("observed", "模型发现未完成", exc)
+    from .steward import _account, _settings
+    routes = _settings(hub)[1]
+    identity = source_identity if source_identity is not None else next(
+        (route["source_identity"] for route in routes.values() if route["platform"] == platform), None)
+    if identity is not None:
+        record = read_state(_account(hub, dict(platform=platform, source_identity=identity))) or {}
+        for model, stamp in record.get("verified", {}).items():
+            if (platform != "dsh" or model == "default") and stamp >= time.time() - 30 * 86400:
+                add("verified", model)
     return result
+
+
+def validate_source_identity(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[\w.:-]{1,128}", value):
+        invalid("账号身份无效")
 
 
 def cockpit():

@@ -10,7 +10,7 @@ from .coordination import save_state
 from .db import file_lock
 from .local_state import unique_keys
 from .model_catalog import MODEL, PLATFORMS
-from .models import HubError, compact, invalid, line, now
+from .models import HubError, compact, diagnostic_error, invalid, line, now
 from .title_patrol import TitlePatrol
 
 
@@ -160,6 +160,7 @@ def _execute(hub, task, manual, executor, state):
             if answer == "NONE":
                 return 0
             state["proposals"].append(dict(entry_id=uuid.uuid4().hex, task_id=task["task_id"],
+                                           task_name=task["name"], title=redact_outbound_text(chat["title"])[0],
                                            action="readonly_alert", cid=cid, text=answer, at=now()))
             return 1
         with archive._write() as db:
@@ -175,8 +176,10 @@ def _execute(hub, task, manual, executor, state):
     return 0
 
 
-def manage(hub, action, *, task_id=None, changes=None, executor=None, cancel_event=None):
+def manage(hub, action, *, task_id=None, changes=None, entry_id=None, executor=None, cancel_event=None):
     path = _path(hub)
+    if entry_id is not None and action != "dismiss":
+        invalid("仅消除提醒时可指定提案 ID")
     if changes is not None and (action != "configure" or not isinstance(changes, dict)
                                 or changes.keys() - {"enabled", "interval_minutes", "platform", "model"}):
         invalid("普通配置仅允许调整开关、间隔、平台和模型")
@@ -191,6 +194,17 @@ def manage(hub, action, *, task_id=None, changes=None, executor=None, cancel_eve
     lock_options = {"timeout": 0} if cancel_event is not None else {}
     with file_lock(path.with_suffix(".lock"), **lock_options):
         state = _load(path)
+        if action == "dismiss":
+            entry_id = line(entry_id, "entry_id", 64)
+            if task_id is not None:
+                invalid("请按提案 ID 消除巡查提醒")
+            proposals = [item for item in state["proposals"] if
+                         (item.get("action"), item.get("entry_id")) != ("readonly_alert", entry_id)]
+            dismissed = len(state["proposals"]) - len(proposals)
+            if dismissed:
+                state["proposals"] = proposals
+                save_state(path, state)
+            return dict(dismissed=bool(dismissed), proposals=proposals)
         tasks = [t for t in state["tasks"] if t["task_id"] == task_id]
         if action == "tick":
             tasks = [t for t in state["tasks"] if t["enabled"] and (
@@ -222,9 +236,9 @@ def manage(hub, action, *, task_id=None, changes=None, executor=None, cancel_eve
                     log.update(status="ok", count=count)
                 except Exception as exc:
                     if isinstance(exc, HubError) and exc.code == "CANCELLED":
-                        logs.append(dict(log, status="cancelled", reason=exc.message))
+                        logs.append(dict(log, status="cancelled", reason=diagnostic_error(exc)["message"]))
                         break
-                    reason = exc.message if isinstance(exc, HubError) else type(exc).__name__
+                    reason = diagnostic_error(exc)["message"]
                     code = getattr(exc, "runtime_state", exc.code.lower()) if isinstance(exc, HubError) else ""
                     status = code if code in ("paused_quota", "quota_error", "disabled") else "cooldown"
                     task.update(runtime_state=status, reason=reason, backlog=1)

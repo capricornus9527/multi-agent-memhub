@@ -10,11 +10,15 @@ import posixpath
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
-
 ROOT = Path(__file__).resolve().parents[1]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from memhub.roundtable.web_api import AVATAR_FILES
 from runpy import run_path
 _version = run_path(str(ROOT / "memhub/version.py"))
 VERSION, CHANNEL = _version["VERSION"], _version["CHANNEL"]
@@ -22,14 +26,13 @@ COMPATIBILITY = dict(data_schema_min=5, data_schema_max=5, requires_exclusive_up
 # 源码清单也检查本文件，避免定义本身含有完整哨兵。运行时仍逐字节拒绝同一标记。
 CANARY = b"MEMHUB_PRIVATE_" + b"RELEASE_CANARY"
 _MAX = 8 * 1024 * 1024
-_AVATARS = "antigravity claude claude_saint codex deepseek doubao glm grok kimi minimax qwen web_chatgpt web_gemini"
 # 四套获确认的内置形象使用相同的姿态集合。个人导入、新文件及其他目录不自动入包。
 _PET_PARTS = """annoyed asking coaxed delegating desk dizzy edge_left edge_left_peek edge_right edge_right_peek
     forgiven happy hectic-2 hectic idle-blink idle oops pat proud puffed reading redhot relief-2 relief
     running searching sleeping sprint_sweat-2 sprint_sweat sulk surprised thinking tired walk-1 walk-2
     walk-3 walk-4 writing-2 writing""".split()
 # 圆桌头像、应用图标、通用 SVG、四套角色和办公场景。按路径顺序汇总，SVG 统一 LF。
-_ART = "e1a089355cf02ce5e2ce717c7a6da8d66443ddf10ed3534d5ede92c47137468b"
+_ART = "af8b7a8c63e936a6480644db851d6a7c33440763554f8cd0a5dbba24206ea6dd"
 
 
 def _py(directory, modules):
@@ -50,8 +53,7 @@ FILES = frozenset({
     *_py("memhub/roundtable", "__init__ adapters clipboard_relay engine participant protocol store web_api win_job"),
     *("memhub/web_assets/" + name for name in ("app.css", "app.js", "icon.ico", "index.html",
         "roundtable.css", "roundtable.js", "rt_avatars.json", "rt_avatars/CREDITS.md")),
-    *(f"memhub/web_assets/rt_avatars/{style}_{name}.webp"
-      for style in ("storybook", "sticker") for name in _AVATARS.split()),
+    *("memhub/web_assets/" + name for name in AVATAR_FILES),
     *_py("addons/pet", """__init__ _windows_probe animation_spec cli collectors crosspet_import crosspet_pack
         daemon dialogue hooks llm_chat model_router packs protocol provider_runner web_api workload"""),
     *_py("addons/pet/desktop", "art interface layout manager physics wic_loader win32_api win32_graphics win32_pet"),

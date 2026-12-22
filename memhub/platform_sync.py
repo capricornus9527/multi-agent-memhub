@@ -1,4 +1,4 @@
-"""四端 MCP 清点与首次接入。只访问已登记宿主，所有写入均由用户明确授权。"""
+"""四端 MCP 清点与首次接入。写入仅面向已登记并明确授权的宿主。"""
 from contextlib import ExitStack
 import json
 import os
@@ -32,6 +32,7 @@ def _name(value):
 def _read(path):
     checked_path(path)
     try:
+        path.lstat()
         info = plain_file(path)
     except FileNotFoundError:
         return None
@@ -85,6 +86,8 @@ def _dsh(text):
                 return None
             name = match[1]
             row = indent
+            if name in entries:
+                return None
             entries[name] = {}
         elif key.startswith("- id:"):
             name = None
@@ -92,7 +95,9 @@ def _dsh(text):
             if match:
                 name = match[1]
                 row = indent
-                entries.setdefault(name, {})
+                if name in entries:
+                    return None
+                entries[name] = {}
         elif name and indent == row + 2 and key.startswith(("enabled:", "disabled:")):
             field, state = key.split(":", 1)
             if state.strip() not in ("true", "false"):
@@ -108,34 +113,38 @@ def _json(text):
 
 
 class _Host:
-    def __init__(self, hub, host, roots):
-        if host not in HOSTS:
+    def __init__(self, hub, host, roots, *, layout=None):
+        if layout is None and host not in HOSTS:
             invalid("未知宿主")
         self.id = host
-        self.layout = HOSTS[host]
+        self.layout = layout if layout is not None else HOSTS[host]
         self.root = self.path = self.raw = None
         self.relative = self.layout["files"][0]
         self.doc, self.servers = {}, {}
         self.status = "unreadable"
         if host not in roots:
-            self.status = "unsupported"
+            self.status = "unregistered"
             return
         try:
-            self.root = prompts.resolve_host_root_dir(roots[host], hub_root=hub.runtime)
+            self.root = prompts.resolve_host_root_dir(roots[host], hub_root=hub.runtime, detect_offline=True)
+            documents = []
             for name in self.layout["files"]:
                 raw = _read(self.root / name)
                 if raw is not None:
-                    self.raw, self.relative = raw, name
-                    break
+                    documents.append((raw, name))
+            if len(documents) > 1:
+                return
+            if documents:
+                self.raw, self.relative = documents[0]
             self.path = self.root / self.relative
             text = (self.raw or b"").decode("utf-8-sig")
             if host == "dsh":
-                parsed = _dsh(text)
+                parsed = _dsh(text) if self.raw is not None else {}
                 if parsed is None:
                     self.status = "unsupported"
                     return
             else:
-                codex = host == "codex"
+                codex = self.layout["format"] == "toml"
                 self.doc = tomllib.loads(text) if codex else (_json(text) if self.raw is not None else {})
                 if not isinstance(self.doc, dict):
                     return
@@ -146,6 +155,8 @@ class _Host:
                 _enabled(entry)
             self.servers = parsed
             self.status = "unconfigured"
+        except FileNotFoundError:
+            self.status = "offline"
         except _ERRORS:
             pass
 
@@ -160,9 +171,10 @@ class _Host:
         return dict(config, disabled=not enabled)
 
 
-def mcp_matrix(hub):
-    roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
-    hosts = [_Host(hub, key, roots) for key in HOSTS]
+def mcp_matrix(hub, *, hosts=None):
+    if hosts is None:
+        roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
+        hosts = [_Host(hub, key, roots) for key in HOSTS]
     rows = []
     names = {k for h in hosts for k in h.servers if _name(k)}
     for name in sorted(names):
@@ -201,12 +213,12 @@ def _toml_toggle(text, name, enabled, expected):
     return text[:start] + body + text[end:]
 
 
-def _snippet(target, additions):
-    if target.id == "codex":
+def _snippet(host_id, additions):
+    if host_id == "codex":
         return "".join(f'[mcp_servers.{json.dumps(name)}]\n' + "".join(
             f"{key} = {json.dumps(val, ensure_ascii=False)}\n" for key, val in cfg.items())
                        for name, cfg in additions.items())
-    if target.id == "dsh":
+    if host_id == "dsh":
         # DSH 的 servers 覆盖整张表。独立的 insert 行不会替换继承配置。
         parts = []
         for name, cfg in additions.items():
@@ -232,7 +244,7 @@ def _config_edit(target, changes, *, toggle=False):
             result = _toml_toggle(text, name, _enabled(entry), entry)
         else:
             result = text + (newline if text and not text.endswith("\n") else "") + (
-                _snippet(target, changes).replace("\n", newline))
+                _snippet(target.id, changes).replace("\n", newline))
         if result is None or tomllib.loads(result) != target.doc | {"mcp_servers": servers}:
             invalid("无法无损修改 TOML 节")
     else:
@@ -560,7 +572,7 @@ def _plan(hub, source, target, servers, include_rules):
         additions[name] = dst.format_entry(config, _enabled(entry))
         items.append(dict(kind="mcp", name=name, group="host_adapt"))
     if additions:
-        patch[dst.relative] = _snippet(dst, additions)
+        patch[dst.relative] = _snippet(dst.id, additions)
         if not manual:
             try:
                 edits.append((dst.relative, dst.raw, _config_edit(dst, additions)))

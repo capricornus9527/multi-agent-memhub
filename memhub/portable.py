@@ -67,7 +67,8 @@ def _hosts(root, layouts):
     if not state["host_roots"]:
         raise HubError("NOT_CONFIGURED", "请先用 prompts set-root 配置宿主目录")
     hosts = {key: resolve_host_root_dir(path, hub_root=root)
-             for key, path in state["host_roots"].items()}
+             for key, path in state["host_roots"].items()
+             if resolve_host_layout(key, layouts=layouts).rules_file is not None}
     return state, hosts
 
 
@@ -98,6 +99,8 @@ def _member_parts(name, layouts):
             or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)):
         invalid("冷备文件路径或宿主标识无效")
     layout = resolve_host_layout(parts[0], layouts=layouts)
+    if layout.rules_file is None:
+        invalid("该宿主没有可恢复的通用规则或 Skill")
     rel = Path(*parts[1:])
     extra = layout.extra_host_rules_glob
     if not (rel == Path(layout.rules_file)

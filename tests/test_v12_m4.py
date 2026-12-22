@@ -255,6 +255,91 @@ class ArchiveCryptoTests(unittest.TestCase):
             unlock_key(root, password)
 
 
+class PlatformDiscoveryTests(HubCase):
+    def test_cli_probe_passes_refresh_and_never_starts_adapter_in_isolation(self):
+        with patch("memhub.roundtable.adapters.get_adapter") as adapter:
+            self.assertEqual(self.hub.probe_platform("codex", refresh=True)["cli"], {"status": "isolated"})
+            adapter.assert_not_called()
+            with patch("memhub.platforms._isolated", return_value=False):
+                probe = self.hub.probe_platform("codex", refresh=True)
+            adapter.assert_called_once_with("codex_cli", self.hub.runtime, {})
+            adapter.return_value.check_execution.assert_called_once_with(refresh=True)
+            self.assertEqual(probe["cli"], {"status": "available"})
+            self.assertEqual(self.hub.platform_overview()["platforms"]["codex"]["cli"], probe["cli"])
+
+    def test_four_hosts_are_discovered_without_external_writes_or_registration(self):
+        from memhub import platforms as registry
+
+        home = self.root.parent / "fake-home"
+        codex = home / "custom-codex"
+        gemini = home / "custom-gemini"
+        dsh = home / "custom-dsh"
+        files = {
+            codex / "config.toml": b'[mcp_servers.sample]\ncommand="runner"\n',
+            gemini / "antigravity/mcp_config.json": b'{"mcpServers":{"sample":{"command":"runner"}}}',
+            home / ".workbuddy/mcp.json": b'{"mcpServers":{"sample":{"command":"runner"}}}',
+            dsh / "profiles/desktop/cordis.patch.yml": b"- id: mcp-server-sample\n  disabled: false\n",
+        }
+        for path, data in files.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+        def snapshot():
+            return {path.relative_to(home): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                    for path in home.rglob("*")}
+
+        before = snapshot()
+        with patch.dict("os.environ", CODEX_HOME=str(codex), GEMINI_HOME=str(gemini), DSH_HOME=str(dsh)), \
+                patch("memhub.platforms.Path.home", return_value=home), \
+                patch("memhub.platforms._isolated", return_value=False):
+            overview = self.hub.platform_overview()
+            self.assertFalse(overview["matrix"]["rows"])
+            for host, row in overview["platforms"].items():
+                self.assertIsNone(row["root"])
+                self.assertEqual(row["root_status"], "discovered", (host, row["candidates"]))
+                self.assertEqual([Path(entry["path"]) for entry in row["candidates"]],
+                                 [dict(codex=codex, antigravity=gemini / "antigravity",
+                                       workbuddy=home / ".workbuddy", dsh=dsh)[host]])
+            self.assertEqual(snapshot(), before)
+            (home / ".workbuddy/mcp.json").write_bytes(b"{invalid")
+            self.assertEqual(self.hub.platform_overview()["platforms"]["workbuddy"]["root_status"], "conflict")
+        self.assertEqual(prompts.get_prompt_roots(self.root)["host_roots"], {})
+        with patch.object(registry, "_discovery_paths", side_effect=AssertionError("touched external roots")):
+            self.hub.platform_overview()
+            with patch("memhub.platforms.test_host", return_value=home):
+                self.assertTrue(registry._isolated(type("Runtime", (), {"isolated": False})()))
+
+    def test_dsh_has_one_yaml_read_path_and_no_generic_rules(self):
+        from memhub import platforms as registry, rules_writer
+        from memhub.models import HubError
+
+        root = self.root.parent / "dsh"
+        file = root / "profiles/desktop/cordis.patch.yml"
+        file.parent.mkdir(parents=True)
+        file.write_text("- id: mcp-server-capricornus_memobridge\n  disabled: false\n", encoding="utf-8")
+        rules = root / "AGENTS.md"
+        rules.write_text("# DSH 私有文件\n", encoding="utf-8")
+        prompts.set_host_root(self.root, "dsh", root)
+        status = self.hub.platform_overview()
+        self.assertFalse(status["platforms"]["dsh"]["rules_writable"])
+        self.assertEqual(status["matrix"]["rows"][0]["states"]["dsh"], "enabled")
+        self.assertEqual(next(h for h in registry.host_health(self.hub)["hosts"] if h["id"] == "dsh")["status"],
+                         "configured")
+        self.assertIsNone(prompts.resolve_host_layout("dsh").rules_file)
+        with self.assertRaisesRegex(HubError, "不支持通用规则写入"):
+            rules_writer.propose_or_apply(self.hub, host_id="dsh", change="explicit",
+                                         content="自定义写入", reason="测试")
+        self.assertEqual(rules.read_text(encoding="utf-8"), "# DSH 私有文件\n")
+        for host in ("codex", "antigravity"):
+            directory = self.root.parent / host
+            directory.mkdir()
+            (directory / "AGENTS.md").write_text("# 共享规则\n\n- 保留现有改动\n", encoding="utf-8")
+            prompts.set_host_root(self.root, host, directory)
+        report = prompts.check_prompts(self.root, export=False)
+        self.assertEqual(report["advanced"], ["global_rules"])
+        self.assertEqual(set(report["assets"]["global_rules"]["hosts"]), {"codex", "antigravity"})
+
+
 class PlatformSyncTests(HubCase):
     def setUp(self):
         super().setUp()

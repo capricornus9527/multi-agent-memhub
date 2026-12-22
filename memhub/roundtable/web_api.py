@@ -8,12 +8,13 @@ from .store import GATE_ADAPTERS, RoundtableStore
 _WEBP_KEYS = ("antigravity", "web_gemini", "codex", "web_chatgpt", "claude", "claude_saint",
               "deepseek", "qwen", "kimi", "grok", "glm", "doubao", "minimax", "hunyuan", "wenxin",
               "host_raiden", "host_cyrene", "host_stelle", "host_march7th")
+AVATAR_FILES = frozenset(f"rt_avatars/{style}_{key}.webp"
+                         for style in ("storybook", "sticker") for key in _WEBP_KEYS)
 STATIC_TYPES = {
     "roundtable.css": "text/css; charset=utf-8",
     "roundtable.js": "text/javascript; charset=utf-8",
     "rt_avatars.json": "application/json; charset=utf-8",
-    **{f"rt_avatars/{style}_{key}.webp": "image/webp"
-       for style in ("storybook", "sticker") for key in _WEBP_KEYS},
+    **dict.fromkeys(AVATAR_FILES, "image/webp"),
 }
 
 _CREATE = ("title", "topic", "seat_ids")

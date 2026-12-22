@@ -12,6 +12,26 @@ from tools import audit_desktop, build_desktop, release_check
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_roundtable_avatar_references_match_http_disk_and_release(self):
+        from memhub.roundtable.web_api import STATIC_TYPES
+
+        prefix = "memhub/web_assets/"
+        assets = release_check.ROOT / prefix
+        catalog = json.loads((assets / "rt_avatars.json").read_bytes())
+        keys = {catalog["host"]["default_avatar"], *(item["id"] for item in catalog["host"]["avatars"])}
+        for seat in catalog["seats"]:
+            keys.add(seat["avatar_key"])
+            keys.update(skin["id"] for skin in seat["skins"])
+        referenced = {f'rt_avatars/{style["id"]}_{key}.webp' for style in catalog["styles"] for key in keys}
+        served = {name for name, mime in STATIC_TYPES.items() if mime == "image/webp"}
+        on_disk = {path.relative_to(assets).as_posix() for path in (assets / "rt_avatars").glob("*.webp")}
+        packed = {name.removeprefix(prefix) for name in release_check.FILES
+                  if name.startswith(prefix + "rt_avatars/") and name.endswith(".webp")}
+        self.assertEqual(len(referenced), 38)
+        self.assertEqual(referenced, served)
+        self.assertEqual(referenced, on_disk)
+        self.assertEqual(referenced, packed)
+
     def test_signing_stages_and_final_checksums(self):
         import subprocess
         import tempfile

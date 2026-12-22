@@ -1,6 +1,7 @@
 """场景 6。模拟宿主，禁止启动日常客户端。"""
 from datetime import datetime
 
+from memhub.models import HubError
 from memhub.title_patrol import TitlePatrol
 from tests.common import HubCase
 from tests.test_archive_m1 import chat
@@ -67,10 +68,13 @@ class TitleTests(HubCase):
 
     def test_rpc_failure(self):
         cid = self.load("codex", "继续", ["图学习怎么做"])
-        self.patrol.rpc = lambda *args: {"error": "offline"}
+        def offline(*args):
+            raise HubError("CLI_ERROR", "标题服务离线 token=synthetic-private")
+
+        self.patrol.rpc = offline
         self.patrol.run(at=self.at)
         self.assertEqual(len(self.models), 1)
-        self.assertTrue(self.patrol.history(cid)[0]["writeback"].startswith("local_only"))
+        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "local_only:标题服务离线 [已脱敏:密钥]")
         self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "2025.1.2图学习实验")
 
     def test_missing_creation_is_not_update_time(self):

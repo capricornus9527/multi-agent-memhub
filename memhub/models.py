@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 import math
+import re
 from typing import Callable
 import uuid
 
@@ -41,6 +42,56 @@ class HubError(Exception):
         if self.code in ("LOCK_TIMEOUT", "DB_BUSY", "CLOUD_SYNCING"):
             error["retryable"] = True
         return {"error": error}
+
+
+def diagnostic_error(exc):
+    """仅信任业务错误描述，外部异常正文可能包含路径、密钥或对话。"""
+    if isinstance(exc, HubError):
+        from .context_pack import redact_outbound_text
+        message = redact_outbound_text(exc.message)[0]
+        return dict(code=exc.code, message=" ".join(message.split())[:400] or "操作未完成")
+    if isinstance(exc, TimeoutError):
+        return dict(code="TIMEOUT", message="操作超时")
+    if isinstance(exc, PermissionError):
+        return dict(code="FORBIDDEN", message="系统拒绝访问所需资源")
+    if isinstance(exc, FileNotFoundError):
+        return dict(code="NOT_FOUND", message="所需文件已移动或不存在")
+    if isinstance(exc, OSError):
+        return dict(code="IO_ERROR", message="本机资源读写失败")
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return dict(code="INVALID_RESPONSE", message="数据格式不受支持或缺少必要字段")
+    return dict(code="INTERNAL_ERROR", message="处理过程中发生内部错误")
+
+
+_RUNTIME_ERROR_LABELS = {
+    "HubError": "操作未完成，请重新核验",
+    "RuntimeError": "运行失败，请重新核验",
+    "OSError": "本机资源读写失败",
+    "ValueError": "数据格式不受支持",
+    "TimeoutError": "操作超时",
+    "PermissionError": "系统拒绝访问所需资源",
+    "FileNotFoundError": "所需文件已移动或不存在",
+    "CalledProcessError": "命令执行失败",
+    "TimeoutExpired": "命令执行超时",
+    "TypeError": "数据类型不受支持",
+    "KeyError": "缺少必要字段",
+}
+_RUNTIME_ERROR_NAME = re.compile(r"(?a:\b(?:" + "|".join(_RUNTIME_ERROR_LABELS) + r")\b)")
+
+
+def normalize_runtime_errors(fields):
+    def normalize(text):
+        if isinstance(text, str):
+            return _RUNTIME_ERROR_NAME.sub(lambda match: _RUNTIME_ERROR_LABELS[match[0]], text)
+        return text
+
+    result = fields.copy()
+    for key in ("reason", "error", "current_error", "last_error"):
+        if key in result:
+            value = result[key]
+            result[key] = ({k: normalize(v) if k in ("message", "suggestion") else v for k, v in value.items()}
+                           if isinstance(value, dict) else normalize(value))
+    return result
 
 
 def compact(value) -> str:

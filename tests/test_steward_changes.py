@@ -53,6 +53,30 @@ class StewardChanges(HubCase):
             self.assertEqual(err.exception.code, "VERSION_CONFLICT")
         self.assertEqual(self.hub.verify()["versions"], 1)
 
+    def test_scope_round_trip_keeps_manual_review_progress_and_rejects_old_token(self):
+        self.run_as("configure", scopes=["A", "B"], confirm=True)
+        a = self.hub.record("A", "fact", "甲", "初始")
+        self.hub.record("B", "fact", "乙", "初始")
+        self.keep(self.run_as("check"))
+        a = self.hub.supersede(a["mid"], body="甲已更新", expected_vuid=a["vuid"], reason="测试")
+        old = self.run_as("check")
+        c = self.hub.record("C", "fact", "丙", "初始")
+        self.run_as("configure", scopes=["B", "C"], confirm=True)
+        with self.assertRaises(HubError) as stale:
+            self.keep(old)
+        self.assertEqual(stale.exception.code, "VERSION_CONFLICT")
+        page = self.run_as("check")
+        self.assertEqual([r["mid"] for r in page["items"]], [c["mid"]])
+        self.keep(page)
+        self.run_as("configure", scopes=["A", "B"], confirm=True)
+        page = self.run_as("check")
+        self.assertEqual([(r["mid"], r["changes"]) for r in page["items"]], [(a["mid"], ["version"])])
+        self.keep(page)
+        self.run_as("disable", confirm=True)
+        self.assertEqual(self.run_as("status")["scopes"], ["A", "B"])
+        self.run_as("configure", scopes=["A", "B"], confirm=True)
+        self.assertEqual(self.run_as("check")["status"], "unchanged")
+
     def test_interrupted_correction_and_archive_resume_without_rewriting_or_reminders(self):
         fact = self.hub.record("项目", "fact", "假设", "未核实")
         task = self.hub.handoff("项目", "试验", "验证结论", "停点")
@@ -138,6 +162,57 @@ class PatrolTests(HubCase):
     def op(self, action="patrol", **kw):
         from memhub.steward import run
         return run(self.hub, action, host="codex", confirm=True, executor=self.fake, **kw)
+
+    def test_scope_round_trip_keeps_patrol_progress_and_blocks_outbound_proposal(self):
+        from memhub.coordination import save_state
+        from memhub.steward import _hash, _rows, _stamp, configure_groups
+
+        configure_groups(self.hub, models={"L3": {"enabled": True}})
+        self.op("configure", scopes=["C"])
+        old_c = self.hub.record("C", "fact", "丙原有", "以前已巡检")
+        self.op()
+        self.op("configure", scopes=["A", "B"])
+        a = self.hub.record("A", "preference", "甲可编辑", "初始", slot="甲")
+        still = self.hub.record("A", "fact", "甲保留", "无需重复")
+        b = self.hub.record("B", "fact", "乙原有", "只处理一次")
+        expired = self.hub.record("B", "fact", "乙到期", "本机归档", expires_at="2020-01-01T00:00:00Z")
+        self.fake.actions[a["mid"]] = dict(action="level", constraint_level="core")
+        first = self.op()
+        card, = first["proposals"]
+        self.assertEqual(first["recent"][0]["mid"], expired["mid"])
+        self.fake.calls.clear()
+        self.fake.actions.clear()
+        path = self.root / "data/steward.json"
+        state = json.loads(path.read_text("utf-8"))
+        before = state["patrol"]
+        # 老版本即使按分组发送了 B，也可能用旧策略中的 False 保存指纹。
+        before["seen"][b["mid"]] = _hash([_stamp(_rows(self.hub, state)[b["mid"]]),
+                                          before["checks"][b["mid"]], False])
+        save_state(path, state)
+
+        self.op("configure", scopes=["B", "C"])
+        next_state = json.loads(path.read_text("utf-8"))["patrol"]
+        for key in ("seen", "checks", "recent"):
+            self.assertEqual(next_state[key], before[key])
+        self.assertEqual(next_state["proposals"][0]["id"], card["id"])
+        for action in ("accept", "refine"):
+            with self.assertRaises(HubError) as error:
+                self.op(action, entry_id=card["id"], proposal_rev=card["proposal_rev"])
+            self.assertEqual(error.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(self.fake.calls, [])
+
+        self.hub.supersede(a["mid"], body="移出期间更新", reason="测试", expected_vuid=a["vuid"])
+        c = self.hub.record("C", "fact", "丙新增", "刚加入")
+        self.assertEqual(self.op()["proposals"], [])
+        self.op("configure", scopes=["A", "B"])
+        with self.assertRaises(HubError):
+            self.op("refine", entry_id=card["id"])
+        self.op()
+        self.assertEqual([(level, [item["mid"] for item in items]) for level, items in self.fake.calls],
+                         [("L2", [c["mid"]]), ("L2", [a["mid"]])])
+        stored = json.loads(path.read_text("utf-8"))["patrol"]
+        self.assertTrue({a["mid"], still["mid"], b["mid"], old_c["mid"], c["mid"]} <= stored["seen"].keys())
+        self.assertEqual(stored["recent"], first["recent"])
 
     def test_l1_expiry_evidence_and_undo(self):
         past = "2020-01-01T00:00:00Z"

@@ -9,6 +9,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from time import monotonic
 from urllib.parse import unquote
 
 from .config import checked_path, data_path, fixture_root, test_host
@@ -32,6 +33,45 @@ _MAX_BYTES = 8 * 1024 * 1024
 _COMMANDS = {"codex": "codex.exe", "antigravity": "agy.exe"}
 
 
+def _path_candidates(name):
+    return (Path(folder) / name for folder in os.get_exec_path()
+            if Path(folder).is_absolute() and len(Path(folder).drive) == 2)
+
+
+def codex_candidates(paths, *, cancel_event=None, deadline=None):
+    """统一 PATH 与当前用户已注册的 Store 包发现，按需执行回退。"""
+    if paths.isolated or test_host() is not None:
+        return
+    yield from _path_candidates("codex.exe")
+    if os.name != "nt":
+        return
+    from .roundtable.adapters import _execute
+    directory = data_path(paths.user_root, "data")
+    directory.mkdir(parents=True, exist_ok=True)
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    args = [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage OpenAI.Codex).InstallLocation"]
+    end = monotonic() + 5
+    with tempfile.TemporaryDirectory(dir=directory, prefix="rt-appx-") as folder:
+        code, locations, _ = _execute(args, Path(folder), cancel_event or threading.Event(),
+                                      min(deadline, end) if deadline is not None else end)
+    if code == 0:
+        for location in locations.splitlines():
+            path = Path(location.strip())
+            if path.is_absolute():
+                yield path / "app/resources/codex.exe"
+
+
+def cli_file(candidate):
+    try:
+        path = checked_path(candidate)
+        if path.is_file() and path.suffix.lower() == ".exe":
+            return path, path.stat()
+    except (OSError, HubError):
+        pass
+    return None
+
+
 def executable(paths, source, *, injected=None, refresh=False):
     """只查普通本机文件，绝不执行探针或搜索当前目录。缓存不构成授权。"""
     host = test_host()
@@ -45,25 +85,20 @@ def executable(paths, source, *, injected=None, refresh=False):
         raise HubError("NOT_CONFIGURED", "该平台没有可用的本机历史读取接口")
     cache = data_path(paths.user_root, "data", "history-cli.json")
     saved = (read_state(cache) or {}).get(source)
-    if saved is not None and (not isinstance(saved, dict) or not isinstance(saved.get("path"), str)):
-        raise HubError("NOT_CONFIGURED", "CLI 缓存格式无效，请重新核验")
+    if (saved is not None and (not isinstance(saved, dict) or not isinstance(saved.get("path"), str))
+            and not refresh):
+        raise HubError("CLI_REVERIFY_REQUIRED", "CLI 缓存格式无效，请点击重新核验 CLI")
     if injected is not None:
         candidates = [Path(injected)]
     elif saved and not refresh:
         candidates = [Path(saved["path"])]
     else:
-        candidates = [Path(folder) / name for folder in os.get_exec_path()
-                      if Path(folder).is_absolute() and len(Path(folder).drive) == 2]
+        candidates = codex_candidates(paths) if source == "codex" else _path_candidates(name)
     for candidate in candidates:
-        try:
-            if injected is None and candidate.name.casefold() != name:
-                continue
-            path = checked_path(candidate)
-            if not path.is_file() or path.suffix.lower() != ".exe":
-                continue
-            info = path.stat()
-        except (OSError, HubError):
+        found = cli_file(candidate) if injected is not None or candidate.name.casefold() == name else None
+        if found is None:
             continue
+        path, info = found
         record = dict(path=str(path), identity=[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns])
         if saved == record:
             return path
@@ -76,8 +111,10 @@ def executable(paths, source, *, injected=None, refresh=False):
             state[source] = record
             save_state(cache, state)
         return path
-    reason = "缓存路径失效或程序已变化，请执行 history probe 重新核验" if saved else "未找到可用的本机程序，请检查 PATH"
-    raise HubError("NOT_CONFIGURED", f"{name or source} {reason}")
+    if saved is not None:
+        label = "Codex 可能已更新，原有 CLI " if source == "codex" else f"{name} 的 CLI "
+        raise HubError("CLI_REVERIFY_REQUIRED", label + "缓存路径失效或程序已变化，请点击重新核验 CLI")
+    raise HubError("NOT_CONFIGURED", f"未找到可用的本机 {name or source}，请检查 CLI 安装及 PATH")
 
 
 def default_profile(paths, source):
@@ -149,11 +186,13 @@ def source_identity(codex, profile, binary, desktop):
 
 
 class _History:
-    def __init__(self, codex, profile, workspace, binary, proc, job, *, desktop=False):
+    def __init__(self, codex, profile, workspace, binary, proc, job, *, desktop=False,
+                 stderr=lambda: (b"", False), cancel_event=None):
         self.desktop = desktop
         self.codex, self.profile, self.workspace, self.binary = codex, profile, workspace, binary
         self.proc, self.job, self.serial = proc, job, 0
-        self.cancelled = threading.Event()
+        self.cancelled = cancel_event or threading.Event()
+        self.stderr = stderr
         if codex:
             self._call("initialize", dict(clientInfo=_CLIENT))
             self._send(dict(method="initialized", params={}))
@@ -176,20 +215,49 @@ class _History:
         self.proc.stdin.write((compact(dict(jsonrpc="2.0", **frame)) + "\n").encode())
         self.proc.stdin.flush()
 
+    def _cli_failure(self, reason):
+        # CLI 原文可能回显对话或凭证。只保留可识别的故障类别。
+        raw, failed = self.stderr()
+        tail = raw.decode("utf-8", errors="replace").lower()
+        if failed:
+            reason += "，读取宿主诊断输出时发生管道故障"
+        if re.search(r"\b(?:unauthorized|not logged in|authentication failed|login required)\b", tail):
+            reason += "，请检查宿主登录状态"
+        elif re.search(r"\b(?:permission denied|access is denied)\b", tail):
+            reason += "，宿主报告访问被拒绝"
+        elif re.search(r"\b(?:unknown option|unexpected argument|unrecognized option)\b", tail):
+            reason += "，宿主不支持请求的启动参数，请更新并重新核验 CLI"
+        elif tail:
+            reason += "，宿主输出了诊断信息"
+        return HubError("CLI_ERROR", reason)
+
     def _call(self, method, params, update=None):
         self.serial += 1
-        timer = threading.Timer(_TIMEOUT, self.cancel)
+        expired = threading.Event()
+
+        def timeout():
+            expired.set()
+            self.job.terminate()
+
+        timer = threading.Timer(_TIMEOUT, timeout)
         timer.start()
+        reason = "历史 CLI 返回的协议帧过多"
         try:
             self._send(dict(id=self.serial, method=method, params=params))
             left = _MAX_BYTES
             for _ in range(8192):
                 raw = self.proc.stdout.readline(left + 1)
                 left -= len(raw)
-                if not raw or left < 0 or self.cancelled.is_set():
+                if not raw:
+                    code = self.proc.poll()
+                    reason = "历史 CLI 提前关闭连接" + (f"（退出码 {code}）" if code is not None else "")
+                    break
+                if left < 0:
+                    reason = "历史 CLI 响应超过大小上限"
                     break
                 frame = json.loads(raw)
                 if not isinstance(frame, dict):
+                    reason = "历史 CLI 返回了无效协议帧"
                     break
                 if "method" in frame:
                     if "id" in frame:
@@ -197,18 +265,36 @@ class _History:
                     if update is not None and frame["method"] == "session/update":
                         update(frame["params"])
                     continue
-                if (frame.get("id") != self.serial or "error" in frame
-                        or not isinstance(frame.get("result"), dict)):
+                if frame.get("id") != self.serial:
+                    reason = "历史 CLI 响应与当前请求不匹配"
+                    break
+                if "error" in frame:
+                    error = frame["error"]
+                    code = error.get("code") if isinstance(error, dict) else None
+                    hint = {-32601: "宿主版本不支持此查询", -32602: "宿主拒绝了查询参数",
+                            -32603: "宿主处理请求时发生内部错误"}
+                    reason = hint.get(code, "宿主拒绝了历史查询") if type(code) is int else "宿主拒绝了历史查询"
+                    if type(code) is int and -32768 <= code <= 32767:
+                        reason += f"（JSON-RPC {code}）"
+                    break
+                if not isinstance(frame.get("result"), dict):
+                    reason = "历史 CLI 返回了无效的查询结果"
+                    break
+                if self.cancelled.is_set() or expired.is_set():
                     break
                 return frame["result"]
-        except (OSError, ValueError, RecursionError, KeyError, TypeError):
-            pass
+        except OSError:
+            reason = "历史 CLI 通信管道读写失败"
+        except (ValueError, RecursionError, KeyError, TypeError):
+            reason = "历史 CLI 返回的数据格式无效"
         finally:
             timer.cancel()
             timer.join()
         if self.cancelled.is_set():
-            raise HubError("CANCELLED", "历史读取已取消或超时")
-        _unavailable()
+            raise HubError("CANCELLED", "历史读取已取消")
+        if expired.is_set():
+            raise HubError("TIMEOUT", "历史 CLI 响应超时，请重新核验连接")
+        raise self._cli_failure(reason)
 
     def recent(self, limit=5):
         if type(limit) is not int or not 1 <= limit <= 5:
@@ -351,8 +437,30 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
     with tempfile.TemporaryDirectory(dir=scratch_root, prefix=".history-") as folder, WinJobObject() as job:
         temp = Path(folder)
         (temp / ".git").mkdir()
-        with job.spawn([str(binary), *options], cwd=temp, env=_environment(profile, temp, codex),
-                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        with job.spawn(
+                [str(binary), *options], cwd=temp, env=_environment(profile, temp, codex),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            tail = bytearray()
+            drained = threading.Event()
+            stderr_failed = False
+
+            def drain_stderr():
+                nonlocal stderr_failed
+                try:
+                    while chunk := proc.stderr.read1(4096):
+                        tail.extend(chunk)
+                        del tail[:-8192]
+                except OSError:
+                    stderr_failed = True
+                finally:
+                    drained.set()
+
+            def stderr_snapshot():
+                drained.wait(.05)
+                return bytes(tail), stderr_failed
+
+            reader = threading.Thread(target=drain_stderr, daemon=True, name="MemoBridge-history-stderr")
+            reader.start()
             done = threading.Event()
             watcher = None
             if cancel_event is not None:
@@ -365,9 +473,11 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
                 watcher = threading.Thread(target=watch, daemon=True, name="MemoBridge-history-cancel")
                 watcher.start()
             try:
-                yield _History(codex, profile, workspace, binary, proc, job, desktop=desktop)
+                yield _History(codex, profile, workspace, binary, proc, job, desktop=desktop,
+                               stderr=stderr_snapshot, cancel_event=cancel_event)
             finally:
                 done.set()
                 if watcher is not None:
                     watcher.join()
                 job.terminate()
+                reader.join()

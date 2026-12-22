@@ -6,12 +6,11 @@ import os
 from pathlib import Path
 import re
 import time
-import tomllib
 from types import MappingProxyType
 import unicodedata
 import uuid
 
-from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, project_path, runtime
+from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, project_path, runtime, test_host
 from .db import file_lock
 from .models import HubError, invalid, is_uuid4, line
 
@@ -50,6 +49,16 @@ _RETIRED_DEFAULTS = {
               notes="预留接入槽位，可切换模板或按平台要求适配。")
     for key, name in (("dsh", "DSH"), ("workbuddy", "WorkBuddy"))
 }
+_HOST_DEFAULTS = BUILTIN_PLATFORMS | {
+    host: _builtin(host, _RETIRED_DEFAULTS[host]["name"]) for host in ("workbuddy", "dsh")
+}
+_DISCOVERY = {
+    "codex": ("CODEX_HOME", ".codex"),
+    "antigravity": ("GEMINI_HOME", ".gemini/antigravity"),
+    "workbuddy": (None, ".workbuddy"),
+    "dsh": ("DSH_HOME", ".dsh"),
+}
+_CLI_ADAPTERS = dict(codex="codex_cli", antigravity="agy_cli", workbuddy="workbuddy_cli", dsh="dsh_cli")
 
 
 def validate_platform_id(value):
@@ -302,42 +311,39 @@ def list_platforms(root=None):
     return [_card(paths, item) for item in _read(paths.user_root).values()]
 
 
-def _host_servers(paths, host, raw):
-    """只读已登记根内的指定文件，不跟随配置中的程序、参数或路径。"""
-    from .catalog import plain_file
-    from .prompts import MAX_FILE_BYTES, _read_bytes, resolve_host_root_dir
+def _inspect_host(hub, item, roots):
+    from .platform_sync import _Host
 
-    directory = resolve_host_root_dir(raw, hub_root=paths)
-    codex = host == "codex"
-    if host == "dsh":
-        invalid("DSH 仅支持服务矩阵只读检测与补丁导出")
-    files = PLATFORM_CAPABILITIES.get(host, PLATFORM_CAPABILITIES["antigravity"])["files"]
-    for name in files:
-        try:
-            path = checked_path(directory / name)
-            text = _read_bytes(path, plain_file(path), MAX_FILE_BYTES).decode("utf-8-sig")
-        except FileNotFoundError:
-            continue
-        doc = tomllib.loads(text) if codex else json.loads(text, object_pairs_hook=_unique_object)
-        if not isinstance(doc, dict):
-            invalid("宿主配置不可识别")
-        servers = doc.get("mcp_servers" if codex else "mcpServers", {})
-        if not isinstance(servers, dict):
-            invalid("宿主服务表不可识别")
-        return servers
-    return {}
+    host = item["id"]
+    layout = PLATFORM_CAPABILITIES.get(host)
+    if layout is None:
+        toml = item["format"] == "mcp_toml"
+        layout = dict(format="toml" if toml else "json",
+                      files=("config.toml",) if toml else ("mcp.json", "mcp_config.json"))
+    return _Host(hub, host, roots, layout=layout)
 
 
-def _host_health(paths, item, roots):
+def _host_health(paths, item, inspected, *, registered):
     host = item["id"]
     result = dict(id=host, name=item["name"], status="unregistered", read="unknown", write="unknown",
                   duplicate_root=False, old_path=False, reload=False)
-    if host not in roots:
+    if not registered:
         return result
+    if inspected.status != "unconfigured":
+        return dict(result, status="offline" if inspected.status == "offline" else "unavailable")
     try:
-        servers = _host_servers(paths, host, roots[host])
+        servers = inspected.servers
+        names = tuple(dict.fromkeys((item["server_name"], DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME)))
+        if host == "dsh":
+            entries = [servers[name] for name in names if name in servers]
+            if len(entries) > 1:
+                return dict(result, status="conflict")
+            if entries:
+                enabled = entries[0].get("enabled", True) and not entries[0].get("disabled", False)
+                return dict(result, status="configured" if enabled else "disabled")
+            return dict(result, status="missing")
         found = {}
-        for key in dict.fromkeys((item["server_name"], DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME)):
+        for key in names:
             if key not in servers:
                 continue
             entry = servers[key]
@@ -384,11 +390,120 @@ def _host_health(paths, item, roots):
         return dict(result, status="unavailable")
 
 
+def _isolated(paths):
+    return paths.isolated or test_host() is not None
+
+
+def _discovery_paths(host):
+    variable, fallback = _DISCOVERY[host]
+    override = os.getenv(variable) if variable else None
+    paths = []
+    if override and Path(override).is_absolute():
+        base = Path(override)
+        paths.append(base)
+        if host == "antigravity" and base.name.casefold() != "antigravity":
+            paths.insert(0, base / "antigravity")
+    paths.append(Path.home() / fallback)
+    return dict.fromkeys(paths)
+
+
+def _mcp_summary(inspected):
+    if inspected.status == "unconfigured":
+        return "configured" if inspected.servers else "unconfigured"
+    return inspected.status
+
+
+def _discover(hub, item, registered, inspected):
+    host = item["id"]
+    if host not in _DISCOVERY or _isolated(hub.runtime):
+        return []
+    candidates, files = [], set()
+    for directory in _discovery_paths(host):
+        source = inspected if registered and directory == Path(registered) else _inspect_host(
+            hub, item, {host: str(directory)})
+        if source.status == "offline":
+            continue
+        if source.raw is not None:
+            if source.path in files:
+                continue
+            files.add(source.path)
+        candidates.append(dict(path=str(directory), mcp=_mcp_summary(source)))
+    return candidates
+
+
+def _root_status(registered, inspected, candidates, health):
+    if registered:
+        if inspected.status == "offline":
+            return "offline"
+        if inspected.status != "unconfigured" or health["status"] in ("conflict", "unavailable"):
+            return "conflict"
+        return "registered" if inspected.servers else "unconfigured"
+    if not candidates:
+        return "not_found"
+    configured = [entry for entry in candidates if entry["mcp"] == "configured"]
+    if len(configured) > 1 or any(entry["mcp"] in ("unreadable", "unsupported") for entry in candidates):
+        return "conflict"
+    return "discovered" if configured else "unconfigured"
+
+
+def platform_overview(hub):
+    from .platform_sync import mcp_matrix, _snippet
+    from .prompts import get_prompt_roots, resolve_host_layout
+
+    roots = get_prompt_roots(hub.runtime)["host_roots"]
+    saved = _read(hub.root)
+    cards, known = {}, []
+    for host, item in (_HOST_DEFAULTS | saved).items():
+        registered = roots.get(host)
+        inspected = _inspect_host(hub, item, roots)
+        if host in PLATFORM_CAPABILITIES:
+            known.append(inspected)
+        candidates = _discover(hub, item, registered, inspected)
+        health = _host_health(hub.runtime, item, inspected, registered=registered)
+        status = _root_status(registered, inspected, candidates, health)
+        card = _card(hub.runtime, item)
+        if host == "dsh":
+            cfg = json.loads(card["previews"]["mcp_json"])["mcpServers"]
+            card["previews"]["yaml_patch"] = _snippet(host, {
+                name: dict(entry, disabled=False) for name, entry in cfg.items()})
+            card["format"] = "yaml_patch"
+        cards[host] = dict(card, root=registered, root_status=status, candidates=candidates,
+                           mcp=_mcp_summary(inspected), config_file=inspected.relative,
+                           health=health, cli=hub.platform_probes.get(host, {
+                               "status": "unchecked" if host in _CLI_ADAPTERS else "unsupported"}),
+                           rules_writable=resolve_host_layout(host).rules_file is not None,
+                           builtin_host=host in PLATFORM_CAPABILITIES, template_registered=host in saved)
+    return dict(platforms=cards, matrix=mcp_matrix(hub, hosts=known))
+
+
+def probe_platform(hub, platform_id, *, refresh=False):
+    from .prompts import get_prompt_roots
+    from .roundtable.adapters import get_adapter
+
+    host = validate_platform_id(platform_id)
+    item = _get(_HOST_DEFAULTS | _read(hub.root), host)
+    roots = get_prompt_roots(hub.runtime)["host_roots"]
+    adapter = _CLI_ADAPTERS.get(host)
+    if not adapter or _isolated(hub.runtime):
+        cli = dict(status="unsupported" if not adapter else "isolated")
+    else:
+        try:
+            get_adapter(adapter, hub.runtime, {}).check_execution(refresh=refresh)
+            cli = dict(status="available")
+        except HubError as exc:
+            cli = dict(status="unavailable" if exc.code == "NOT_CONFIGURED" else "failed")
+        except (OSError, ValueError):
+            cli = dict(status="failed")
+    hub.platform_probes[host] = cli
+    return dict(id=host, cli=cli,
+                health=_host_health(hub.runtime, item, _inspect_host(hub, item, roots),
+                                    registered=host in roots))
+
+
 def host_health(hub):
     """配置证据和接力授权分列，不启动宿主，不模拟一次记忆写入。"""
     from importlib.metadata import PackageNotFoundError, version
 
-    from .config import test_host
     from .history import History, _fingerprint
     from .prompts import get_prompt_roots
     from .version import VERSION
@@ -396,7 +511,10 @@ def host_health(hub):
     if test_host() is not None and not hub.runtime.isolated:
         invalid("隔离模式必须指定模拟宿主")
     roots = get_prompt_roots(hub.runtime)["host_roots"]
-    hosts = [_host_health(hub.runtime, item, roots) for item in _read(hub.root).values()]
+    items = _read(hub.root)
+    items.update({host: item for host, item in _HOST_DEFAULTS.items() if host in roots and host not in items})
+    hosts = [_host_health(hub.runtime, item, _inspect_host(hub, item, roots), registered=host in roots)
+             for host, item in items.items()]
     history = History(hub)
     relay = history.status()
     grants = history._load()

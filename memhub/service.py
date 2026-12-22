@@ -15,7 +15,7 @@ from . import lineage, receipts
 from .config import checked_path, overlaps, runtime
 from .db import SCHEMA_VERSION, Database, file_lock, invalid_parents
 from .local_state import LocalState, project_binding, project_stamp
-from .models import (KINDS, LEVELS, REQUIRED_SLOT, STATES, HubError, compact, evidence_json, expiration, fault, flag,
+from .models import (KINDS, LEVELS, REQUIRED_SLOT, STATES, HubError, compact, diagnostic_error, evidence_json, expiration, fault, flag,
                      invalid, is_uuid4, line, meta_revision, now, validate_body, validate_tags, visibility_value, weight)
 from .scope import is_reserved_scope, project_path_key, resolve_scope, validate_project_path
 
@@ -192,6 +192,7 @@ class Service:
         self._sessions = OrderedDict()
         self._session_lock = threading.Lock()
         self._steward_lock = threading.Lock()
+        self.platform_probes = {}
         if initialize:
             from .installation import create_layout, read_layout, upgrade_installed
 
@@ -243,6 +244,14 @@ class Service:
     def mcp_matrix(self):
         from .platform_sync import mcp_matrix
         return mcp_matrix(self)
+
+    def platform_overview(self):
+        from .platforms import platform_overview
+        return platform_overview(self)
+
+    def probe_platform(self, platform_id, *, refresh=False):
+        from .platforms import probe_platform
+        return probe_platform(self, platform_id, refresh=refresh)
 
     def set_mcp_enabled(self, host_id, server, enabled, *, authorized=False):
         from .platform_sync import set_mcp_enabled
@@ -1220,15 +1229,16 @@ class Service:
         if not self._writable or not builtin_config(self)["timeline"]["enabled"]:
             return
         try:
-            if cancel_event is None:
-                self.archive.refresh()
-            else:
-                self.archive.refresh(cancel_event=cancel_event)
+            report = self.archive.refresh() if cancel_event is None else self.archive.refresh(cancel_event=cancel_event)
         except Exception as exc:
-            builtin_result(self, "timeline", error=str(exc), backlog=1)
+            builtin_result(self, "timeline", error=diagnostic_error(exc)["message"], backlog=1)
             raise
-        if cancel_event is None or not cancel_event.is_set():
-            builtin_result(self, "timeline")
+        if report["status"] != "cancelled":
+            failures = report["failures"]
+            reason = "；".join(f"{row['platform']}/{row['surface']}：{row['reason']}" for row in failures)
+            builtin_result(self, "timeline", error=reason or None, backlog=len(failures), failures=failures,
+                           runtime_state=report["status"])
+        return report
 
     def steward_tick(self, *, cancel_event=None):
         """后台空闲节拍，与手动请求共用同一入口。"""
@@ -1250,9 +1260,9 @@ class Service:
         report = {}
         if not cancel_event.is_set() and config["timeline"]["enabled"] and self.archive.grants():
             try:
-                self.refresh_timeline(cancel_event=cancel_event)
+                report["timeline"] = self.refresh_timeline(cancel_event=cancel_event)
             except (HubError, OSError, sqlite3.Error) as exc:
-                report["timeline"] = str(exc)
+                report["timeline"] = diagnostic_error(exc)
         live = config["live_brief_sync"]
         if not cancel_event.is_set() and live["enabled"]:
             failures = []
@@ -1262,7 +1272,7 @@ class Service:
                     return report
                 try:
                     result = self.rule_propose_or_apply(host_id=host, zone="l0", change="routine",
-                        content=render_l0_pointer(self), reason="同步活跃简报导航")
+                        content=render_l0_pointer(self), reason="同步活跃简报导航", automatic=True)
                     report["live_brief_sync"][host] = result["status"]
                     if result["status"] == "proposed":
                         failures.append(f"{host} 等待确认")
@@ -1271,14 +1281,17 @@ class Service:
             steward.builtin_result(self, "live_brief_sync", error="，".join(failures) or None,
                                    backlog=len(failures))
         if not cancel_event.is_set() and config["dreaming"]["enabled"]:
+            from .coordination import read_state
+            dream = Dreaming(self, executor=steward.dream_executor(self, cancel_event=cancel_event))
+            failure = None
             try:
-                dream = Dreaming(self, executor=steward.dream_executor(self, cancel_event=cancel_event))
                 state = dream.backfill(idle=lambda: not cancel_event.is_set() and steward.is_idle(self))
-                report["dreaming"] = state
-                steward.builtin_result(self, "dreaming", backlog=state["pending"])
-            except (HubError, OSError, sqlite3.Error) as exc:
-                report["dreaming"] = str(exc)
-                steward.builtin_result(self, "dreaming", error=str(exc), backlog=1)
+            except Exception as exc:
+                state = read_state(dream.path) or {}
+                failure = diagnostic_error(exc)
+                state = dict(state, failure=failure)
+            steward.dreaming_result(self, failure=failure if "current_error" not in state else None)
+            report["dreaming"] = state
         if not cancel_event.is_set():
             report["custom_patrols"] = manage(self, "tick", cancel_event=cancel_event)
         return report

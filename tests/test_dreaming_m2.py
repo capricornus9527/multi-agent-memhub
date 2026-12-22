@@ -4,6 +4,8 @@ from memhub.about_me import build_about_me
 from memhub.archive import _hash
 from memhub.briefing import build_brief
 from memhub.dreaming import Dreaming
+from memhub import steward
+from memhub.coordination import read_state
 from memhub.models import HubError
 from tests.common import HubCase
 from tests.test_archive_m1 import chat
@@ -25,6 +27,54 @@ class DreamingTests(HubCase):
 
     def sync(self, *rows):
         self.archive.sync("codex", rows=rows, account_sig="a")
+
+    def test_tick_reports_real_backlog_and_clears_current_error_after_success(self):
+        self.sync(chat("1"), chat("2"), chat("3"), chat("4"))
+        steward.configure_groups(self.hub, builtin={"timeline": {"enabled": False}, "dreaming": {"enabled": True}},
+                                 models={"L2": {"enabled": True}})
+        good = dict(keywords=["计算资源", "显存", "云算力"])
+
+        def fail(_):
+            raise HubError("CLI_ERROR", "宿主连接拒绝 token=synthetic-private")
+
+        with patch("memhub.steward.dream_executor", return_value=lambda _: good), \
+                patch("memhub.steward.is_idle", return_value=False):
+            self.assertEqual(self.hub.steward_tick()["dreaming"]["pending"], 4)
+            self.assertIsNone(steward.groups(self.hub)["builtin"]["dreaming"]["last_success"])
+        with patch("memhub.steward.dream_executor", return_value=fail), \
+                patch("memhub.steward.is_idle", return_value=True):
+            state = self.hub.steward_tick()["dreaming"]
+            self.assertEqual(state["current_error"], dict(code="CLI_ERROR", message="宿主连接拒绝 [已脱敏:密钥]",
+                                                         platform="codex", level="L2", stage="extract"))
+            runtime = steward.groups(self.hub)["builtin"]["dreaming"]
+            self.assertEqual(runtime["backlog"], 4)
+            self.assertEqual(runtime["reason"], state["error"])
+            self.assertIsNone(runtime["last_success"])
+        with patch("memhub.steward.dream_executor", return_value=lambda _: good), \
+                patch("memhub.steward.is_idle", return_value=True):
+            state = self.hub.steward_tick()["dreaming"]
+        self.assertEqual(state["pending"], 1)
+        self.assertIsNone(state["current_error"])
+        self.assertIsNone(state["error"])
+        self.assertEqual(state["last_error"]["code"], "CLI_ERROR")
+        runtime = steward.groups(self.hub)["builtin"]["dreaming"]
+        self.assertEqual((runtime["backlog"], runtime["last_success"]), (1, state["last_success"]))
+        self.assertIsNotNone(runtime["last_success"])
+
+    def test_changing_model_invalidates_error_without_losing_history(self):
+        self.sync(chat("1"))
+
+        def fail(_):
+            raise HubError("CLI_ERROR", "无头模式不受支持")
+
+        self.dream.executor = fail
+        with self.assertRaises(HubError):
+            self.dream.backfill()
+        steward.configure_groups(self.hub, models={"L3": {"model": "different"}})
+        state = read_state(self.dream.path)
+        self.assertIsNone(state["current_error"])
+        self.assertEqual(state["last_error"]["message"], "无头模式不受支持")
+        self.assertEqual(state["pending"], 1)
 
     def test_incremental_keywords_and_dismiss(self):
         old = chat("1")

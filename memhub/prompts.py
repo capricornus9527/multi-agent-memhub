@@ -14,7 +14,7 @@ import uuid
 import _winapi
 
 from .catalog import external_source, open_file, plain_directory, plain_file, verified_info
-from .config import checked_path, data_path, protected_storage, runtime
+from .config import checked_path, data_path, protected_storage, runtime, test_host
 from .db import file_lock
 from .local_state import LocalState, unique_keys
 from .models import HubError, compact, invalid, line, now
@@ -23,9 +23,9 @@ from .models import HubError, compact, invalid, line, now
 @dataclass(frozen=True)
 class HostLayout:
     host_id: str
-    rules_file: str
+    rules_file: str | None
     extra_host_rules_glob: str | None
-    skills_dir: str
+    skills_dir: str | None
 
 
 HOST_LAYOUTS = MappingProxyType({
@@ -50,6 +50,8 @@ def validate_host_id(host_id):
 
 def resolve_host_layout(host_id, *, layouts=HOST_LAYOUTS):
     validate_host_id(host_id)
+    if host_id == "dsh":
+        return HostLayout(host_id, None, None, None)
     if host_id not in layouts:
         return HostLayout(host_id, "AGENTS.md", None, "skills")
     layout = layouts[host_id]
@@ -202,12 +204,16 @@ def is_reparse_or_link(path: Path):
                 or os.path.isjunction(path))
 
 
-def resolve_host_root_dir(raw_path, *, hub_root):
+def resolve_host_root_dir(raw_path, *, hub_root, detect_offline=False):
     raw = str(raw_path) if isinstance(raw_path, Path) else raw_path
     paths = runtime(hub_root)
+    if detect_offline and not paths.isolated and test_host() is not None:
+        invalid("隔离模式必须指定模拟宿主")
     path = external_source(paths, _single_line(raw, "宿主目录"))
     for protected in protected_storage(paths):
         checked_path(protected)
+    if detect_offline:
+        checked_path(path).lstat()
     return plain_directory(path)
 
 
@@ -253,20 +259,52 @@ def get_prompt_roots(root, *, layouts=HOST_LAYOUTS):
     return {key: state[key] for key in ("host_roots", "host_only_overrides")}
 
 
-def set_host_root(root, host_id, path, *, layouts=HOST_LAYOUTS):
+@contextmanager
+def host_rules_lock(root):
+    with _pinned_dir(root, "rules") as directory, file_lock(data_path(directory, "sync.lock")):
+        yield directory
+
+
+_ANY_ROOT = object()
+
+
+def _change_host_root(root, host, path, expected_path, layouts):
+    from .coordination import read_state, save_state
+
+    with host_rules_lock(root), _pinned_dir(root, "steward") as steward:
+        with file_lock(data_path(steward, "groups.lock")):
+            def change(roots):
+                previous = roots.get(host)
+                if expected_path is not _ANY_ROOT and expected_path != previous:
+                    raise HubError("VERSION_CONFLICT", "宿主目录已在另一窗口修改，请重新核对")
+                target = None if path is None else str(resolve_host_root_dir(path, hub_root=root))
+                if previous == target:
+                    return roots
+                settings = data_path(steward, "groups.json")
+                saved = read_state(settings) or {}
+                live = saved.get("builtin", {}).get("live_brief_sync", {})
+                if host in live.get("hosts", []):
+                    live["hosts"] = [item for item in live["hosts"] if item != host]
+                # 先撤权并推进修订，再发布新目录。换回同一路径也需要重新确认。
+                saved["host_roots_revision"] = uuid.uuid4().hex
+                save_state(settings, saved)
+                if target is None:
+                    return {key: value for key, value in roots.items() if key != host}
+                return roots | {host: target}
+
+            state = _local_state(root, layouts)
+            return dict(host_roots=state.edit_host_roots(change))
+
+
+def set_host_root(root, host_id, path, *, layouts=HOST_LAYOUTS, expected_path=_ANY_ROOT):
     host = resolve_host_layout(host_id, layouts=layouts).host_id
-    path = resolve_host_root_dir(path, hub_root=root)
-    with _pinned_dir(root):
-        state = _local_state(root, layouts)
-        return dict(host_roots=state.edit_host_roots(lambda roots: roots | {host: str(path)}))
+    if path is None:
+        invalid("请提供宿主目录")
+    return _change_host_root(root, host, path, expected_path, layouts)
 
 
-def remove_host_root(root, host_id, *, layouts=HOST_LAYOUTS):
-    host = validate_host_id(host_id)
-    with _pinned_dir(root):
-        state = _local_state(root, layouts)
-        return dict(host_roots=state.edit_host_roots(
-            lambda roots: {h: path for h, path in roots.items() if h != host}))
+def remove_host_root(root, host_id, *, layouts=HOST_LAYOUTS, expected_path=_ANY_ROOT):
+    return _change_host_root(root, validate_host_id(host_id), None, expected_path, layouts)
 
 
 def update_host_only_override(root, asset_id, *, action):
@@ -415,6 +453,8 @@ class _HostScan:
 
     def scan(self, threshold, aux_paths):
         assets = {}
+        if self.layout.rules_file is None:
+            return assets
         rules = self.file(self.base / self.layout.rules_file, markdown=True, capture_source=aux_paths is not None)
         if rules:
             if rules.get("chars", 0) > threshold:
@@ -539,7 +579,8 @@ class GovernanceBaseline:
             if (config["host_roots"] != expected_roots
                     or config["host_only_overrides"] != expected_overrides):
                 return []
-            hosts = sorted(config["host_roots"])
+            hosts = sorted(host for host in config["host_roots"]
+                           if resolve_host_layout(host, layouts=self.layouts).rules_file is not None)
             data = self.read_readonly()
             assets = data["assets"]
             advanced, new_files, old_files = [], {}, []
@@ -650,7 +691,7 @@ def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
                      char_warn_threshold=GLOBAL_RULES_CHAR_WARN_THRESHOLD, _aux_paths=None):
     config = get_prompt_roots(root, layouts=layouts)
     roots = config["host_roots"]
-    hosts = sorted(roots)
+    hosts = sorted(host for host in roots if resolve_host_layout(host, layouts=layouts).rules_file is not None)
     assets, excluded, unavailable = {}, [], []
     report = dict(**config, assets=assets, excluded=excluded, unavailable_hosts=unavailable, drift_fp=None)
     if not hosts:

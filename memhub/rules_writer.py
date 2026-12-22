@@ -12,7 +12,6 @@ import uuid
 from . import prompts, sync
 from .catalog import plain_file
 from .config import data_path
-from .db import file_lock
 from .models import HubError, invalid, now
 from .scope import validate_project_path
 
@@ -51,7 +50,7 @@ def _read(path):
 def _locked(hub):
     if not hub._writable:
         raise HubError("FORBIDDEN", "只读模式不能变更规则")
-    with prompts._pinned_dir(hub.runtime, "rules") as root, file_lock(root / "sync.lock"):
+    with prompts.host_rules_lock(hub.runtime) as root:
         for item in data_path(root, "intents").glob("*.json"):
             op = _load(item)
             path = Path(op["path"])
@@ -100,6 +99,8 @@ def _target(hub, host, workspace):
             invalid("仅接受已绑定的活跃项目目录")
         return Path(root) / "AGENTS.md"
     layout = prompts.resolve_host_layout(host)
+    if layout.rules_file is None:
+        invalid("该宿主不支持通用规则写入")
     source = prompts.get_prompt_roots(hub.runtime)["host_roots"].get(host)
     if not source:
         invalid("未绑定规则宿主")
@@ -235,7 +236,7 @@ def policy(hub):
 
 
 def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
-                     content, change="new_principle", reason, expected_sha256=None):
+                     content, change="new_principle", reason, expected_sha256=None, automatic=False):
     if change not in ("explicit", "mechanical", "routine", "redline", "authorization",
                       "cross_layer", "conflict", "new_principle", "invalid_path"):
         invalid("无效规则变更类别")
@@ -253,7 +254,14 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
     if prompts.managed_ranges(content) or re.search(r"^##\s+宿主专属", content, re.M):
         invalid("正文不能携带分区标记")
     with _locked(hub) as root:
-        hosts = list(prompts.get_prompt_roots(hub.runtime)["host_roots"]) if host_id == "*" else [host_id]
+        if automatic:
+            from .steward import builtin_config
+
+            live = builtin_config(hub)["live_brief_sync"]
+            if not live["enabled"] or host_id not in live["hosts"]:
+                return dict(status="skipped")
+        hosts = [host for host in prompts.get_prompt_roots(hub.runtime)["host_roots"]
+                 if prompts.resolve_host_layout(host).rules_file is not None] if host_id == "*" else [host_id]
         if not hosts:
             invalid("没有已绑定宿主")
         ops = []

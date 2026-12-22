@@ -10,14 +10,14 @@ import threading
 import uuid
 import time
 
-from . import platforms, receipts, model_catalog
+from . import platforms, prompts, receipts, model_catalog
 from .archive_collectors import _default_path, _dsh_file
 from .config import checked_path, data_path, test_host
 from .context_pack import redact_outbound_text
 from .coordination import save_state, read_state
 from .db import file_lock
 from .local_state import project_binding, unique_keys
-from .models import HubError, compact, invalid, line, meta_revision, now, validate_body
+from .models import HubError, compact, diagnostic_error, invalid, line, meta_revision, normalize_runtime_errors, now, validate_body
 
 
 def _hash(value):
@@ -68,7 +68,8 @@ def _snapshot(hub, db, scopes):
 
 
 def _page(state, current, limit):
-    seen = state["seen"]
+    scopes = set(state["scopes"])
+    seen = {mid: mark for mid, mark in state["seen"].items() if mark["scope"] in scopes or mid in current}
     changed = sorted(mid for mid in seen.keys() | current.keys() if seen.get(mid) != current.get(mid))
     page = {mid: current.get(mid) for mid in changed[:limit]}
     token = _hash([state["nonce"], state.get("batch", {}).get("id"), page]) if page else None
@@ -179,6 +180,7 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
             if state and state.get("enabled"):
                 if state["host"] != host:
                     raise HubError("FORBIDDEN", "请选择已启用的管家平台")
+                _update_policy(hub, state, {})
                 state["enabled"] = False
                 save_state(path, state)
             return dict(status="disabled")
@@ -186,20 +188,35 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
             if not isinstance(scopes, list) or not scopes:
                 invalid("首次整理需要明确选择范围")
             scopes = sorted({line(scope, "scope") for scope in scopes})
+            if policy is not None:
+                _policy(state or {}, policy)
             if state and state.get("enabled"):
                 _authorize(hub, state, host)
+            owner = _owner(hub, host)
+            if state and state["host"] == host and state["owner"] == owner:
                 if scopes != state["scopes"]:
-                    invalid("调整范围前请先停用原设置")
-            elif (state and state["host"] == host and scopes == state["scopes"]
-                  and state["owner"] == _owner(hub, host)):
-                state.update(enabled=True, policy=_DEFAULTS.copy())
+                    with hub.db.read_strict() as db:
+                        _recover(db, state)
+                    patrol = _Patrol(hub, state, path, executor)
+                    if patrol.data.get("flight"):
+                        patrol.recover()
+                    state.update(scopes=scopes, nonce=uuid.uuid4().hex)
+                    state.pop("batch", None)
+                    rows = _rows(hub, state)
+                    for card in patrol.data["proposals"]:
+                        if not _in_scope(card, rows):
+                            card["out_of_scope"] = True
+                    patrol.data.pop("next", None)
+                state["enabled"] = True
             else:
                 upgrade = (state or {}).get("patrol", {}).get("next_upgrade", 0)
-                state = dict(enabled=True, host=host, owner=_owner(hub, host), scopes=scopes,
+                if state:
+                    _update_policy(hub, state, {})
+                state = dict(enabled=True, host=host, owner=owner, scopes=scopes,
                              nonce=uuid.uuid4().hex, seen={}, patrol=dict(seen={}, checks={}, proposals=[],
                                                                        recent=[], next_upgrade=upgrade))
+            _update_policy(hub, state, policy if policy is not None else {})
             if policy is not None:
-                state["policy"] = _policy(state, policy)
                 if "interval_hours" in policy or "interval_days" in policy:
                     state.get("patrol", {}).pop("next", None)
             save_state(path, state)
@@ -250,14 +267,15 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
         return dict(status="applied", review_id=review_id, processed=len(choices))
 
 _DEFAULTS = dict(enabled=False, interval_hours=120, interval_days=5, cooldown_minutes=30, min_remaining=20,
-                 models=False, auto_upgrade=False, light_model="", strong_model="")
+                 auto_upgrade=False)
+_LEGACY_MODELS = dict(models=False, light_model="", strong_model="")
 
 
 def _policy(state, changes):
-    if not isinstance(changes, dict) or changes.keys() - _DEFAULTS.keys():
+    if not isinstance(changes, dict) or changes.keys() - (_DEFAULTS.keys() | _LEGACY_MODELS.keys()):
         invalid("未知巡检配置")
     saved = state.get("policy", {})
-    config = _DEFAULTS | saved | changes
+    config = _DEFAULTS | {key: value for key, value in (saved | changes).items() if key in _DEFAULTS}
     # 新提交的天数覆盖旧小时值。非旧版可表达的间隔不返回失真的天数。
     source = changes if "interval_hours" in changes or "interval_days" in changes else saved
     if "interval_days" in source:
@@ -266,11 +284,7 @@ def _policy(state, changes):
             invalid("interval_days 需要 3..7 的整数")
         if "interval_hours" not in source:
             config["interval_hours"] = days * 24
-    for key in ("light_model", "strong_model"):
-        if not isinstance(config[key], str) or (config[key] and not re.fullmatch(
-                r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", config[key])):
-            invalid("请填写有效的模型标识或留空")
-    for key in ("enabled", "models", "auto_upgrade"):
+    for key in ("enabled", "auto_upgrade"):
         if type(config[key]) is not bool:
             invalid("巡检开关须为布尔值")
     for key, lo, hi in (("interval_hours", 1, 168), ("cooldown_minutes", 0, 1440), ("min_remaining", 1, 100)):
@@ -284,6 +298,27 @@ def _policy(state, changes):
     return config
 
 
+def _update_policy(hub, state, changes):
+    config = _policy(state, changes)
+    previous = state.get("policy", {})
+    legacy = {key: value for key, value in (previous | changes).items() if key in _LEGACY_MODELS}
+    if legacy:
+        def seed(saved, _builtin, _models):
+            routes = _settings(hub, legacy=state | {"policy": legacy})[1]
+            target = saved.setdefault("models", {})
+            for level, model_key in (("L2", "light_model"), ("L3", "strong_model")):
+                if level in target:
+                    continue
+                route = routes[level]
+                if route["enabled"] and (changes.get("models") is True
+                                         or (model_key in changes and changes[model_key] != previous.get(model_key))):
+                    _check_model_execution(hub, route)
+                target[level] = route
+
+        _update_groups(hub, seed)
+    state["policy"] = config
+
+
 class _Codex:
     """沿用圆桌的空目录、临时会话与禁用所有 MCP 的执行路径。"""
     headless = True
@@ -291,7 +326,7 @@ class _Codex:
     def __init__(self, hub, config):
         from .roundtable.adapters import CodexCliAdapter
         self.adapter = CodexCliAdapter(hub.runtime, readonly_mcps=(),
-                                       models={"fast": config["light_model"], "deep": config["strong_model"]})
+                                     models={"fast": config.get("light_model", ""), "deep": config.get("strong_model", "")})
 
     def idle_minutes(self):
         from addons.pet.providers._codex_metadata import _reader
@@ -318,6 +353,9 @@ class _Codex:
         except (HubError, OSError, RuntimeError, sqlite3.Error):
             pass
         return None
+
+    def check_execution(self, *, refresh=False):
+        return self.adapter.check_execution(refresh=refresh)
 
     def health(self):
         from addons.pet.collectors import _live_windows, _rpc_limits
@@ -368,6 +406,11 @@ def _rows(hub, state, mids=None):
 
 def _stamp(row):
     return [row["vuid"], row["meta"]]
+
+
+def _in_scope(card, rows):
+    choice = card["choice"]
+    return card["mid"] in rows and (choice["action"] != "merge" or choice["target"] in rows)
 
 
 def _plain(row):
@@ -433,7 +476,8 @@ def _maintenance(hub, path, action, host, policy, entry_id, proposal_rev, confir
     state = _load(path)
     if not state or not state.get("enabled"):
         if action in ("status", "idle"):
-            return dict(status="disabled", policy=_DEFAULTS.copy(), proposals=[], recent=[], checks={})
+            return dict(status="disabled", host=(state or {}).get("host"), scopes=(state or {}).get("scopes", []),
+                        policy=_policy(state or {}, {}), proposals=[], recent=[], checks={})
         raise HubError("NOT_CONFIGURED", "请先选择管家和范围")
     if action == "idle":
         if not state.get("policy", {}).get("enabled"):
@@ -448,7 +492,7 @@ def _maintenance(hub, path, action, host, policy, entry_id, proposal_rev, confir
             raise HubError("NOT_CONFIGURED", "管家已停用")
         _authorize(hub, state, host or state["host"])
         if action == "policy":
-            state["policy"] = _policy(state, policy)
+            _update_policy(hub, state, policy)
             state.get("patrol", {}).pop("next", None)
             save_state(path, state)
         return _Patrol(hub, state, path, executor, cancel_event).run(action, entry_id, proposal_rev)
@@ -476,7 +520,8 @@ class _Patrol:
         checks = {mid: dict(check, title=r["title"] if r["visibility"] == "shareable" else "私有项")
                   for mid, check in self.data["checks"].items() if (r := self.rows.get(mid)) and not r["archived_at"]}
         return dict(status=status, reason=self.reason, host=self.state["host"], scopes=self.state["scopes"], policy=self.config,
-                    checks=checks, proposals=[dict(card, proposal_rev=_hash(card)) for card in self.data["proposals"]],
+                    checks=checks, proposals=[dict(card, proposal_rev=_hash(card)) for card in self.data["proposals"]
+                                              if not card.get("out_of_scope") and _in_scope(card, self.rows)],
                     recent=self.data["recent"][:50],
                     last_run=self.data.get("last_run"))
 
@@ -495,13 +540,15 @@ class _Patrol:
         _authorize(self.hub, state, self.state["host"])
         mids = {item["mid"] for item in items}
         mids.update(item["duplicate_of"] for item in items if "duplicate_of" in item)
+        mids.update(choice["target"] for item in items if (choice := item.get("proposal", {})).get("action") == "merge")
         local = self.hub.local_state.project_snapshot()
         rows = _rows(self.hub, state, list(mids))
         for mid in mids:
             row = rows.get(mid)
-            scope = self.rows[mid]["scope"]
+            original = self.rows.get(mid)
+            scope = original["scope"] if original else None
             paths = self.local["paths_by_scope"].get(scope, ())
-            if (not row or _stamp(row) != _stamp(self.rows[mid]) or row["visibility"] != "shareable"
+            if (not row or not original or _stamp(row) != _stamp(original) or row["visibility"] != "shareable"
                     or row["archived_at"] or scope in local["archived_scopes"]
                     or paths != local["paths_by_scope"].get(scope, ())
                     or any(local["binding_revisions"].get(p) != self.local["binding_revisions"].get(p)
@@ -564,7 +611,7 @@ class _Patrol:
                 if action == "accept":
                     if proposal_rev != _hash(proposal):
                         raise HubError("VERSION_CONFLICT", "提案已变化，请刷新后重新核对")
-                    row = self.current(proposal["mid"], proposal["stamp"])
+                    row = self.proposal_row(proposal)
                     self.apply(row, proposal["choice"], "用户", proposal)
                 else:
                     self.data["proposals"].remove(proposal)
@@ -577,14 +624,16 @@ class _Patrol:
                 return item
         raise HubError("NOT_FOUND", "该整理记录已处理或不存在")
 
+    def proposal_row(self, card):
+        if card.get("out_of_scope") or not _in_scope(card, self.rows):
+            raise HubError("VERSION_CONFLICT", "提案已移出巡检范围，请重新巡检")
+        return self.current(card["mid"], card["stamp"])
 
     def scan(self, *, manual):
         seen, checks = self.data["seen"], self.data["checks"]
         active = {mid: r for mid, r in self.rows.items() if not r["archived_at"]
                   and r["scope"] not in self.local["archived_scopes"]}
-        for mid in (seen.keys() | checks.keys()) - active.keys():
-            seen.pop(mid, None)
-            checks.pop(mid, None)
+        # 未选中的记录仍保持上一次巡检指纹，重新纳入时只处理新增和变化。
         heads, page = {}, []
         originals = {}
         for row in sorted(active.values(), key=lambda r: (r["created_at"], r["mid"])):
@@ -594,7 +643,13 @@ class _Patrol:
         for mid, row in active.items():
             check = _inspect(self.hub, row, self.local, heads, self.clock)
             fingerprint = self.fingerprint(row, check)
-            if seen.get(mid) == fingerprint:
+            previous = seen.get(mid)
+            if previous == fingerprint:
+                continue
+            # 旧指纹用巡检策略里的模型开关，可能与真正使用的分组开关不同。
+            if previous and not previous.startswith("v2:") and any(
+                    previous == _hash([_stamp(row), check, enabled]) for enabled in (False, True)):
+                seen[mid] = fingerprint
                 continue
             if count == 20:
                 break
@@ -642,6 +697,7 @@ class _Patrol:
         if self.config["auto_upgrade"] and self.models["L3"]["enabled"] and self.ts >= self.data.get("next_upgrade", 0):
             # 同账号 L2 刚占过冷却窗口时，下一轮即使没有新记忆也要补复核。
             pending = [card for card in self.data["proposals"] if not card.get("reviewed")
+                       and not card.get("out_of_scope") and _in_scope(card, active)
                        and card["mid"] in active and _stamp(active[card["mid"]]) == card["stamp"]]
             if pending:
                 self.refine(next((c for c in pending if c["choice"]["action"] == "git"), pending[0]), automatic=True)
@@ -650,7 +706,7 @@ class _Patrol:
         return self.report("processed" if count else "unchanged")
 
     def fingerprint(self, row, check):
-        return _hash([_stamp(row), check, self.config["models"]])
+        return "v2:" + _hash([_stamp(row), check, self.models["L2"]["enabled"]])
 
     def duplicate(self, row, choice):
         other = self.rows.get(choice["target"])
@@ -667,7 +723,7 @@ class _Patrol:
                 or action == "draft" and row["scope"] != "global" and not row["scope"].startswith("domain:"))
 
     def refine(self, card, automatic):
-        row = self.current(card["mid"], card["stamp"])
+        row = self.proposal_row(card)
         payload = _outbound(row, self.data["checks"][row["mid"]])
         answer = self.invoke("L3", [dict(payload, proposal=card["choice"])])
         if answer is None:
@@ -831,8 +887,9 @@ def _group_path(hub):
     return data_path(hub.root, "data", "steward", "groups.json")
 
 
-def _settings(hub):
-    legacy = _load(data_path(hub.root, "data", "steward.json")) or {}
+def _settings(hub, *, legacy=None):
+    if legacy is None:
+        legacy = _load(data_path(hub.root, "data", "steward.json")) or {}
     policy = _policy(legacy, {})
     saved = read_state(_group_path(hub)) or {}
     builtin = dict(timeline=dict(enabled=True, cost=0), dreaming=dict(enabled=False, level="L2"),
@@ -841,10 +898,22 @@ def _settings(hub):
         builtin[key].update(item)
     models = {}
     for level, key in (("L2", "light_model"), ("L3", "strong_model")):
-        host = legacy.get("host", "codex")
-        item = dict(platform=host, model=policy[key], enabled=bool(legacy.get("enabled") and policy["models"]),
+        item = dict(platform="codex", model="", enabled=False,
                     daily_calls=6, max_chars=40000, daily_chars=240000, app_data_dir="antigravity-cli")
-        item.update(saved.get("models", {}).get(level, {}))
+        route = saved.get("models", {}).get(level)
+        if route is not None:
+            item.update(route)
+        elif _LEGACY_MODELS.keys() & legacy.get("policy", {}).keys():
+            old = _LEGACY_MODELS | legacy.get("policy", {})
+            if type(old["models"]) is not bool:
+                invalid("旧版模型开关须为布尔值")
+            item.update(platform=legacy.get("host", "codex"), model=old[key],
+                        enabled=bool(legacy.get("enabled") and old["models"]))
+            model_catalog.validate(item["platform"], item["model"])
+        if item["platform"] != "antigravity":
+            item.pop("app_data_dir", None)
+        elif not item.get("app_data_dir"):
+            item["app_data_dir"] = "antigravity-cli"
         if item["platform"] == "dsh":
             item["model"] = "default"
         item.setdefault("source_identity", item["app_data_dir"] if item["platform"] == "antigravity" else "default")
@@ -863,16 +932,36 @@ def _update_groups(hub, update):
         save_state(path, saved)
 
 
+def _check_model_execution(hub, route):
+    runner = _executor(hub, route)
+    if runner is not None:
+        try:
+            runner.check_execution()
+        except (OSError, subprocess.SubprocessError) as exc:
+            message = diagnostic_error(exc)["message"]
+            raise HubError("CLI_ERROR", f"{route['platform']} 无头 CLI 核验失败：{message}，请重新核验 CLI") from exc
+
+
+def _host_roots_snapshot(saved, roots):
+    return _hash([saved.get("host_roots_revision"), roots])
+
+
 def configure_groups(hub, *, builtin=None, models=None):
+    models_changed = False
+
     def change(saved, defaults, routes):
+        nonlocal models_changed
         for name, patch, base in (("builtin", builtin, defaults), ("models", models, routes)):
             if patch is None:
                 continue
             if not isinstance(patch, dict) or patch.keys() - base.keys():
                 invalid("未知管家分组或项目")
             for key, values in patch.items():
-                allowed = {"enabled", "hosts", "tier"} if key == "live_brief_sync" else (
-                    set(base[key]) if name == "models" else {"enabled"})
+                allowed = {"enabled"}
+                if key == "live_brief_sync":
+                    allowed |= {"hosts", "tier", "host_roots_snapshot"}
+                elif name == "models":
+                    allowed = set(base[key]) | {"app_data_dir"}
                 if not isinstance(values, dict) or values.keys() - allowed:
                     invalid("管家配置不允许写入运行实况")
                 item = base[key] | values
@@ -882,25 +971,56 @@ def configure_groups(hub, *, builtin=None, models=None):
                     if (item["tier"] not in ("compact", "standard", "rich") or not isinstance(item["hosts"], list)
                             or any(h not in model_catalog.PLATFORMS for h in item["hosts"])):
                         invalid("简报宿主或档位无效")
+                    if "host_roots_snapshot" in values or "hosts" in values:
+                        roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
+                        snapshot = _host_roots_snapshot(saved, roots)
+                        expected = values.get("host_roots_snapshot")
+                        requested = set(values.get("hosts", []))
+                        if (("host_roots_snapshot" in values and expected != snapshot)
+                                or requested - roots.keys()
+                                or (expected is None and requested - set(base[key]["hosts"]))):
+                            raise HubError("VERSION_CONFLICT", "宿主目录已变更，请刷新后重新确认自动规则同步授权")
+                        values = {field: value for field, value in values.items() if field != "host_roots_snapshot"}
                 target = saved.setdefault(name, {}).setdefault(key, {})
                 if name == "models":
+                    switching = item["platform"] != base[key]["platform"]
+                    if switching:
+                        item.update(model=values.get("model", ""), app_data_dir="antigravity-cli")
+                    if item["platform"] == "antigravity":
+                        item["app_data_dir"] = values.get("app_data_dir", item.get("app_data_dir") or "antigravity-cli")
+                        if item["app_data_dir"] not in ("antigravity", "antigravity-cli"):
+                            invalid("执行目录无效")
+                    else:
+                        item.pop("app_data_dir", None)
+                    if switching or item.get("app_data_dir") != base[key].get("app_data_dir"):
+                        item["source_identity"] = values.get("source_identity", item.get("app_data_dir", "default"))
                     model_catalog.validate(item["platform"], item["model"])
                     if item["platform"] == "dsh" and values.get("model", "") not in ("", "auto", "default"):
                         invalid("DSH 只支持跟随平台默认模型")
-                    if (not isinstance(item["source_identity"], str)
-                            or not re.fullmatch(r"[\w.:-]{1,128}", item["source_identity"])
-                            or item["app_data_dir"] not in ("antigravity", "antigravity-cli")
-                            or any(type(item[k]) is not int or item[k] <= 0
-                                   for k in ("daily_calls", "max_chars", "daily_chars"))):
-                        invalid("账号身份、执行目录或额度上限无效")
-                    if item["platform"] != base[key]["platform"]:
-                        target.update(model="", app_data_dir="antigravity-cli")
-                        target.pop("source_identity", None)
-                    elif item["app_data_dir"] != base[key]["app_data_dir"]:
-                        target.pop("source_identity", None)
-                target.update(values)
-                saved.get("runtime", {}).pop(key, None)
+                    model_catalog.validate_source_identity(item["source_identity"])
+                    if any(type(item[k]) is not int or item[k] <= 0
+                           for k in ("daily_calls", "max_chars", "daily_chars")):
+                        invalid("额度上限须为正整数")
+                    if item["platform"] == "dsh":
+                        item["model"] = "default"
+                    if item["enabled"] and (item != base[key] or values.get("enabled") is True):
+                        _check_model_execution(hub, item)
+                    if item != base[key]:
+                        models_changed = True
+                        saved.get("runtime", {}).pop(key, None)
+                    target.clear()
+                    target.update(item)
+                else:
+                    target.update(values)
+                    saved.get("runtime", {}).pop(key, None)
+        if models_changed:
+            saved["model_revision"] = uuid.uuid4().hex
+            runtime = saved.get("runtime", {}).get("dreaming", {})
+            runtime.update(runtime_state="ok", reason="", current_error=None)
     _update_groups(hub, change)
+    if models_changed:
+        from .dreaming import Dreaming
+        Dreaming(hub).invalidate_error()
     return groups(hub)
 
 
@@ -916,13 +1036,13 @@ def groups(hub):
         item.update(runtime_state="ok", last_success=None, last_run=None, backlog=0, reason="")
         if key in models:
             item["quota_state"] = None
-        item.update(saved.get("runtime", {}).get(key, {}))
+        item.update(normalize_runtime_errors(saved.get("runtime", {}).get(key, {})))
         if not item["enabled"]:
             item.update(runtime_state="disabled", reason="开关已关闭")
         elif key in models:
             account = read_state(_account(hub, item)) or {}
             if hub._writable and item["platform"] in ("workbuddy", "dsh") and (
-                    (item["last_run"] is None and item["quota_state"] is None)
+                    (item["last_run"] is None and item["quota_state"] is None and not item.get("last_probe"))
                     or "未配置已验证的隔离无头执行器" in item["reason"]):
                 quota, state, reason = _health(hub, item, _executor(hub, item), policy, True)
                 item.update(quota_state=quota, runtime_state=state, reason=reason)
@@ -931,8 +1051,11 @@ def groups(hub):
                     item.update(runtime_state="cooldown", reason="同账号执行器冷却中")
                 elif item.get("account_wait"):
                     item.update(runtime_state="ok", reason="")
-    if builtin["dreaming"]["enabled"] and models["L2"]["runtime_state"] != "ok":
+    if (builtin["dreaming"]["enabled"] and not builtin["dreaming"].get("current_error")
+            and models["L2"]["runtime_state"] != "ok"):
         builtin["dreaming"].update(runtime_state=models["L2"]["runtime_state"], reason=models["L2"]["reason"])
+    roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
+    builtin["live_brief_sync"]["host_roots_snapshot"] = _host_roots_snapshot(saved, roots)
     return dict(builtin=builtin, models=models, custom_patrols=manage(hub, "list")["tasks"])
 
 
@@ -942,11 +1065,30 @@ def _record(hub, key, **fields):
     _update_groups(hub, change)
 
 
-def builtin_result(hub, key, *, error=None, backlog=0):
+def builtin_result(hub, key, *, error=None, backlog=0, runtime_state=None, **details):
     if key not in _settings(hub)[0]:
         invalid("未知内置项")
-    _record(hub, key, last_run=now(), backlog=backlog, runtime_state="disabled" if error else "ok",
-            reason=str(error or ""), **({} if error else dict(last_success=now())))
+    _record(hub, key, last_run=now(), backlog=backlog, runtime_state=runtime_state or ("disabled" if error else "ok"),
+            reason=error or "", **details, **({} if error else dict(last_success=now())))
+
+
+def dreaming_result(hub, *, failure=None):
+    from .dreaming import Dreaming
+
+    def change(saved, builtin, models):
+        state = Dreaming(hub).progress()
+        error = state.get("current_error") if state.get("error_revision") == saved.get("model_revision") else None
+        runtime = saved.setdefault("runtime", {}).setdefault("dreaming", {})
+        runtime.update(last_run=now(), current_error=error,
+                       reason=(error or failure or {}).get("message", ""),
+                       runtime_state="disabled" if error or failure else "ok")
+        if state.get("last_error"):
+            runtime["last_error"] = state["last_error"]
+        if "pending" in state:
+            runtime["backlog"] = state["pending"]
+        if state.get("last_success"):
+            runtime["last_success"] = state["last_success"]
+    _update_groups(hub, change)
 
 
 def _external(hub):
@@ -957,14 +1099,10 @@ class _LocalCli(_Codex):
     def health(self):
         result = model_catalog.local_health(self.hub, self.platform, self.route["model"])
         try:
-            available = bool(self.adapter.discover_binary())
-        except (HubError, OSError):
-            available = False
-        try:
             idle = self.idle_minutes()
         except (HubError, OSError):
             idle = None
-        return dict(result, available=available, idle_minutes=idle)
+        return dict(result, idle_minutes=idle)
 
 
 class _Agy(_LocalCli):
@@ -1083,15 +1221,21 @@ def _executor(hub, route):
     return None
 
 
-def _health(hub, route, runner, policy, manual):
+def _health(hub, route, runner, policy, manual, *, refresh=False):
     platform = route["platform"]
+    check_execution = getattr(runner, "check_execution", None)
+    if check_execution is not None:
+        try:
+            check_execution(refresh=refresh)
+        except (HubError, OSError, subprocess.SubprocessError) as exc:
+            return None, "disabled", diagnostic_error(exc)["message"]
     try:
         info = runner.health() if runner else model_catalog.local_health(hub, platform, route["model"])
         if not isinstance(info, dict):
             info = {}
     except (HubError, OSError, ValueError, RuntimeError, ImportError, subprocess.SubprocessError,
             KeyError, TypeError, AttributeError, sqlite3.Error) as exc:
-        info = dict(reason=type(exc).__name__)
+        info = dict(reason=diagnostic_error(exc)["message"])
     quota, idle = info.get("remaining"), info.get("idle_minutes")
     minimum, cooldown = policy["min_remaining"], policy["cooldown_minutes"]
     unavailable = f"{platform} 未配置已验证的隔离无头执行器。"
@@ -1117,16 +1261,34 @@ def _health(hub, route, runner, policy, manual):
     return state, "ok", "该平台未提供余额接口，使用本地上限" if state == "quota_unexposed" else ""
 
 
-def probe_model(hub, level):
+def probe_model(hub, level, *, refresh=False, platform=None):
     if not hub._writable:
         raise HubError("FORBIDDEN", "当前服务为只读")
     _, routes, policy, _ = _settings(hub)
-    if level not in ("L2", "L3"):
+    if level not in ("L2", "L3") or type(refresh) is not bool:
         invalid("未知模型级别")
-    route = routes[level]
-    quota, state, reason = _health(hub, route, _executor(hub, route), policy, True)
-    _record(hub, level, quota_state=quota, runtime_state=state, reason=reason, account_wait=False)
-    return groups(hub)["models"][level]
+    configured = routes[level]
+    route = configured.copy()
+    if platform is not None and platform != configured["platform"]:
+        model_catalog.validate(platform, "")
+        route.update(platform=platform, model="default" if platform == "dsh" else "",
+                     source_identity="antigravity-cli" if platform == "antigravity" else "default")
+        route.pop("app_data_dir", None)
+        if platform == "antigravity":
+            route["app_data_dir"] = "antigravity-cli"
+    runner = _executor(hub, route)
+    if refresh and route["platform"] == "codex" and runner is not None:
+        from .history_sources import executable
+        executable(hub.runtime, "codex", refresh=True)
+    quota, state, reason = _health(hub, route, runner, policy, True, refresh=refresh)
+    result = dict(quota_state=quota, runtime_state=state, reason=reason, account_wait=False, last_probe=now())
+    if route == configured:
+        def record(saved, builtin, models):
+            if models[level] == route:
+                saved.setdefault("runtime", {}).setdefault(level, {}).update(result)
+
+        _update_groups(hub, record)
+    return dict(route | result, execution_state=state, execution_reason=reason)
 
 
 def _call(hub, level, prompt, send, *, manual=False, executor=None, platform=None, model=None, backlog=1,
@@ -1137,7 +1299,11 @@ def _call(hub, level, prompt, send, *, manual=False, executor=None, platform=Non
         raise HubError("UNAVAILABLE", f"{level} 未启用模型巡检。")
     if platform and platform != route["platform"]:
         route.update(platform=platform, source_identity="antigravity-cli" if platform == "antigravity" else "default",
-                     model="", app_data_dir="antigravity-cli")
+                     model="")
+        if platform == "antigravity":
+            route["app_data_dir"] = "antigravity-cli"
+        else:
+            route.pop("app_data_dir", None)
     if model is not None:
         route["model"] = model
     if route["platform"] == "dsh":
@@ -1185,7 +1351,7 @@ def _call(hub, level, prompt, send, *, manual=False, executor=None, platform=Non
             value = send(runner)
         except Exception as exc:
             if not isinstance(exc, HubError) or exc.code != "CANCELLED":
-                record(runtime_state="disabled", reason="无头调用失败，等待重试")
+                record(runtime_state="disabled", reason=diagnostic_error(exc)["message"])
             raise
         if route["platform"] == "dsh":
             account["verified"] = {"default": time.time()}
@@ -1218,6 +1384,7 @@ def dream_executor(hub, *, cancel_event=None):
         path.parent.mkdir(exist_ok=True, parents=True)
         fingerprint = _hash(payload)
         pending = read_state(path) or {}
+        level = "L2"
         try:
             if pending.get("hash") == fingerprint:
                 response = pending["response"]
@@ -1230,6 +1397,7 @@ def dream_executor(hub, *, cancel_event=None):
                            for i, item in enumerate(response[key])
                            if isinstance(item, dict) and item.get("review") is True]
                 if flagged:
+                    level = "L3"
                     save_state(path, dict(hash=fingerprint, response=response))
                     check = ("独立复核冲突，禁止使用工具，按顺序仅返回修订条目 JSON 数组："
                              + compact([item for _, _, item in flagged]))
@@ -1244,7 +1412,12 @@ def dream_executor(hub, *, cancel_event=None):
             path.unlink(missing_ok=True)
             return response
         except (ValueError, TypeError, RecursionError) as exc:
-            raise HubError("CLI_ERROR", "回顾执行器返回无效 JSON") from exc
+            error = HubError("CLI_ERROR", "回顾执行器返回无效 JSON")
+            error.model_level = level
+            raise error from exc
+        except Exception as exc:
+            exc.model_level = level
+            raise
     return execute
 
 

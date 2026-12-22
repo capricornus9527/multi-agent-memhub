@@ -1,6 +1,7 @@
 """仅监听本机的忆桥管理台。启动令牌只用于换取端口独立的会话。"""
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager, suppress
+from datetime import datetime, timedelta
 import difflib
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,9 @@ import sqlite3
 import stat
 import sys
 import threading
+from traceback import walk_tb
 from time import monotonic
+from unicodedata import normalize
 from urllib.parse import parse_qsl
 
 from . import launcher, platforms, portable, prompts
@@ -29,7 +32,7 @@ from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .local_state import project_binding, project_stamp
 from .markdown import relative_path
-from .models import HubError, compact, invalid, is_uuid4, line, now, validate_body, validate_tags
+from .models import HubError, compact, diagnostic_error, invalid, is_uuid4, line, now, validate_body, validate_tags
 from .roundtable import web_api as rt_api
 from .roundtable.clipboard_relay import ClipboardRelay
 from .roundtable.engine import RoundtableEngine
@@ -57,8 +60,19 @@ _STATUS = {
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
     "MULTIPLE_HEADS": 409, "DEVICE_RETIRED": 409,
     "RECOVERY_REQUIRED": 409,
-    "RULE_CONFLICT": 409,
+    "RULE_CONFLICT": 409, "CLI_REVERIFY_REQUIRED": 409,
+    "UNAVAILABLE": 503, "CLI_ERROR": 502, "CANCELLED": 499, "TIMEOUT": 504,
 }
+
+
+def _log_failure(operation, exc):
+    # 仅记录异常类型与项目内代码位置。异常正文、请求内容和本机绝对路径均不进入日志。
+    frames = [(Path(frame.f_code.co_filename).name, lineno) for frame, lineno in walk_tb(exc.__traceback__)
+              if frame.f_globals.get("__name__", "").startswith(("memhub.", "addons."))]
+    logging.getLogger(__name__).warning("%s失败 [%s] %s", operation, type(exc).__name__,
+                                       " → ".join(f"{name}:{line}" for name, line in frames[-8:]))
+
+
 _IMPORT_ROUTES = {"import_preview", "import_apply"}
 _PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio", "independent"}
 _READ_PARAMS = {
@@ -79,9 +93,9 @@ _LOCAL_PARAMS = {
 _UI_THEMES = ("auto", "light", "dark")
 _V12_PARAMS = {
     "conversation_archive": {"action", "q", "scope", "platform", "date_from", "date_to",
-                             "include_deleted", "limit", "cid", "chapter_seq", "around_turn"},
+                             "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn"},
     "about_me": {"mid", "cid"},
-    "steward": {"action", "platform", "task_id", "cid", "op_id"},
+    "steward": {"action", "platform", "source_identity", "task_id", "cid", "op_id"},
     "platform_migrate": {"source", "target"},
     "archive_backup": {"cloud_dir"},
     "project_rules": {"scope"},
@@ -93,7 +107,7 @@ def _ui_prefs_defaults():
 
 
 def _validate_ui_prefs(data):
-    if not isinstance(data, dict) or data.keys() - _ui_prefs_defaults().keys():
+    if not isinstance(data, dict) or data.keys() - (_ui_prefs_defaults().keys() | {"prompt_descriptions"}):
         invalid("界面偏好格式无效")
     theme = data.get("theme", "auto")
     if theme not in _UI_THEMES:
@@ -142,8 +156,20 @@ def _validate_ui_prefs(data):
     if not isinstance(hidden, list) or len(hidden) > 50 or not all(
             isinstance(x, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", x) for x in hidden):
         invalid("hidden_prompts 格式无效")
-    return dict(theme=theme, close_action=close_action, custom_prompts=cleaned_prompts, prompt_usage=cleaned_usage,
-                hidden_prompts=list(dict.fromkeys(hidden)))
+    descriptions = data.get("prompt_descriptions", {})
+    if not isinstance(descriptions, dict):
+        invalid("prompt_descriptions 格式无效")
+    cleaned_descriptions = {}
+    for slot, description in descriptions.items():
+        slot = line(slot, "slot")
+        if not slot.startswith("prompt.") or not isinstance(description, str) or len(description) > 200:
+            invalid("口令说明格式无效或超过 200 字")
+        cleaned_descriptions[slot] = line(description, "口令说明", 200) if description.strip() else ""
+    cleaned = dict(theme=theme, close_action=close_action, custom_prompts=cleaned_prompts, prompt_usage=cleaned_usage,
+                   hidden_prompts=list(dict.fromkeys(hidden)))
+    if cleaned_descriptions:
+        cleaned["prompt_descriptions"] = cleaned_descriptions
+    return cleaned
 
 
 def _read_ui_prefs(root):
@@ -161,7 +187,8 @@ def _read_ui_prefs(root):
 def _change_ui_pref(current, body):
     revision, field = body["revision"], body.get("field")
     keys = {"theme": {"expected", "value"}, "close_action": {"expected", "value"}, "hidden_prompts": {"expected", "value"},
-            "prompt": {"id", "expected", "value"}, "usage": {"id"}}
+            "prompt": {"id", "expected", "value"}, "usage": {"id"},
+            "prompt_descriptions": {"id", "expected", "value"}}
     if (not isinstance(revision, str) or not re.fullmatch("missing|[0-9a-f]{64}", revision)
             or not isinstance(field, str) or field not in keys
             or body.keys() != keys[field] | {"field", "revision"}):
@@ -180,6 +207,12 @@ def _change_ui_pref(current, body):
         before, after = (_validate_ui_prefs({field: ids})[field] for ids in (expected, value))
         current[field] = [k for k in current[field] if k not in before or k in after]
         current[field].extend(k for k in after if k not in before and k not in current[field])
+    elif field == "prompt_descriptions":
+        slot = line(pid, "slot")
+        descriptions = current.setdefault(field, {})
+        if descriptions.get(slot) != expected:
+            raise HubError("VERSION_CONFLICT", "口令说明已在另一窗口修改，请核对后再保存")
+        descriptions[slot] = value
     elif field in ("theme", "close_action"):
         if current[field] != expected:
             label = "主题" if field == "theme" else "窗口关闭行为"
@@ -282,7 +315,7 @@ def _overview(server):
 
 def _memories(hub, args):
     if args.keys() - {"scope", "kind", "query", "limit", "include_expired", "include_archived_scopes",
-                      "actor", "status"}:
+                      "actor", "status", "offset"}:
         invalid("未知筛选项")
     if "status" in args and "include_expired" in args:
         invalid("status 与 include_expired 不能同时使用")
@@ -292,14 +325,97 @@ def _memories(hub, args):
     archived = args.get("include_archived_scopes")
     if archived not in (None, "0", "1", "false", "true"):
         invalid("include_archived_scopes 必须为 0、1、false 或 true")
-    data = hub.browse(strict=True, scope=args.get("scope"), query=args.get("query", ""),
-                      include_archived_scopes=None if archived is None else archived in ("1", "true"),
-                      actor=args.get("actor"), status=args.get("status"),
-                      kinds=[args["kind"]] if "kind" in args else None,
-                      limit=int(limit), include_expired=expired == "1")
+    filters = dict(scope=args.get("scope"), query=args.get("query", ""),
+                   include_archived_scopes=None if archived is None else archived in ("1", "true"),
+                   actor=args.get("actor"), status=args.get("status"),
+                   kinds=[args["kind"]] if "kind" in args else None,
+                   limit=int(limit), include_expired=expired == "1")
+    offset = _query_int(args, "offset", 0)
+    data = _memory_page(hub, offset, **filters) if offset else hub.browse(strict=True, **filters)
     for item in data["items"]:
         _paths(hub, item)
     return data
+
+
+def _memory_page(hub, offset, *, scope, query, kinds, actor, status, limit,
+                 include_expired, include_archived_scopes):
+    """给管理台提供深页查询，沿用记忆库的排序、检索与可见范围。"""
+    from .models import KINDS, expiration, meta_revision
+    from .scope import resolve_scope
+    from .search import _queries, _ranked
+
+    if not 1 <= limit <= 100 or len(query) > 512 or "\0" in query:
+        invalid("limit 须为 1..100，query 最长 512 字且不能含有 NUL")
+    if kinds and kinds[0] not in KINDS:
+        invalid("未知的记忆类型")
+    if status not in (None, "active", "with_expired", "archived", "recent_7d", "recent_activity"):
+        invalid("未知的浏览状态")
+    clock = now()
+    query = normalize("NFKC", query).strip()
+    projects = hub.local_state.project_snapshot()
+    with hub.db.read_strict() as db:
+        scope = resolve_scope(db, projects, explicit_scope=scope, workspace_path=None,
+                              paths=hub.runtime)["scope"]
+        if include_archived_scopes is None:
+            include_archived_scopes = bool(query) or scope is not None
+        archived = projects["archived_scopes"]
+        where = ["m.scope NOT IN (SELECT value FROM json_each(?))"]
+        params = [json.dumps([] if include_archived_scopes else list(archived))]
+        if status == "archived":
+            where.append("m.archived_at IS NOT NULL")
+        elif status != "recent_activity":
+            where.append("m.archived_at IS NULL")
+        if status not in ("with_expired", "archived", "recent_activity") and (status or not include_expired):
+            where.append("(v.expires_at IS NULL OR v.expires_at > ?)")
+            params.append(clock)
+        order = "m.pinned DESC, v.created_at DESC, v.vid DESC"
+        if status in ("recent_7d", "recent_activity"):
+            cutoff = expiration((datetime.fromisoformat(clock) - timedelta(days=7)).isoformat())
+            if status == "recent_activity":
+                where.append("(v.created_at >= ? OR coalesce(m.meta_updated_at, '') >= ?)")
+                params.extend((cutoff, cutoff))
+                order = "max(v.created_at, coalesce(m.meta_updated_at, '')) DESC, v.vid DESC"
+            else:
+                where.append("v.created_at >= ?")
+                params.append(cutoff)
+        for column, value in (("m.scope", scope), ("v.actor", actor), ("m.kind", kinds[0] if kinds else None)):
+            if value is not None:
+                where.append(column + "=?")
+                params.append(line(value, column))
+        terms, tri, identifiers, _ = _queries(query)
+        if query and status == "recent_activity":
+            routes = []
+            for table, match in (("fts_terms", terms), ("fts_tri", tri)):
+                if match:
+                    routes.append(f"SELECT rowid FROM {table} WHERE {table} MATCH ?")
+                    params.append(match)
+            where.append("v.vid IN (" + " UNION ".join(routes) + ")")
+        predicate = " AND ".join(where)
+        if query and status != "recent_activity":
+            scores = _ranked(db, predicate, params, "rrf", terms, tri, identifiers, None, clock)
+            total = len(scores)
+            top = sorted(scores, key=lambda vid: (scores[vid], vid), reverse=True)[offset:offset + limit]
+        else:
+            source = f"FROM current_version v JOIN memory m USING(mid) WHERE {predicate}"
+            total = db.execute(f"SELECT count(*) {source}", params).fetchone()[0]
+            top = [row[0] for row in db.execute(f"SELECT v.vid {source} ORDER BY {order} LIMIT ? OFFSET ?",
+                                                [*params, limit, offset])]
+        items = []
+        for row in db.execute("""
+            SELECT m.mid,v.vid,v.rev,m.scope,m.kind,m.slot,v.title,v.body,v.tags_json,
+                   v.importance,v.actor,v.reason,v.created_at,v.expires_at,
+                   v.vuid,v.parent_vuid,v.origin_device,m.archived_at,m.visibility,m.pinned,
+                   m.meta_updated_at,m.meta_device,m.constraint_level,m.state,v.review_after,v.evidence_json
+            FROM json_each(?) page JOIN version v ON v.vid=page.value JOIN memory m ON m.mid=v.mid
+            ORDER BY page.key
+        """, (json.dumps(top),)):
+            item = dict(row)
+            item["meta_revision"] = meta_revision(row)
+            item["evidence"] = json.loads(item.pop("evidence_json"))
+            item["scope_archived"] = item["scope"] in archived
+            item["tags"] = json.loads(item.pop("tags_json"))
+            items.append(item)
+    return dict(items=items, total_matched=total)
 
 
 def _read_pack(hub, route, args):
@@ -1015,18 +1131,23 @@ def _archive_view(hub, args):
             invalid("请指定档案编号")
         return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn, include_deleted=include)
     limit = _limit(_query_int(args, "limit", 30))
-    if action == "recent" and args.keys() <= {"scope", "platform"} and not include:
+    offset = _query_int(args, "offset", 0)
+    if action == "recent" and args.keys() <= {"scope", "platform"} and not include and not offset:
         return archive.recent_chats(**args, include_unscoped=not args.get("scope"), limit=limit)
     if action not in ("list", "search") or args.keys() - {"q", "scope", "platform", "date_from", "date_to"}:
         invalid("未知档案查询或筛选条件")
     query = args.pop("q", "").strip()
-    if query or action == "search":
-        return archive.conversation_search(query, **args, include_deleted=include, limit=limit)
-    where, values = archive._filter(args.get("scope"), args.get("platform"), include)
+    scope = args.get("scope")
+    where, values = archive._filter(None if scope == "global" else scope, args.get("platform"), include)
+    if scope == "global":
+        where += " AND (c.scope IS NULL OR c.scope='global')"
     lower = _time(args["date_from"]) if "date_from" in args else None
     upper = _time(args["date_to"], end=True) if "date_to" in args else None
     if lower and upper and lower > upper:
         invalid("开始时间晚于结束时间")
+    if query or action == "search":
+        items = _archive_search_page(archive, query, where, values, lower, upper, limit, offset)
+        return dict(items=items[:limit], has_more=len(items) > limit, grants=sorted(archive.grants()))
     if lower:
         where += " AND c.updated_at>=?"
         values.append(lower)
@@ -1037,8 +1158,52 @@ def _archive_view(hub, args):
     if archive.path.exists():
         with archive._read() as db:
             items = [_public(row) for row in db.execute(f"""SELECT {_COLUMNS} FROM conversations c
-                WHERE {where} ORDER BY c.updated_at DESC,c.cid LIMIT ?""", [*values, limit])]
-    return dict(items=items, grants=sorted(archive.grants()))
+                WHERE {where} ORDER BY c.updated_at DESC,c.cid LIMIT ? OFFSET ?""", [*values, limit + 1, offset])]
+    return dict(items=items[:limit], has_more=len(items) > limit, grants=sorted(archive.grants()))
+
+
+def _archive_search_page(archive, query, where, values, lower, upper, limit, offset):
+    from .archive import _COLUMNS, _public
+    from .search import _queries
+
+    terms, tri, _, _ = _queries(line(query, "query", 512))
+    if lower:
+        where += " AND h.ended_at>=?"
+        values.append(lower)
+    if upper:
+        where += " AND h.started_at<=?"
+        values.append(upper)
+    if not archive.path.exists():
+        return []
+    scores, hits = defaultdict(float), {}
+    with archive._read() as db:
+        for table, match in (("archive_fts_terms", terms), ("archive_fts_tri", tri)):
+            if not match:
+                continue
+            rows = db.execute(f"""SELECT h.chid,c.scope,c.cwd,c.title_display FROM {table}
+                JOIN chapters h ON h.chid={table}.rowid JOIN conversations c ON c.cid=h.cid
+                WHERE {table} MATCH ? AND {where}
+                ORDER BY bm25({table}),h.started_at DESC,h.chid""", [match, *values])
+            for rank, row in enumerate(rows, 1):
+                scores[row["chid"]] += 1 / (60 + rank)
+                hits[row["chid"]] = row
+        ranked = sorted(scores, key=scores.get, reverse=True)
+        counts = Counter()
+
+        def project_rank(chid):
+            item = hits[chid]
+            key = item["scope"] or item["cwd"] or re.sub(r"[\W\d_]+", "", item["title_display"].casefold())[:8]
+            counts[key] += 1
+            return counts[key]
+
+        # 项目间轮取，完整排序后再切页。后续页沿用同一排序，避免候选池扩大导致重复。
+        ranked.sort(key=project_rank)
+        page = ranked[offset:offset + limit + 1]
+        return [dict(_public(row), score=scores[row["chid"]]) for row in db.execute(f"""
+            SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,h.start_seq,h.end_seq,h.started_at,h.ended_at
+            FROM json_each(?) AS page JOIN chapters h ON h.chid=page.value
+            JOIN conversations c ON c.cid=h.cid ORDER BY page.key
+        """, (json.dumps(page),))]
 
 
 def _project_rules(hub, args):
@@ -1109,8 +1274,8 @@ def _archive_write(hub, body):
     args = _confirmed(hub, body)
     action = body.get("action")
     if action == "sync" and not args:
-        archive.refresh()
-        return dict(status="synced")
+        report = archive.refresh()
+        return dict(report, status="synced" if report["status"] == "ok" else report["status"])
     if action == "authorize" and args.keys() == {"platform", "enabled"}:
         if not isinstance(args["platform"], str) or args["platform"] not in _SURFACES or type(args["enabled"]) is not bool:
             invalid("请选择有效平台与采集开关")
@@ -1148,6 +1313,24 @@ def _platform_write(hub, route, body):
             line(args["revision"], "revision")
             return hub.apply_migration(**args, authorized=True)
     invalid("未知平台操作或参数")
+
+
+def _platform_roots(hub, body):
+    args = _confirmed(hub, body)
+    required = {"platform_id", "expected_path"}
+    action = body.get("action")
+    if not ((action == "set" and args.keys() == required | {"path"})
+            or (action == "remove" and args.keys() == required)):
+        invalid("请选择登记、修改或解除，并提供当前目录")
+    host = platforms.validate_platform_id(args["platform_id"])
+    if host not in platforms.PLATFORM_CAPABILITIES and host not in platforms._read(hub.root):
+        invalid("平台尚未登记")
+    expected = args["expected_path"]
+    if expected is not None and not isinstance(expected, str):
+        invalid("当前目录须为路径或 null")
+    if action == "set":
+        return prompts.set_host_root(hub.runtime, host, args["path"], expected_path=expected)
+    return prompts.remove_host_root(hub.runtime, host, expected_path=expected)
 
 
 def _backup_write(hub, body):
@@ -1208,19 +1391,19 @@ def _steward_view(hub, args):
     from . import model_catalog, patrols, rules_writer, steward
     from .dreaming import Dreaming
     action = args.pop("action", None)
-    if action == "models" and args.keys() == {"platform"}:
-        return model_catalog.discover(hub, args["platform"])
+    if action == "models" and "platform" in args and args.keys() <= {"platform", "source_identity"}:
+        return model_catalog.discover(hub, **args)
     if action == "patrol_logs" and args.keys() <= {"task_id"}:
         return patrols.manage(hub, "logs", **args)
     if action == "title_history" and args.keys() == {"cid"}:
         cid = args["cid"]
         hub.archive.conversation_chapter(cid)
         with hub.archive._read() as db:
-            row = db.execute("SELECT title_locked FROM conversations WHERE cid=?", (cid,)).fetchone()
+            row = db.execute("SELECT title_locked,title_display FROM conversations WHERE cid=?", (cid,)).fetchone()
             existing = db.execute("SELECT 1 FROM sqlite_schema WHERE name='title_history'").fetchone()
             items = [dict(row) for row in db.execute(
                 "SELECT * FROM title_history WHERE cid=? ORDER BY id DESC", (cid,))] if existing else []
-        return dict(items=items, locked=bool(row and row[0]))
+        return dict(items=items, locked=bool(row and row["title_locked"]), title=row["title_display"] if row else None)
     if action == "rule_preview" and args.keys() == {"op_id"}:
         for item in rules_writer.proposals(hub):
             if item["op_id"] == args["op_id"]:
@@ -1229,10 +1412,13 @@ def _steward_view(hub, args):
     if action is not None or args:
         invalid("未知管家查询")
     data = steward.run(hub, "status")
-    data["builtin"]["dreaming"]["progress"] = read_state(Dreaming(hub).path) or dict(paused=False)
+    dreaming = data["builtin"]["dreaming"]
+    dreaming["progress"] = Dreaming(hub).progress()
+    if "pending" in dreaming["progress"]:
+        dreaming["backlog"] = dreaming["progress"]["pending"]
     data.update(rule_policy=rules_writer.policy(hub), rule_proposals=rules_writer.proposals(hub),
                 rule_journal=rules_writer.journal(hub)[:20], patrol_proposals=patrols.manage(hub, "list")["proposals"])
-    data["hosts"] = [{"id": k, "name": v["name"], "models": k in ("codex", "antigravity")}
+    data["hosts"] = [{"id": k, "name": v["name"], "models": k in model_catalog.PLATFORMS}
                      for k, v in platforms._read(hub.root).items()]
     return data
 
@@ -1242,10 +1428,19 @@ def _write(server, route, key, body):
         return _archive_write(server.hub, body)
     if route in ("platform_matrix", "platform_migrate"):
         return _platform_write(server.hub, route, body)
+    if route == "platform_roots":
+        return _platform_roots(server.hub, body)
+    if route == "platform_probe":
+        if "platform_id" not in body or body.keys() - {"platform_id", "refresh"}:
+            invalid("请选择一个平台核验")
+        refresh = body.get("refresh", False)
+        if type(refresh) is not bool:
+            invalid("refresh 须为布尔值")
+        return server.hub.probe_platform(body["platform_id"], refresh=refresh)
     if route == "archive_backup":
         return _backup_write(server.hub, body)
     if route == "steward":
-        from . import model_catalog, rules_writer, steward
+        from . import model_catalog, patrols, rules_writer, steward
         action = body.get("action")
         if not isinstance(action, str) or body.get("confirm") is not True:
             invalid("请确认管家操作")
@@ -1266,10 +1461,13 @@ def _write(server, route, key, body):
             return titles.set_locked(**params) if action == "title_lock" else titles.undo(**params)
         if action == "configure_groups" and params and params.keys() <= {"builtin", "models"}:
             return steward.configure_groups(hub, **params)
-        if action == "discover" and params.keys() in ({"platform"}, {"platform", "custom_id"}):
+        if (action == "discover" and "platform" in params
+                and params.keys() <= {"platform", "custom_id", "refresh", "source_identity"}):
             return model_catalog.discover(hub, **params)
-        if action == "probe_model" and params.keys() == {"level"} and params["level"] in ("L2", "L3"):
-            return steward.probe_model(hub, params["level"])
+        if action == "probe_model" and "level" in params and params.keys() <= {"level", "refresh", "platform"}:
+            return steward.probe_model(hub, **params)
+        if action == "patrol_dismiss" and params.keys() == {"entry_id"}:
+            return patrols.manage(hub, "dismiss", **params)
         if action in ("patrol_list", "patrol_logs", "patrol_delete", "patrol_run", "patrol_configure"):
             if params.keys() - {"task_id", "changes"}:
                 invalid("巡查配置字段无效")
@@ -1541,8 +1739,9 @@ class _Server(ThreadingHTTPServer):
                                                adapter_factory=adapter_factory,
                                                clipboard_relay_factory=clipboard_relay_factory)
             self.roundtable.start(wait_for_database=True)
-        except Exception:
+        except Exception as exc:
             # 圆桌库独立，损坏或版本过新时禁止派发，核心管理台仍可使用。
+            _log_failure("启动圆桌", exc)
             self.roundtable = None
         except BaseException:
             super().server_close()
@@ -1622,12 +1821,12 @@ class _Server(ThreadingHTTPServer):
                 try:
                     self.hub.steward_tick(cancel_event=self.steward_stop)
                 except Exception as exc:
-                    logging.getLogger(__name__).warning("后台管家节拍失败（%s）", type(exc).__name__)
+                    _log_failure("后台管家节拍", exc)
                 if not self.steward_stop.is_set():
                     try:
                         steward.run(self.hub, "idle", cancel_event=self.steward_stop)
                     except Exception as exc:
-                        logging.getLogger(__name__).warning("后台记忆巡检失败（%s）", type(exc).__name__)
+                        _log_failure("后台记忆巡检", exc)
 
     def _watch_host(self, stream):
         with suppress(OSError):
@@ -1734,6 +1933,9 @@ _ROUTES = {
     "/api/archive": ("conversation_archive", "GET, POST"),
     "/api/about-me": ("about_me", "GET"),
     "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
+    "/api/platforms/overview": ("platform_overview", "GET"),
+    "/api/platforms/roots": ("platform_roots", "POST"),
+    "/api/platforms/probe": ("platform_probe", "POST"),
     "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
     "/api/archive-backup": ("archive_backup", "GET, POST"),
     "/api/updates": ("updates", "GET, POST"),
@@ -1976,6 +2178,9 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _about_view(hub, args)
             elif route == "platform_matrix":
                 data = hub.mcp_matrix()
+            elif route == "platform_overview":
+                data = hub.platform_overview()
+                data["relay_directions"] = _RELAY_DIRECTIONS
             elif route == "platform_migrate":
                 if args.keys() != {"source", "target"}:
                     invalid("请选择迁移来源与目标")
@@ -2065,9 +2270,14 @@ class _Handler(BaseHTTPRequestHandler):
         except HubError as exc:
             status = _STATUS.get(exc.code, 500)
             code, message = exc.code, exc.message
+            if status == 500:
+                _log_failure("管理台请求", exc)
+            elif code in ("CLI_REVERIFY_REQUIRED", "CLI_ERROR", "UNAVAILABLE", "CANCELLED", "TIMEOUT"):
+                message = diagnostic_error(exc)["message"]
         except (ConnectionError, TimeoutError):
             return
-        except Exception:
+        except Exception as exc:
+            _log_failure("管理台请求", exc)
             status = 500
         if status == 500:
             code, message = "INTERNAL_ERROR", "管理台处理请求失败"

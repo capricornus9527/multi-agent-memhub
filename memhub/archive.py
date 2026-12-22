@@ -15,7 +15,7 @@ from zipfile import BadZipFile, ZipFile
 from .config import checked_path, data_path
 from .coordination import read_state, save_state
 from .db import check_database, file_lock, _setup, _transaction
-from .models import HubError, compact, invalid, line, now
+from .models import HubError, compact, diagnostic_error, invalid, line, now
 from .scope import project_path_key
 from .search import _queries, _tokens
 
@@ -393,13 +393,16 @@ class Archive:
                 seen = {r["external_id"] for r in normalized}
                 if len(seen) != len(normalized):
                     invalid("来源返回重复会话")
-            except (HubError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
-                if cancel_event is not None and cancel_event.is_set():
+            except (HubError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
+                if (cancel_event is not None and cancel_event.is_set()
+                        or isinstance(exc, HubError) and exc.code == "CANCELLED"):
                     return dict(status="cancelled")
                 with self._write() as db:
                     if self.grants().get(platform) == grant:
                         self._missing(db, platform, surface, None, (), False)
-                return dict(status="source_unavailable", reason="无法完整核验来源或账号已变化，已保留旧档案")
+                error = diagnostic_error(exc)
+                return dict(status="source_unavailable", code=error["code"],
+                            reason=f"{error['message']}，已保留旧档案")
             counts = defaultdict(int)
             try:
                 check()
@@ -420,15 +423,36 @@ class Archive:
                 if exc.code == "CANCELLED":
                     return dict(status="cancelled")
                 raise
-            return dict(status="ok" if complete else "source_unavailable", **counts)
+            if not complete:
+                return dict(status="source_unavailable", code="UNAVAILABLE", reason="来源未完成枚举，已保留旧档案", **counts)
+            if skipped:
+                return dict(status="partial_failure", code="INVALID_RESPONSE", reason="部分来源记录无法读取，已保留旧档案", **counts)
+            return dict(status="ok", **counts)
 
     def refresh(self, *, cancel_event=None):
+        results, failures = [], []
         for platform in self.grants():
             if platform != "chatgpt":
                 for surface in _SURFACES[platform]:
                     if cancel_event is not None and cancel_event.is_set():
-                        return
-                    self.sync(platform, surface, cancel_event=cancel_event)
+                        return dict(status="cancelled", results=results, failures=failures)
+                    try:
+                        result = self.sync(platform, surface, cancel_event=cancel_event)
+                    except Exception as exc:
+                        error = diagnostic_error(exc)
+                        result = dict(status="cancelled" if error["code"] == "CANCELLED" else "source_unavailable",
+                                      code=error["code"], reason=error["message"])
+                    result = dict(result, platform=platform, surface=surface)
+                    results.append(result)
+                    if result["status"] == "cancelled":
+                        return dict(status="cancelled", results=results, failures=failures)
+                    if result["status"] != "ok":
+                        failures.append(result)
+        status = "ok"
+        if failures:
+            status = ("source_unavailable" if all(r["status"] == "source_unavailable" for r in results)
+                      else "partial_failure")
+        return dict(status=status, results=results, failures=failures)
 
     def import_chatgpt_export(self, path):
         rows = [_normalize(row, {}) for row in _export(checked_path(self.hub.runtime.external(path)))]

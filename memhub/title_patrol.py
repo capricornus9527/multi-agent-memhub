@@ -7,7 +7,7 @@ from . import history_sources
 from .archive_collectors import _codex_identity
 from .config import checked_path
 from .db import file_lock
-from .models import HubError, compact, invalid, now
+from .models import HubError, compact, diagnostic_error, invalid, now
 from .search import _tokens
 
 _DATE = re.compile(r"^\d{4}[./-]\d{1,2}[./-]\d{1,2}[\s:：_-]*")
@@ -86,7 +86,7 @@ class TitlePatrol:
         if self.rpc is not None:
             result = self.rpc(method, params)
             if result is False or isinstance(result, dict) and "error" in result:
-                raise RuntimeError("RPC failed")
+                raise HubError("CLI_ERROR", "宿主拒绝更新会话标题")
             return
         hub = self.archive.hub
         runtime = hub.runtime
@@ -120,7 +120,7 @@ class TitlePatrol:
                     self._codex(row, title)
                     status = "synced"
                 except Exception as error:
-                    status = "local_only:" + type(error).__name__
+                    status = "local_only:" + diagnostic_error(error)["message"]
                 with self.archive._write() as db:
                     db.execute("UPDATE title_history SET writeback=? WHERE id=? AND cid=?", (status, hid, cid))
             return dict(cid=cid, title=title, writeback=status)
@@ -167,7 +167,8 @@ class TitlePatrol:
                     if 0 < len(suggested) <= 80:
                         topic = suggested
                 except Exception as error:
-                    failures.append(dict(cid=cid, error=type(error).__name__))
+                    detail = diagnostic_error(error)
+                    failures.append(dict(cid=cid, error=detail["message"], code=detail["code"]))
             title = f"{created.year}.{created.month}.{created.day}{topic or '未命名'}"
             if title != row["title_display"]:
                 change = self._apply(row, title, seq, "normalize", allow_writeback=in_window)

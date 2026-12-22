@@ -27,11 +27,12 @@ class PatrolTests(HubCase):
                                    action="readonly_alert")["task"]
 
         def failed(*args, **options):
-            raise HubError("QUOTA_ERROR", "探针失败")
+            raise HubError("QUOTA_ERROR", "探针失败 token=synthetic-private")
 
         patrols.manage(self.hub, "tick", executor=failed)
         current = patrols.manage(self.hub, "list")["tasks"][-1]
         self.assertEqual(current["runtime_state"], "quota_error")
+        self.assertEqual(current["reason"], "探针失败 [已脱敏:密钥]")
         self.assertTrue(current["enabled"])
         self.assertIsNone(current["last_success"])
 
@@ -85,3 +86,20 @@ class PatrolTests(HubCase):
         patrols.manage(self.hub, "run", task_id="title_default", executor=execute)
         self.assertRegex(archive.recent_chats()["items"][0]["title"], r"^\d{4}\.")
         self.assertEqual(len(patrols.manage(self.hub, "logs")["logs"]), 3)
+
+    def test_dismiss_one_readonly_alert_preserves_task_logs_and_seen(self):
+        archive = self.hub.archive
+        archive.authorize("workbuddy", True)
+        archive.sync("workbuddy", rows=[chat("c", "巡查对象")], account_sig="test")
+        for name in ("任务甲", "任务乙"):
+            patrols.upsert_task(self.hub, action="readonly_alert", name=name, prompt="发现问题时提醒", enabled=True)
+        execute = lambda *args, **kwargs: "核查未完成事项"
+        patrols.manage(self.hub, "tick", executor=execute)
+        first, second = patrols.manage(self.hub, "list")["proposals"]
+        self.assertEqual((first["title"], first["task_name"], first["text"]), ("巡查对象", "任务甲", "核查未完成事项"))
+        receipt = patrols.manage(self.hub, "dismiss", entry_id=first["entry_id"])
+        self.assertEqual(receipt, dict(dismissed=True, proposals=[second]))
+        self.assertEqual(patrols.manage(self.hub, "dismiss", entry_id=first["entry_id"]),
+                         dict(dismissed=False, proposals=[second]))
+        self.assertEqual(patrols.manage(self.hub, "list")["proposals"], [second])
+        self.assertEqual(len(patrols.manage(self.hub, "logs")["logs"]), 2)

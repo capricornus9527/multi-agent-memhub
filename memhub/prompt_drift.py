@@ -15,21 +15,24 @@ _RECEIPT = re.compile(r"([0-9a-f]{16})\." + HOST_ID_PATTERN + r"\.seen")
 def _rule_sources(hub, redact, unavailable):
     from .config import test_host
     from .models import now
-    from .prompts import MAX_FILE_BYTES, _read_bytes, split_markdown_sections
+    from .prompts import MAX_FILE_BYTES, _read_bytes, resolve_host_layout, split_markdown_sections
 
     if test_host() is not None and not hub.runtime.isolated:
         raise HubError("INVALID_ARGUMENT", "隔离模式必须指定模拟宿主")
     config = get_prompt_roots(hub.runtime)
     if "global_rules" not in config["host_only_overrides"]:
         for host, raw in config["host_roots"].items():
+            rules_file = resolve_host_layout(host).rules_file
+            if rules_file is None:
+                continue
             try:
-                path = resolve_host_root_dir(raw, hub_root=hub.runtime) / HOST_LAYOUTS[host].rules_file
+                path = resolve_host_root_dir(raw, hub_root=hub.runtime) / rules_file
                 text = _read_bytes(path, plain_file(path), MAX_FILE_BYTES).decode("utf-8-sig")
                 shared = split_markdown_sections(text)["shared"]
                 if shared is None or redact(text) != text:
                     unavailable.append(host)
                     continue
-                yield "global", host + "/AGENTS.md", shared, True
+                yield "global", f"{host}/{rules_file}", shared, True
             except (OSError, ValueError, HubError):
                 unavailable.append(host)
     archived = hub.local_state.project_snapshot()["archived_scopes"]

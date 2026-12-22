@@ -140,31 +140,46 @@ class _CliAdapter:
                     return str(binary.resolve())
         return None if self.runtime.isolated else shutil.which(self.command)
 
-    def probe_capabilities(self, binary):
+    def probe_capabilities(self, binary, *, refresh=False):
         event, deadline = threading.Event(), monotonic() + 10
         with _slot(self.lock, event, deadline):
-            return self._probe(binary, event, deadline)
+            return self._probe(binary, event, deadline, refresh=refresh)
+
+    def check_execution(self, *, refresh=False):
+        binary = self.discover_binary()
+        if not binary:
+            label = "WorkBuddy" if self.command == "workbuddy" else self.command
+            raise HubError("NOT_CONFIGURED", f"未找到 {label} 无头 CLI，请检查安装及 PATH 后重新核验 CLI")
+        self._require_capabilities(self.probe_capabilities(binary, refresh=refresh))
 
     def _launch(self, binary):
         return [binary], self.env
 
-    def _probe(self, binary, event, deadline):
+    def _probe(self, binary, event, deadline, *, refresh=False):
         if self.runtime.isolated:
             checked_path(self.runtime.external(binary))
             # --help 也是实际进程，缺少模拟配置时不能先探测再拒绝。
             checked_path(self.runtime.external(os.getenv(self.profile_variable, "")))
         stat = Path(binary).stat()
-        key = (binary, stat.st_mtime_ns, stat.st_size)
+        key = (binary, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
         # 串行锁内的首次探测也绑定 Job，避免 --help 挂死阻塞关窗。
-        if key not in self._probes:
+        if refresh or key not in self._probes:
             with tempfile.TemporaryDirectory(dir=self.directory, prefix="rt-probe-", ignore_cleanup_errors=True) as folder:
                 argv, env = self._launch(binary)
                 code, help_text, err_text = _execute([*argv, *self.help_args], Path(folder), event,
                                                      min(deadline, monotonic() + 10), env=env)
             flags = set(re.findall(r"--[\w-]+", help_text + "\n" + err_text))
             missing = [flag for flag in self.required if flag not in flags]
-            self._probes[key] = dict(ok=code == 0 and not missing, missing=missing)
+            self._probes[key] = dict(ok=code == 0 and not missing, missing=missing, flags=frozenset(flags))
         return self._probes[key].copy()
+
+    def _require_capabilities(self, info):
+        missing = list(info["missing"]) if not info["ok"] else []
+        if getattr(self, "model", None) and self.model.lower() != "auto" and "--model" not in info["flags"]:
+            missing.append("--model")
+        if not info["ok"] or missing:
+            reason = "，缺少 " + ", ".join(missing) if missing else ""
+            raise HubError("NOT_CONFIGURED", f"{self.command} CLI 能力检查失败{reason}，请更新 CLI 后重新核验")
 
     def run_turn(self, *, prompt: str, effort: str, cancel_event: threading.Event, workspace_dir=None, scope=None):
         if effort not in _EFFORT:
@@ -180,10 +195,7 @@ class _CliAdapter:
             binary = self.discover_binary(cancel_event=cancel_event, deadline=deadline)
             if not binary:
                 raise HubError("NOT_CONFIGURED", f"未找到本机 {self.command} CLI")
-            info = self._probe(binary, cancel_event, deadline)
-            if not info["ok"]:
-                reason = "，缺少 " + ", ".join(info["missing"]) if info["missing"] else ""
-                raise HubError("NOT_CONFIGURED", f"{self.command} CLI 能力检查失败{reason}")
+            self._require_capabilities(self._probe(binary, cancel_event, deadline))
             with tempfile.TemporaryDirectory(dir=self.directory, prefix=f"rt-{self.command}-turn-",
                                              ignore_cleanup_errors=True) as folder:
                 temp_dir = Path(folder)
@@ -283,20 +295,15 @@ class CodexCliAdapter(_CliAdapter):
         self.models = models or {}
 
     def discover_binary(self, *, cancel_event=None, deadline=None):
-        binary = self._find_binary()
-        if binary or self.runtime.isolated:
-            return binary
-        if os.name == "nt":
-            args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage OpenAI.Codex).InstallLocation"]
-            end = monotonic() + 5
-            with tempfile.TemporaryDirectory(dir=self.directory, prefix="rt-appx-") as folder:
-                code, location, _ = _execute(args, Path(folder), cancel_event or threading.Event(),
-                                             min(deadline, end) if deadline is not None else end)
-            if not code and location.strip():
-                binary = Path(location.strip()) / "app/resources/codex.exe"
-                if binary.is_file():
-                    return str(binary)
+        from ..history_sources import cli_file, codex_candidates
+        for value in (self.explicit_bin, os.getenv("CODEX_BIN")):
+            if value:
+                path = self.runtime.external(value) if self.runtime.isolated else value
+                if found := cli_file(path):
+                    return str(found[0])
+        for path in codex_candidates(self.runtime, cancel_event=cancel_event, deadline=deadline):
+            if found := cli_file(path):
+                return str(found[0])
         return None
 
     def _turn(self, binary, cwd, temp_dir, prompt, effort, cancel_event, deadline, scope, timeout_s):
