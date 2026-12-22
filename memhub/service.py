@@ -1,5 +1,5 @@
 """所有人工和自动写入共用的事务边界。"""
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from collections import OrderedDict
 import hashlib
 import json
@@ -189,7 +189,6 @@ class Service:
         self.local_state = LocalState(self.root, paths=self.runtime)
         self._device_id = None
         self._writable = initialize
-        self._instance = uuid.uuid4().hex
         self._sessions = OrderedDict()
         self._session_lock = threading.Lock()
         if initialize:
@@ -218,6 +217,51 @@ class Service:
                     elif not layout.get("has_main", True):
                         save_state(layout_path(self.root), dict(layout, has_main=True))
             self._device_id = self.local_state.read()["device_id"]
+
+    @property
+    def archive(self):
+        from .archive import Archive
+        if not hasattr(self, "_conversation_archive"):
+            self._conversation_archive = Archive(self)
+        return self._conversation_archive
+
+    def backup_machine(self, cloud_dir, passphrase=None):
+        from .archive_backup import backup_machine
+        return backup_machine(self, cloud_dir, passphrase)
+
+    def verify_recovery(self, cloud_dir, passphrase_or_code, *, expected_clock=0, device_id=None):
+        from .archive_backup import verify_recovery
+        return verify_recovery(cloud_dir, passphrase_or_code, hub=self, expected_clock=expected_clock,
+                               device_id=device_id)
+
+    def restore_machine(self, cloud_dir, passphrase_or_code, *, target_root=None, expected_clock=0, device_id=None):
+        from .archive_backup import restore_machine
+        return restore_machine(cloud_dir, passphrase_or_code, target_root=target_root or self.root,
+                               hub=self, expected_clock=expected_clock, device_id=device_id)
+
+    def mcp_matrix(self):
+        from .platform_sync import mcp_matrix
+        return mcp_matrix(self)
+
+    def set_mcp_enabled(self, host_id, server, enabled, *, authorized=False):
+        from .platform_sync import set_mcp_enabled
+        return set_mcp_enabled(self, host_id, server, enabled, authorized=authorized)
+
+    def sync_mcp(self, source, target, servers, *, authorized=False):
+        from .platform_sync import sync_mcp
+        return sync_mcp(self, source, target, servers, authorized=authorized)
+
+    def migration_preview(self, source, target, *, servers=None):
+        from .platform_sync import migration_preview
+        return migration_preview(self, source, target, servers=servers)
+
+    def apply_migration(self, source, target, *, authorized=False, servers=None, revision=None):
+        from .platform_sync import apply_migration
+        return apply_migration(self, source, target, authorized=authorized, servers=servers, revision=revision)
+
+    def undo_migration(self, op_id):
+        from .platform_sync import undo_migration
+        return undo_migration(self, op_id)
 
     @property
     def device_id(self):
@@ -314,16 +358,49 @@ class Service:
                                                   expected=resolution["binding_basis"])
 
     @contextmanager
-    def _request_writer(self, key, digest, force, token):
+    def _request_writer(self, key, digest, force, token, retractions):
         # 普通记忆无需启动圆桌或等待它的锁。只有命中预留时才退出主库事务，再按收尾顺序取锁。
         if token is None:
             with self.db.write() as conn:
-                if key is None or not receipts.reservation(conn, key):
+                ordinary = key is None or not receipts.reservation(conn, key)
+                if ordinary:
                     yield conn, None
-                    return
+            if ordinary:
+                self._publish_retractions(retractions)
+                return
         from .roundtable.store import claim_memory
         with claim_memory(self, key, digest, force, token) as writer:
             yield writer
+        self._publish_retractions(retractions)
+
+    def _publish_retractions(self, retractions):
+        if retractions and self.archive.path.exists():
+            # 主库事务已提交。副库的一次事务发布本次纠错涉及的全部指纹。
+            archive = self.archive
+            with archive._write() as db:
+                for target, fingerprint, reason in retractions:
+                    archive._stone(db, "retracted_belief", target, fingerprint, reason)
+
+    @staticmethod
+    def _before_retraction(conn, mid):
+        return conn.execute("""SELECT m.slot,m.archived_at,v.vuid,v.title,v.body FROM memory m
+            JOIN current_version v USING(mid) WHERE mid=?""", (mid,)).fetchone()
+
+    @staticmethod
+    def _retractions(conn, operation, mid, old):
+        from .archive import RETRACTED_DERIVATION, RETRACTED_VERSION, _hash
+
+        target = old["slot"] or mid
+        fingerprint = _hash(old["body"])
+        derived = (target, fingerprint, RETRACTED_DERIVATION)
+        if operation == "archive":
+            # 归档可撤销。保留对旧会话线索的撤回，恢复时仍可展示主库正文。
+            return [derived] if not old["archived_at"] else []
+        new = conn.execute("""SELECT v.title,v.body,m.state FROM current_version v
+            JOIN memory m USING(mid) WHERE mid=?""", (mid,)).fetchone()
+        if (old["title"], old["body"]) != (new["title"], new["body"]) or new["state"] in ("rejected", "deferred"):
+            return [derived, (old["vuid"], fingerprint, RETRACTED_VERSION)]
+        return []
 
     def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, expected_meta=None,
                finalize_token=None, _required_edges=None, **payload):
@@ -342,11 +419,13 @@ class Service:
             lock = file_lock(self.db.directory / "request.lock", offset=offset)
         with lock:
             # 与拉取、改计划、接替互斥到主库提交为止。视图同步绝不占用收尾锁。
-            with self._request_writer(request_id, digest, force, finalize_token) as (conn, sources):
+            retractions = []
+            with self._request_writer(request_id, digest, force, finalize_token, retractions) as (conn, sources):
                 if request_id is not None and sources is None:
                     saved = receipts.lookup(conn, request_id, digest)
                     if saved is not None:
                         result = receipts.replay(conn, saved)
+                        retractions.extend(saved.get("_retractions", ()))
                         if workspace_path and (saved.get("_alignment") or saved.get("scope_alignment")):
                             current = conn.execute("""SELECT scope FROM memory WHERE mid=?
                                 AND archived_at IS NULL AND visibility='shareable'""", (result["mid"],)).fetchone()
@@ -361,6 +440,9 @@ class Service:
                     raise HubError("VERSION_CONFLICT", "派生来源已变化，请先核对快照")
                 index_only = False
                 effects = None
+                old = None
+                if operation == "supersede" or (operation == "archive" and payload["archived"]):
+                    old = self._before_retraction(conn, payload["mid"])
                 if operation == "archive":
                     result, index_only = self._archive(conn, workspace_path=workspace_path, **payload)
                     resolution = None
@@ -370,8 +452,10 @@ class Service:
                     report = dict(warnings=[])
                     action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True, report=report)
                     # 导入会补齐继承的可见性，不能把它误作显式调权并推进元数据时钟。
-                    if action == "supersede" and fields["visibility"] == report["current_visibility"]:
-                        del fields["visibility"]
+                    if action == "supersede":
+                        old = self._before_retraction(conn, fields["mid"])
+                        if fields["visibility"] == report["current_visibility"]:
+                            del fields["visibility"]
                     result = self._append(conn, action, **fields)
                     effects = []
                     if payload["item"]["action"] in ("promote", "move_scope"):
@@ -388,6 +472,8 @@ class Service:
                     result, resolution = self._write_scoped(conn, operation, payload, workspace_path, force)
                 if result.get("status") == "near_duplicate":
                     return result
+                if old is not None:
+                    retractions.extend(self._retractions(conn, operation, result["mid"], old))
                 if request_id is not None:
                     if sources is not None:
                         for mid, vuid in sources:
@@ -397,7 +483,8 @@ class Service:
                             effects = [dict(mid=mid, vuid=result["vuid"] if mid == result["mid"] else vuid)
                                        for mid, vuid in sources]
                         conn.execute("DELETE FROM request_log WHERE request_id=? AND payload_hash='reserved'", (request_id,))
-                    receipts.save(conn, request_id, digest, result, effects=effects)
+                    saved = result | {"_retractions": retractions} if retractions else result
+                    receipts.save(conn, request_id, digest, saved, effects=effects)
             fault("committed")
             try:
                 if resolution:
@@ -788,31 +875,31 @@ class Service:
     def recall(self, scope=None, query="", *, workspace_path=None, mode="normal", detail="full",
                session_id=None, actor_instance=None, track_usage=True, _agent=None, **options):
         from .search import recall
+        from .briefing import delivery, delivered, suggestion
         if type(track_usage) is not bool:
             invalid("track_usage 必须为布尔值")
-        if session_id is not None:
-            session_id = line(session_id, "session_id")
-        instance = self._instance if actor_instance is None else line(actor_instance, "actor_instance")
-        if mode not in ("normal", "resume", "independent"):
-            invalid("未知的召回模式")
+        instance = _agent if actor_instance is None else line(actor_instance, "actor_instance")
         state = self.local_state.project_snapshot()
-        with self._session_lock if session_id else nullcontext():
+        tombstones = self.archive.tombstone_filter()
+        # 先通过 read_strict 的退出校验，再提交本轮下发记录。
+        with ExitStack() as stack:
             with self.db.read_strict() as conn:
                 resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
                                            paths=self.runtime)
-                key = (instance, session_id, resolution["scope"], mode)
-                seen = self._sessions.get(key, ())
-                result = recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution),
+                receipt = stack.enter_context(delivery(self, instance, session_id, resolution["scope"], mode))
+                seen = receipt.get("seen", ())
+                extra = _alignment(resolution)
+                budget = options.get("token_budget", 4096)
+                if isinstance(query, str) and type(budget) is int and budget >= 1024:
+                    hint = suggestion(self, resolution["scope"], query, mode, receipt)
+                    if hint and len(compact(hint).encode()) <= budget // 3:
+                        extra["dormant"] = hint
+                result = recall(conn, resolution["scope"], query, extra_meta=extra,
                                 archived_scopes=state["archived_scopes"], mode=mode, detail=detail,
-                                exclude_vuids=seen, **options)
+                                exclude_vuids=seen, tombstones=tombstones, **options)
                 if _agent and mode != "independent":
                     self._relay_hint(conn, resolution, result, _agent)
-            if session_id:
-                # 仅记实际装入预算的版本，有限缓存随宿主退出销毁。
-                self._sessions[key] = (*seen, *(r["vuid"] for r in result["items"]))[-2048:]
-                self._sessions.move_to_end(key)
-                if len(self._sessions) > 256:
-                    self._sessions.popitem(last=False)
+                delivered(receipt, result)
         if self._writable and track_usage and options.get("reference_time") is None and result["items"]:
             # 查询连接已经关闭，统计失败不影响召回，也不把旧版本的命中记到新版本。
             try:
@@ -1113,14 +1200,102 @@ class Service:
         self._relay_hint(conn, resolution, result, agent)
         return result
 
-    def meta(self, *, scope=None, workspace_path=None, detail="full", _agent=None):
+    def patrol_upsert_task(self, **fields):
+        from .patrols import upsert_task
+        return upsert_task(self, **fields)
+
+    def patrol_manage(self, action, *, task_id=None, changes=None):
+        from .patrols import manage
+        return manage(self, action, task_id=task_id, changes=changes)
+
+    def rule_propose_or_apply(self, **fields):
+        from .rules_writer import propose_or_apply
+        if not self._writable:
+            raise HubError("FORBIDDEN", "只读模式不能修改规则")
+        return propose_or_apply(self, **fields)
+
+    def refresh_timeline(self):
+        from .steward import builtin_config, builtin_result
+        if not self._writable or not builtin_config(self)["timeline"]["enabled"]:
+            return
+        try:
+            self.archive.refresh()
+        except Exception as exc:
+            builtin_result(self, "timeline", error=str(exc), backlog=1)
+            raise
+        builtin_result(self, "timeline")
+
+    def steward_tick(self):
+        """管理台的空闲节拍。独立记录各项失败，不中断其他任务。"""
+        from . import steward
+        from .briefing import render_l0_pointer
+        from .dreaming import Dreaming
+        if not self._writable:
+            raise HubError("FORBIDDEN", "只读模式不能执行后台任务")
+        config = steward.builtin_config(self)
+        report = {}
+        if config["timeline"]["enabled"] and self.archive.grants():
+            try:
+                self.refresh_timeline()
+            except (HubError, OSError, sqlite3.Error) as exc:
+                report["timeline"] = str(exc)
+        live = config["live_brief_sync"]
+        if live["enabled"]:
+            failures = []
+            report["live_brief_sync"] = {}
+            for host in live["hosts"]:
+                try:
+                    result = self.rule_propose_or_apply(host_id=host, zone="l0", change="routine",
+                        content=render_l0_pointer(self), reason="同步活跃简报导航")
+                    report["live_brief_sync"][host] = result["status"]
+                    if result["status"] == "proposed":
+                        failures.append(f"{host} 等待确认")
+                except (HubError, OSError, sqlite3.Error) as exc:
+                    failures.append(f"{host} {exc}")
+            steward.builtin_result(self, "live_brief_sync", error="，".join(failures) or None,
+                                   backlog=len(failures))
+        if config["dreaming"]["enabled"]:
+            try:
+                dream = Dreaming(self, executor=steward.dream_executor(self))
+                state = dream.backfill(idle=lambda: steward.is_idle(self))
+                report["dreaming"] = state
+                steward.builtin_result(self, "dreaming", backlog=state["pending"])
+            except (HubError, OSError, sqlite3.Error) as exc:
+                report["dreaming"] = str(exc)
+                steward.builtin_result(self, "dreaming", error=str(exc), backlog=1)
+        report["custom_patrols"] = self.patrol_manage("tick")
+        return report
+
+    def brief(self, scope=None, **options):
+        from .briefing import build_brief
+        if options.get("_agent") and "tier" not in options:
+            from .steward import builtin_config
+            live = builtin_config(self)["live_brief_sync"]
+            if live["enabled"] and options["_agent"] in live["hosts"]:
+                options["tier"] = live["tier"]
+        return build_brief(self, scope, **options)
+
+    def meta(self, *, scope=None, workspace_path=None, detail="full", _agent=None,
+             mode="normal", tier="compact", session_id=None, query="", actor_instance=None):
         if detail not in ("compact", "full"):
             invalid("未知的 meta detail")
         state = self.local_state.project_snapshot()
         clock = now()
+        if detail == "compact":
+            with self.db.read_strict() as conn:
+                overview = self._compact_meta(conn, state, scope, workspace_path,
+                                              _agent if mode != "independent" else None, clock)
+            if not self._writable and mode == "normal" and session_id is None:
+                return overview
+            brief = self.brief(scope, workspace_path=workspace_path, mode=mode, tier=tier,
+                               session_id=session_id, query=query, actor_instance=actor_instance, _agent=_agent)
+            versions = {item["vuid"] for item in brief["items"]}
+            for field in ("active_handoffs", "constraints", "pending_changes"):
+                overview[field] = [r for r in overview[field] if r["vuid"] in versions]
+            return dict(overview, brief=brief)
         with self.db.read_strict() as conn:
-            if detail == "compact":
-                return self._compact_meta(conn, state, scope, workspace_path, _agent, clock)
+            if mode != "normal" or session_id is not None or query:
+                invalid("唤醒参数须配合 detail=compact")
             stats = {r["scope"]: dict(r) for r in conn.execute("""
                 SELECT m.scope, count(*) AS total,
                        sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)) AS active

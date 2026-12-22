@@ -442,7 +442,7 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
            variant="weighted", reference_time=None, extra_meta=None, archived_scopes=(),
-           mode="normal", detail="full", exclude_vuids=()):
+           mode="normal", detail="full", exclude_vuids=(), tombstones=None):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
     if mode not in ("normal", "resume", "independent") or detail not in ("full", "summary"):
@@ -469,6 +469,9 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
     if exclude_vuids:
         filters += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
         params.append(compact(exclude_vuids))
+    if tombstones:
+        conn.create_function("memhub_tombstoned", 6, tombstones.blocks_memory, deterministic=True)
+        filters += " AND NOT memhub_tombstoned(m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json)"
     successors = {}
     if query:
         terms, tri, identifiers, needles = _queries(query)

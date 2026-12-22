@@ -270,10 +270,10 @@ class Fixture {
                 self.assertEqual(init["protocolVersion"], "2025-11-25")
                 tools = send(frame("notifications/initialized") + frame("tools/list", 2), 2)
                 self.assertIn("memory_meta", [item["name"] for item in tools["tools"]])
-                for v in ("v1.2.0", "v1.3.0"):
+                for v in ("v1.3.0", "v1.4.0"):
                     sample(self.versions / v, v, self.window)
-                current = Runtime(self.versions / "v1.3.0", self.user, self.base)
-                self.active.write_text('{"active":"v1.3.0","previous":"v1.2.0"}')
+                current = Runtime(self.versions / "v1.4.0", self.user, self.base)
+                self.active.write_text('{"active":"v1.4.0","previous":"v1.3.0"}')
                 result = cleanup_versions(current)
                 self.assertTrue(result["busy"], result)
                 self.assertTrue(installed.exists())
@@ -285,7 +285,7 @@ class Fixture {
             self.assertEqual(peer.returncode, 0, log.read_bytes()[-1500:])
             self.assertIsNone(lines.get(timeout=1), "stdout 出现协议帧外字节")
         self.assertEqual(cleanup_versions(current)["removed"], [VERSION])
-        self.assertCountEqual([d.name for d in self.versions.iterdir()], ["v1.2.0", "v1.3.0"])
+        self.assertCountEqual([d.name for d in self.versions.iterdir()], ["v1.3.0", "v1.4.0"])
 
     def test_old_version_with_local_files_or_lock_is_kept(self):
         for v in ("v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"):

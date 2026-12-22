@@ -280,7 +280,35 @@ def parser(json_errors=False):
     for p in (scan, undo):
         p.add_argument("--desktop-dir", type=Path, help="仅用于 .test-* 隔离根内的模拟桌面")
 
+    matrix = command("platform-sync", "四端 MCP 服务与迁移顾问").add_subparsers(dest="operation", required=True)
+    subcommand(matrix, "matrix")
+    for name in ("enable", "disable"):
+        p = subcommand(matrix, name)
+        p.add_argument("host_id")
+        p.add_argument("server")
+        p.add_argument("--confirm", dest="authorized", action="store_true")
+    for name in ("sync", "preview", "apply"):
+        p = subcommand(matrix, name)
+        p.add_argument("source")
+        p.add_argument("target")
+        p.add_argument("--server", dest="servers", action="append", required=name == "sync")
+        if name != "preview":
+            p.add_argument("--confirm", dest="authorized", action="store_true")
+        if name == "apply":
+            p.add_argument("--revision")
+    subcommand(matrix, "undo").add_argument("op_id")
+
     cloud = command("cloud", "私人快照与多设备同步").add_subparsers(dest="operation", required=True)
+    for name in ("backup-machine", "verify-recovery", "restore-machine"):
+        p = subcommand(cloud, name, help="加密换机，口令或恢复码从终端安全读取")
+        p.add_argument("cloud_dir", type=Path)
+        if name == "backup-machine":
+            p.add_argument("--cached", action="store_true", help="用本机 DPAPI 令牌增量备份")
+        else:
+            p.add_argument("--expected-clock", type=int, default=0, help="已知的最低遗忘记录时钟")
+            p.add_argument("--device-id", help="恢复指定设备的内容，仍使用最新遗忘记录")
+        if name == "restore-machine":
+            p.add_argument("--target-root", type=Path, help="全新数据目录，默认使用 --root")
     for name in ("config", "reconfig"):
         paths = subcommand(cloud, name).add_mutually_exclusive_group(required=True)
         paths.add_argument("cloud_dir", nargs="?", default=argparse.SUPPRESS)
@@ -290,7 +318,7 @@ def parser(json_errors=False):
     p.add_argument("action", choices=("list", "register", "retire", "rejoin"))
     p.add_argument("--device-id")
     p.add_argument("--confirm", action="store_true")
-    p = subcommand(cloud, "retention", help="分级、宽限期和保护，真实回收仅提供预览")
+    p = subcommand(cloud, "retention", help="分级、宽限期和保护，真实回收需显式启用并通过换机演练")
     p.add_argument("action", choices=("preview", "configure", "disable", "scan", "protect", "undo", "ack", "collect"))
     p.add_argument("--snapshot-id")
     p.add_argument("--batch-id")
@@ -378,6 +406,7 @@ def dispatch(command, root, *, isolated=False, **params):
             return migrate(paths, **params)
     # 登记覆盖整个宿主寿命，包括后台线程、同步及跨事务的文件操作。
     readonly = (command in ("meta", "recall", "timeline", "verify", "search")
+                or command == "platform-sync" and params["operation"] in ("matrix", "preview")
                 or command == "brief" and not params.get("write")
                 or command in ("sync", "merge_scope") and (params.get("check") or params.get("dry_run"))
                 or command == "conflicts" and params["action"] == "list"
@@ -448,9 +477,28 @@ def _dispatch(command, paths, params):
             "export": portable.export_portable, "restore-brief": portable.build_restore_brief,
         }
         return operations[operation](paths, **params)
+    if command == "platform-sync":
+        operation = params.pop("operation")
+        hub = Service(paths, initialize=operation not in ("matrix", "preview"))
+        if operation in ("enable", "disable"):
+            return hub.set_mcp_enabled(enabled=operation == "enable", **params)
+        return {"matrix": hub.mcp_matrix, "preview": hub.migration_preview, "apply": hub.apply_migration,
+                "sync": hub.sync_mcp, "undo": hub.undo_migration}[operation](**params)
     if command == "cloud":
         from .cloud import Cloud
         operation = params.pop("operation").replace("-", "_")
+        if operation in ("backup_machine", "verify_recovery", "restore_machine"):
+            import getpass
+            directory = params.pop("cloud_dir")
+            cached = params.pop("cached", False)
+            if not cached and not sys.stdin.isatty():
+                raise HubError("INVALID_ARGUMENT", "请使用交互终端输入换机口令或恢复码")
+            secret = None if cached else getpass.getpass("换机口令或离线恢复码（初次备份请设置口令）> ")
+            hub = Service(paths, initialize=operation != "restore_machine")
+            try:
+                return getattr(hub, operation)(directory, secret, **params)
+            except ValueError:
+                raise HubError("INVALID_BACKUP", "口令、恢复码或加密档案校验失败") from None
         if operation == "conflicts":
             operation = "resolve" if params.pop("action") == "resolve" else "conflicts"
         cloud = Cloud(Service(paths, initialize=operation not in ("status", "conflicts", "schedule",

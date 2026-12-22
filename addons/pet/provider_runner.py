@@ -427,6 +427,8 @@ def _normalize(raw, provider, mode, pool):
         return None
     if mode == "quota" and raw.get("pool", "") != pool:
         return None
+    scope = raw.get("scope_id")
+    scoped = mode == "status" and isinstance(scope, str) and re.fullmatch(r"[a-f0-9]{64}", scope)
     if not raw["ok"]:
         reason = raw.get("reason")
         failed = dict(ok=False, platform=provider.id, reason=reason if _text(reason, 256) else "探针暂无数据")
@@ -436,6 +438,8 @@ def _normalize(raw, provider, mode, pool):
             failed.update(pool=pool, items=[])
         else:
             failed["runs"] = []
+            if scoped:
+                failed["scope_id"] = scope
         return failed
     if not _number(raw.get("updated_at"), 0, 2**53):
         return None
@@ -446,8 +450,7 @@ def _normalize(raw, provider, mode, pool):
     else:
         data = _runs(raw.get("runs"), provider.id)
         result["runs"] = data
-        scope = raw.get("scope_id")
-        if isinstance(scope, str) and re.fullmatch(r"[a-f0-9]{64}", scope):
+        if scoped:
             result["scope_id"] = scope
         activity = raw.get("platform_activity")
         if (isinstance(activity, dict) and activity.get("state") in SUPPORTED_STATES
@@ -531,6 +534,10 @@ def probe_provider(root, provider, mode="quota", pool=None, *, force=False):
             interval = provider.quota_interval_sec if mode == "quota" else provider.probe_interval_sec
             with entry.lock:
                 if result is not None:
+                    # 空报告没有新账号证据时沿用同一授权版本的历史分区，不复制或续租回合。
+                    if (mode == "status" and not result["runs"] and "scope_id" not in result
+                            and entry.value and "scope_id" in entry.value):
+                        result["scope_id"] = entry.value["scope_id"]
                     entry.value = result
                 entry.next_due = time.monotonic() + interval
                 entry.pending.set()

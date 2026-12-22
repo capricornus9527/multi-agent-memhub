@@ -758,7 +758,8 @@ class UpdatePanelTests(WebCase):
         staged = dict(stage=str(self.root / "暂存"), version=body["version"], digest="a" * 64)
         entered, release = threading.Event(), threading.Event()
 
-        def verified(paths, version):
+        def verified(paths, version, *, progress):
+            progress("verify")
             entered.set()
             self.assertTrue(release.wait(5))
             return staged
@@ -775,6 +776,7 @@ class UpdatePanelTests(WebCase):
                 pending = pool.submit(self.api, path, body)
                 try:
                     self.assertTrue(entered.wait(3))
+                    self.assertEqual(self.api(path)["update_phase"], "verify")
                     self.api(path, body, status=409)
                 finally:
                     release.set()
@@ -1167,6 +1169,21 @@ class LifecycleTests(WebCase):
         self.assertFalse(self.thread.is_alive())
         self.assertTrue(self.server.stopping)
         self.assertEqual((self.server.active_clients, self.server.active_writes), (0, 0))
+
+    def test_desktop_disconnect(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stream, os.fdopen(writer, "wb") as host, \
+                patch.object(web.sys, "stdin", Mock(buffer=stream)):
+            self.start(auto_exit=True, desktop_host=True, idle_grace=0.1, startup_timeout=5)
+            self.stream().close()
+            self.clients(0)
+            self.assertFalse(self.server.stop_event.wait(0.4))
+            self.assertTrue(self.api("/api/overview")["app_mode"])
+            with self.server.activity():
+                host.close()
+                self.assertTrue(self.server.stop_event.wait(2))
+                self.assertTrue(self.thread.is_alive())
+            self.stopped()
 
     def test_refresh_during_grace_then_close(self):
         self.start(auto_exit=True, idle_grace=0.4, startup_timeout=5)

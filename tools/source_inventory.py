@@ -22,6 +22,12 @@ SOURCE_ONLY = frozenset({
     "tests/test_desktop_updater.py", "tests/test_updates.py", "tests/test_web_and_platforms.py",
     "tests/test_interfaces.py", "tests/test_v5_migration.py", "tests/test_v11_quality_gates.py",
     "tests/test_wave3_web.py", "tests/test_wave6_cockpit.py",
+    "tests/test_archive_m1.py", "tests/test_v12_m2.py", "tests/test_dreaming_m2.py",
+    "tests/test_about_m2.py", "tests/test_title_m2.py", "tests/test_v12_m3.py",
+    "tests/test_m3_models.py", "tests/test_m3_patrols.py", "tests/test_m3_rules.py",
+    "tests/test_v12_m4.py", "tests/test_v12_m5.py",
+    "tests/test_steward_core.py", "tests/test_steward_changes.py", "tests/test_retention.py",
+    "tests/test_roundtable_clipboard.py",
     "desktop/app.manifest", "desktop/DpiForm.cs", "tools/probe_dpi.ps1",
 })
 

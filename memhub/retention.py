@@ -1,5 +1,5 @@
-"""私人快照分级与延迟回收。真实设备尚未通过恢复验收，删除仅在隔离夹具内演练。"""
-from contextlib import nullcontext
+"""私人快照分级与延迟回收。生产回收还须本机显式授权并通过换机演练。"""
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -9,6 +9,7 @@ import uuid
 from . import cloud_devices as devices
 from .catalog import open_file, plain_file, verified_info
 from .config import data_path, runtime
+from .coordination import read_state, save_state
 from .db import file_lock
 from .inbox import _delete_handle
 from .local_state import unique_keys
@@ -29,7 +30,37 @@ def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _binding(hub, directory):
+    # 不能仅信任可跨机同步的策略文件。换云盘、换设备或同路径重建目录都须重新验证。
+    path = data_path(hub.runtime.external(directory))
+    info = path.stat()
+    return _hash([hub.device_id, str(path).casefold(), info.st_dev, info.st_ino])
+
+
+def record_verified_recovery(hub, cloud_dir):
+    """仅由加密换机沙箱完整恢复成功后调用，不从云端导入回执。"""
+    save_state(data_path(hub.root, "data", "verified_recovery.json"),
+               dict(verified_recovery=_binding(hub, cloud_dir)))
+
+
+def _verified(hub, directory):
+    receipt = read_state(data_path(hub.root, "data", "verified_recovery.json"))
+    return bool(receipt and receipt.get("verified_recovery") == _binding(hub, directory))
+
+
+def _unlocked(cloud, directory, state):
+    paths = cloud.hub.runtime
+    if not state["enabled"] or state["owner"] != cloud.hub.device_id:
+        return False
+    if paths.isolated:
+        return runtime(paths.user_root, isolated=True) == paths and directory.is_relative_to(paths.sandbox)
+    consent = read_state(data_path(cloud.db.directory, "retention_consent.json"))
+    return bool(consent and state.get("epoch") and consent.get("epoch") == state["epoch"]
+                and consent.get("binding") == _binding(cloud.hub, directory) and _verified(cloud.hub, directory))
+
+
 def _read(directory):
+    _require("archive_backup" not in {p.casefold() for p in directory.parts}, "禁止在档案目录整理快照")
     path = data_path(directory, "retention", "state.json")
     if path.parent.exists():
         _require(all(p.name == path.name for p in path.parent.iterdir()), "整理目录存在冲突副本或未完成写入")
@@ -183,12 +214,17 @@ def _verify_recovery(cloud, directory, manifest, replacement):
 
     # 复用历史读取的完整清单、包体、库版本和索引检查。仅有谱系关系不足以证明分叉内容仍在。
     _require(manifest["platforms_sha256"] == replacement["platforms_sha256"], "恢复点缺少原平台配置")
-    columns = "mid,vuid,parent_vuid,rev,title,body,tags_json,importance,actor,reason,created_at,expires_at,origin_device"
+    # vid 和 supersedes 是合并时可重排的本机行号，链路等价性由 vuid、parent_vuid 和 _checked 保证。
+    columns = ("mid,vuid,parent_vuid,rev,title,body,tags_json,importance,actor,reason,created_at,"
+               "expires_at,origin_device,review_after,evidence_json")
     with (_snapshot(cloud, directory, manifest) as old,
           _snapshot(cloud, directory, replacement) as backup):
         for row in old.execute(f"SELECT {columns} FROM version"):
             saved = backup.execute(f"SELECT {columns} FROM version WHERE vuid=?", (row["vuid"],)).fetchone()
             _require(saved == row, "保留的恢复点未完整覆盖原记忆版本")
+        for key, value in old.execute("SELECT key,text_val FROM hub_meta WHERE key GLOB 'derived:*'"):
+            _require(backup.execute("SELECT 1 FROM hub_meta WHERE key=? AND text_val=?", (key, value)).fetchone(),
+                     "保留的恢复点缺少派生记忆的来源引用")
 
 
 def _finish(directory, state, sid):
@@ -197,16 +233,44 @@ def _finish(directory, state, sid):
     _save(directory, state)
 
 
+def _package(directory, sid):
+    _require(is_uuid4(sid), "无效快照标识")
+    folder = data_path(directory, "snapshots")
+    package = data_path(folder, sid + ".zip")
+    _require(package.parent == folder and folder.parent == directory
+             and "archive_backup" not in {p.casefold() for p in directory.parts}, "整理仅限快照目录")
+    return package
+
+
 def _collect(cloud, directory, state, plan, snapshots, heads, at):
+    from .cloud_history import _snapshot
+
+    _require(_unlocked(cloud, directory, state), "未启用整理或尚未通过恢复演练")
+    due = _due(state, at.timestamp())
+    # 父清单永久保留。每一份留用包（含非设备头及未到期包）都应能独立恢复。
+    # 只读共享句柄一直持有到本批结束，阻止核验后被同步进程改写或移走。
+    with ExitStack() as held:
+        if due:
+            # 父链只依赖保留的清单。证据可直接引用旧 ZIP、快照 ID 或包体摘要。
+            references = {value for sid in due for value in
+                          (uuid.UUID(sid).hex, str(uuid.UUID(sid)), snapshots[sid]["zip_sha256"])}
+            for sid in sorted(snapshots.keys() - state["reclaimed"].keys() - set(due)):
+                path = _package(directory, sid)
+                stream = held.enter_context(open_file(path))
+                verified_info(stream, plain_file(path))
+                with _snapshot(cloud, directory, snapshots[sid]) as db:
+                    for evidence, in db.execute("SELECT evidence_json FROM version WHERE evidence_json!='[]'"):
+                        _require(not any(ref in evidence.casefold() for ref in references),
+                                 "保留快照的证据仍引用待回收的包体")
+        return _delete_due(cloud, directory, state, plan, snapshots, heads, at, due)
+
+
+def _delete_due(cloud, directory, state, plan, snapshots, heads, at, due):
     from .cloud import validate_graph
 
-    # 预览和模拟不能仅靠参数区分。再次核对真实测试宿主及夹具归属。
-    paths = cloud.hub.runtime
-    _require(paths.isolated and runtime(paths.user_root, isolated=True) == paths
-             and directory.is_relative_to(paths.sandbox), "仅允许在隔离测试夹具演练回收")
     stamp = at.timestamp()
     done = []
-    for sid in _due(state, stamp):
+    for sid in due:
         mark = state["marks"][sid]
         manifest = snapshots[sid]
         _require(mark["due"] == mark["marked_at"] + _GRACE and manifest["zip_sha256"] == mark["zip_sha256"],
@@ -216,13 +280,14 @@ def _collect(cloud, directory, state, plan, snapshots, heads, at):
         since = max(mark["due"], stamp - _DAY)
         _require(devices.confirmed(directory, state["batch_id"], plan["participants"], not_before=since, at=stamp),
                  "等待所有现役设备到期后重新确认")
-        package = data_path(directory, "snapshots", sid + ".zip")
-        backup = data_path(directory, "snapshots", head + ".zip")
+        package = _package(directory, sid)
+        backup = _package(directory, head)
         _verify_recovery(cloud, directory, manifest, snapshots[head])
         _require(_read(directory) == state, "恢复核验期间策略或保护已变化")
         state.update(deleting=sid, last=stamp)
         _save(directory, state)
         fault("retention_prepared")
+        _require(_package(directory, sid) == package, "回收路径发生变化")
         with open_file(package, delete=True) as original, open_file(backup) as kept:
             for stream, path, expected in ((original, package, mark), (kept, backup, snapshots[head])):
                 verified_info(stream, plain_file(path))
@@ -230,7 +295,7 @@ def _collect(cloud, directory, state, plan, snapshots, heads, at):
                          "核验后快照包体已变化")
             fresh, _, _ = _plan(cloud, directory, state, at)
             _batch(state, fresh, state["batch_id"])
-            _require(_read(directory) == state and devices.confirmed(
+            _require(_read(directory) == state and _unlocked(cloud, directory, state) and devices.confirmed(
                 directory, state["batch_id"], fresh["participants"], not_before=since, at=stamp),
                 "回收期间设备确认或保护发生变化")
             _delete_handle(original)
@@ -244,7 +309,10 @@ def run(cloud, action="preview", *, snapshot_id=None, batch_id=None, reason="fav
     if at is not None and (not cloud.hub.runtime.isolated or not isinstance(at, datetime) or at.tzinfo is None):
         invalid("时钟注入仅适用于带时区的隔离演练")
     at = (at or datetime.now(UTC)).astimezone(UTC)
-    preview = action == "preview" or (action == "collect" and not cloud.hub.runtime.isolated)
+    preview = action == "preview"
+    if action == "collect" and not cloud.hub.runtime.isolated:
+        directory = cloud._directory(cloud.state.read_readonly())
+        preview = not _unlocked(cloud, directory, _read(directory))
     if not preview and confirm is not True:
         invalid("快照整理需要明确确认")
     with nullcontext() if preview else file_lock(cloud.lock):
@@ -254,7 +322,9 @@ def run(cloud, action="preview", *, snapshot_id=None, batch_id=None, reason="fav
         if preview:
             report, _, _ = _plan(cloud, directory, state, at)
             return dict(report, status="preview", batch_id=state["batch_id"], enabled=state["enabled"],
-                        marks=state["marks"], due=_due(state, at.timestamp()), owner=state["owner"], deletion_enabled=False)
+                        marks=state["marks"], due=_due(state, at.timestamp()), owner=state["owner"],
+                        verified_recovery=_verified(cloud.hub, directory),
+                        deletion_enabled=action == "preview" and _unlocked(cloud, directory, state))
         device, stamp = local["device_id"], at.timestamp()
         cloud._active(directory, local)
         records = devices.snapshot(directory)
@@ -263,25 +333,28 @@ def run(cloud, action="preview", *, snapshot_id=None, batch_id=None, reason="fav
         if action == "configure":
             if state["enabled"] and not records.get(state["owner"], {}).get("retired"):
                 _require(device == state["owner"], "已有指定整理设备，请先停用原策略")
-            else:
+            if not state["enabled"] or state["owner"] != device or not state.get("epoch"):
                 state.update(enabled=True, owner=device, epoch=uuid.uuid4().hex, marks={}, batch_id=None, last=stamp)
                 _save(directory, state)
+            save_state(data_path(cloud.db.directory, "retention_consent.json"),
+                       dict(binding=_binding(cloud.hub, directory), epoch=state["epoch"]))
             return dict(status="enabled", owner=device)
         _require(state["enabled"] and (action == "ack" or state["owner"] == device), "策略未启用或并非指定整理设备")
         if action != "ack" and state.get("deleting"):
             from .cloud import _catalog
             sid = state["deleting"]
             _require(sid in state["marks"] and is_uuid4(sid), "回收意图异常")
-            if not data_path(directory, "snapshots", sid + ".zip").exists():
+            if not _package(directory, sid).exists():
                 # 只有已持久化删除意图的包才可补回执，未标记的缺包一律暂停。
                 manifest = _catalog(directory)[0].get(sid)
-                _require(cloud.hub.runtime.isolated and manifest
+                _require(_unlocked(cloud, directory, state) and manifest
                          and manifest["zip_sha256"] == state["marks"][sid]["zip_sha256"], "回收意图与清单不符")
                 _finish(directory, state, sid)
             else:
                 del state["deleting"]
                 _save(directory, state)
         if action == "disable":
+            save_state(data_path(cloud.db.directory, "retention_consent.json"), {})
             state.update(enabled=False, marks={}, batch_id=None)
             _save(directory, state)
             return dict(status="disabled")

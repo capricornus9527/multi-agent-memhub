@@ -34,6 +34,16 @@ BUILTIN_PLATFORMS = MappingProxyType({
     "antigravity": _builtin("antigravity", "Antigravity"),
     "codex": _builtin("codex", "Codex", "mcp_toml"),
 })
+# 宿主文件能力与接入模板分开登记，避免把 v1.1 中的同名自定义模板升级成不可删除的内置项。
+PLATFORM_CAPABILITIES = MappingProxyType({
+    "codex": dict(format="toml", files=("config.toml",), rules=("AGENTS.md",), skills="skills"),
+    "antigravity": dict(format="json", files=("mcp_config.json", "antigravity/mcp_config.json"),
+                        rules=("AGENTS.md", "rules/*.md"), skills="skills"),
+    "workbuddy": dict(format="json", files=("mcp.json",),
+                      rules=("rules/global-memobridge.md", "rules/*.md"), skills="skills"),
+    "dsh": dict(format="yaml_patch", files=("profiles/desktop/cordis.patch.yml",),
+                rules=(), skills=None),
+})
 # 仅用于还原旧版差量，不参与新建平台的默认值或内置列表。
 _RETIRED_DEFAULTS = {
     key: dict(name=name, format="mcp_json", server_name=LEGACY_SERVER_NAME, agent=key,
@@ -299,7 +309,9 @@ def _host_servers(paths, host, raw):
 
     directory = resolve_host_root_dir(raw, hub_root=paths)
     codex = host == "codex"
-    files = ("config.toml",) if codex else ("mcp_config.json", "antigravity/mcp_config.json")
+    if host == "dsh":
+        invalid("DSH 仅支持服务矩阵只读检测与补丁导出")
+    files = PLATFORM_CAPABILITIES.get(host, PLATFORM_CAPABILITIES["antigravity"])["files"]
     for name in files:
         try:
             path = checked_path(directory / name)

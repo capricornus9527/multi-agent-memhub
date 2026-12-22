@@ -19,8 +19,9 @@ from .roundtable.win_job import WinJobObject
 from .scope import _strip_prefix
 
 _CLIENT = {"name": "memhub_history", "version": "1"}
-_CODEX = ("app-server", "-c", "analytics.enabled=false", "-c", 'model_provider="ollama"',
-          "-c", "mcp_servers={}")
+_CODEX_BASE = ("app-server", "-c", "analytics.enabled=false")
+_CODEX_NO_MCP = ("-c", "mcp_servers={}")
+_CODEX = _CODEX_BASE + ("-c", 'model_provider="ollama"') + _CODEX_NO_MCP
 _AGY = ("acp", "--stdio", "--disable-telemetry", "--include-default-customizations=false",
         "--gemini-dir=.gemini", "--app-data-dir=antigravity-cli",
         "--cloud_code_endpoint=http://127.0.0.1:1")
@@ -319,13 +320,18 @@ class _History:
 
 @contextmanager
 def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isolated: bool, scratch_root=None,
-                desktop=False):
+                desktop=False, account_models=False):
     if platform not in ("codex", "antigravity", "agy"):
         invalid("未知的历史来源")
     if type(desktop) is not bool or desktop and platform != "antigravity":
         invalid("桌面来源仅适用于 Antigravity")
     codex = platform == "codex"
     options = _CODEX if codex else _AGY
+    if account_models:
+        if not codex:
+            invalid("账号模型发现仅支持 Codex")
+        # 历史采集保持原来的本地提供商，只有显式发现模型时才使用账号提供商。
+        options = _CODEX_BASE + _CODEX_NO_MCP
     if desktop:
         options = tuple("--app-data-dir=antigravity" if v == "--app-data-dir=antigravity-cli" else v
                         for v in options)

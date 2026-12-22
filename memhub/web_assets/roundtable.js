@@ -803,10 +803,10 @@
       const check = '请通读实际发言，对照原始证据说明建议、分歧、依据和待验证条件。定案不授权执行。';
       const command = '圆桌收尾 ' + room.id + '。' + check +
         '仅将获准沉淀的结论列入计划，无需写入就保存空计划。接替时先核对原计划、会议版本和回执，只补未完成项。';
-      const recipient = '当前主聊';
-      const initiator = m.initiator && !['manual', 'mcp'].includes(m.initiator) ? '可优先发给发起方 ' + m.initiator + '。' : '';
-      ui.finish.replaceChildren(group('rt-final-guide', el('strong', '', '讨论已结束，把口令发给当前主聊定案'),
-        el('small', '', initiator + check)),
+      const recipient = m.initiator && !['manual', 'mcp'].includes(m.initiator)
+        ? name(m.initiator) : '当前主聊';
+      ui.finish.replaceChildren(group('rt-final-guide', el('strong', '', '讨论已结束，把口令发给' + recipient + '定案'),
+        el('small', '', check)),
         button('复制收尾口令', () => copy(command, recipient), 'btn primary sm'));
     } else if (m.status === 'archived' && !m.final_summary) {
       ui.finish.replaceChildren(el('small', '', '讨论记录已归档，未定案。'));

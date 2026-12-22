@@ -124,6 +124,10 @@ def _read(path):
             raise ValueError
         if not isinstance(state.get("announced", []), list) or not all(map(_version, state.get("announced", []))):
             raise ValueError
+        if ("last_seen_version" in state and not _version(state["last_seen_version"])
+                or type(state.get("defer_count", 0)) is not int
+                or not 0 <= state.get("defer_count", 0) <= 2):
+            raise ValueError
         if state.get("consent") != 2:
             state.update(enabled=False, mcp=False, announced=[], consent=2)
         return state
@@ -140,8 +144,10 @@ def _report(state, at):
         release = dict(release, url=_PAGE + release["version"])
     else:
         release = None
-    until = state.get("deferred_until")
-    if not release or state.get("deferred") != release["version"] or not until or at >= datetime.fromisoformat(until):
+    deferred = bool(release and state.get("deferred") == release["version"])
+    count = state.get("defer_count", 1 if state.get("deferred_until") else 0) if deferred else 0
+    until = state.get("deferred_until") if deferred else None
+    if not until or at >= datetime.fromisoformat(until):
         until = None
     # 渠道来自本机，是否已有同号正式 Release 只能由最近一次成功的完整枚举证明。
     published = state.get("published") if status in ("available", "current") else None
@@ -149,7 +155,15 @@ def _report(state, at):
                 mcp=state.get("mcp") is True, enabled=state["enabled"], release=release,
                 status=status,
                 last_attempt=state.get("last_attempt"), last_success=state.get("last_success"),
-                notify=bool(release and until is None and release["version"] not in state.get("announced", [])), deferred_until=until)
+                notify=bool(release and count < 2 and until is None
+                            and release["version"] not in state.get("announced", [])),
+                deferred_until=until, defer_count=count, cockpit=_version(CURRENT) >= (1, 2, 0),
+                welcome=_welcome(state), last_seen_version=state.get("last_seen_version"))
+
+
+def _welcome(state):
+    previous = _version(state.get("last_seen_version", state.get("current")))
+    return CURRENT if previous and previous < _version(CURRENT) and _version(CURRENT) >= (1, 2, 0) else None
 
 
 def _program_name(name):
@@ -357,7 +371,8 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
     key = "mcp" if action.startswith("mcp_") else "enabled"
     if action == "status" or automatic and state.get(key) is not True:
         return report()
-    if action not in ("enable", "disable", "mcp_enable", "mcp_disable", "mcp_auto", "shown", "defer", "check", "auto"):
+    if action not in ("enable", "disable", "mcp_enable", "mcp_disable", "mcp_auto",
+                      "shown", "defer", "welcome_seen", "check", "auto"):
         invalid("未知版本检查动作")
     if action in ("enable", "mcp_enable", "defer") and confirm is not True:
         invalid("启用或暂缓检查须明确确认")
@@ -393,6 +408,8 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                 if state.get("checking") == token:
                     state.pop("checking")
                     state.pop("requester", None)
+                    if _version(state.get("current")):
+                        state.setdefault("last_seen_version", state["current"])
                     state.update(result)
                     save_state(path, state)
                 return report()
@@ -408,14 +425,25 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
             if _report(state, at)["notify"] and version == state["release"]["version"]:
                 state.setdefault("announced", []).append(version)
             else:
-                return report()
+                return dict(report(), claimed=False)
         elif action == "defer":
             if not _version(version) or version != (state.get("release") or {}).get("version"):
                 invalid("仅能暂缓当前已核实的新版")
-            state.update(deferred=version, deferred_until=(at + _WEEK).isoformat(),
-                         announced=[v for v in state.get("announced", []) if v != version])
+            current = report()
+            count = current["defer_count"]
+            if not count:
+                state.update(deferred=version, defer_count=1, deferred_until=(at + _WEEK).isoformat(),
+                             announced=[v for v in state.get("announced", []) if v != version])
+            elif not current["deferred_until"]:
+                state.update(defer_count=2, deferred_until=None)
+        elif action == "welcome_seen":
+            claimed = _welcome(state)
+            if state.get("last_seen_version") != CURRENT:
+                state["last_seen_version"] = CURRENT
+                save_state(path, state)
+            return dict(report(), welcomed=claimed)
         save_state(path, state)
-        return report()
+        return dict(report(), claimed=True) if action == "shown" else report()
 
 
 _PACKAGE = "MemoBridge-portable.zip"
@@ -428,7 +456,7 @@ _MAX_DOWNLOAD = 256 * 1024**2
 _MAX_EXPANDED = 768 * 1024**2
 
 
-def _download(url, destination, expected, loopback):
+def _download(url, destination, expected, loopback, progress):
     """手动处理每一跳，拒绝将校验交给已完成重定向的响应对象。"""
     handlers = [_NoRedirect()]
     if loopback:
@@ -464,6 +492,7 @@ def _download(url, destination, expected, loopback):
                         raise ValueError("下载超时或超过大小限制")
                     output.write(chunk)
                     digest.update(chunk)
+            progress("verify")
             if (size and count != size) or digest.hexdigest() != expected:
                 raise ValueError("更新包 SHA-256 不匹配")
             return
@@ -548,7 +577,7 @@ def _unpack(package, work, version, expected):
     return dict(stage=str(work / "versions" / version), version=version, digest=sha256(inner).hexdigest())
 
 
-def stage_update(paths, version, *, test_origin=None):
+def stage_update(paths, version, *, test_origin=None, progress=lambda phase: None):
     paths = runtime(paths)
     base = desktop_root(paths.install_root)
     report = run(paths)
@@ -573,7 +602,8 @@ def stage_update(paths, version, *, test_origin=None):
     package = work / _PACKAGE
     success = False
     try:
-        _download(url, package, release["package_sha256"], loopback)
+        progress("download")
+        _download(url, package, release["package_sha256"], loopback, progress)
         result = _unpack(package, work, version, release["manifest_sha256"])
         package.unlink()
         success = True

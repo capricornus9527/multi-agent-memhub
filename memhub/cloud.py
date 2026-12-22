@@ -18,6 +18,7 @@ import zipfile
 from . import cloud_devices as devices, lineage, platforms, receipts, retention
 from .catalog import plain_file, verified_info
 from .config import ENTRY, PYTHON, checked_path, data_path, generate, overlaps, protected_storage
+from .coordination import read_state, save_state
 from .db import SCHEMA_VERSION, _transaction, file_lock, invalid_parents, restore_local_tables, upgrade_v4
 from .markdown import digest, relative_path, render
 from .models import HubError, compact, fault, invalid, is_uuid4, now
@@ -294,10 +295,45 @@ def _idle_seconds():
     return ((ctypes.windll.kernel32.GetTickCount() - info.tick) & 0xffffffff) / 1000
 
 
-def _dirty(conn, state, seq, registry):
+def archive_stamp(hub):
+    """低成本探测副库及 WAL。墓碑另取独立的单调水位，避免依赖文件时间精度。"""
+    from .migration_db import _reader
+
+    path = hub.archive.path
+    if not path.exists():
+        return None
+    info = plain_file(path)
+    try:
+        wal = plain_file(path.with_name(path.name + "-wal"))
+    except FileNotFoundError:
+        wal = None
+    active = bool(wal and wal.st_size)
+    with (hub.archive._read() if active else _reader(path)) as db:
+        clock = db.execute("SELECT max(tid) FROM tombstones").fetchone()[0]
+    return [info.st_ino, info.st_size, info.st_mtime_ns, clock,
+            [wal.st_size, wal.st_mtime_ns] if active else None]
+
+
+def record_archive_sync(hub, cloud_dir, stamp):
+    # 明文推送不能推进加密备份的水位。
+    save_state(data_path(hub.db.directory, "archive_sync.json"),
+               dict(directory=str(cloud_dir), device_id=hub.device_id, stamp=stamp))
+
+
+def _archive_dirty(hub, state):
+    saved = read_state(data_path(hub.db.directory, "archive_sync.json"))
+    if not saved or saved.get("directory") != state["cloud_dir"] or saved.get("device_id") != state["device_id"]:
+        return hub.archive.path.exists()
+    try:
+        return archive_stamp(hub) != saved.get("stamp")
+    except (HubError, OSError, sqlite3.DatabaseError):
+        return True
+
+
+def _dirty(conn, state, seq, registry, *, archive_dirty=False):
     synced = state.get("synced_change_seq")
     # v3 重建先复制历史再安装触发器，非空库的初始序号也可能为零。
-    return bool(seq != (synced or 0)
+    return bool(archive_dirty or seq != (synced or 0)
                 or (synced is None and conn.execute("SELECT 1 FROM memory LIMIT 1").fetchone())
                 or _digest(registry) != state["synced_platforms_hash"]
                 or conn.execute("""SELECT 1 FROM hub_meta WHERE key IN
@@ -382,7 +418,8 @@ class Cloud:
             merging = _get(conn, "pending_merge_parents")
             blocked = _blocked(conn)
             pending_pull = _get(conn, "pending_pull")
-            dirty = _dirty(conn, state, seq, _registry(self.hub.root))
+            archive_dirty = _archive_dirty(self.hub, state)
+            dirty = _dirty(conn, state, seq, _registry(self.hub.root), archive_dirty=archive_dirty)
         try:
             known = validate_graph(snapshots, state.get("base_snapshot_id"), *(merging or ()))
             remote = _tips(snapshots, _remote_heads(directory, heads, device) - known)
@@ -396,7 +433,7 @@ class Cloud:
                     warnings=warnings, has_open_conflicts=blocked,
                     base_snapshot_id=state.get("base_snapshot_id"), pending_push=bool(pending),
                     pending_merge_parents=merging, change_seq=seq, synced_change_seq=state.get("synced_change_seq"),
-                    dirty=dirty, pending_pull=bool(pending_pull),
+                    dirty=dirty, archive_dirty=archive_dirty, pending_pull=bool(pending_pull),
                     last_push=last, days_since_last_push=days, message=MESSAGE if last else "尚未推送",
                     last_auto_push_at=state.get("last_auto_push_at"),
                     last_auto_skip_reason=state.get("last_auto_skip_reason"))
@@ -654,14 +691,31 @@ class Cloud:
                 if not directory.is_dir() or not os.access(directory, os.W_OK):
                     return skip("云盘不可写")
                 self._repair_head()
+                archive_ready = (data_path(self.db.directory, "archive_unlock.dpapi").is_file()
+                                 and data_path(directory, "archive_backup", "key_check.json").is_file())
                 with self.db.read() as conn:
-                    if not _dirty(conn, state, _seq(conn), _registry(self.hub.root)):
+                    main_dirty = _dirty(conn, state, _seq(conn), _registry(self.hub.root))
+                    if not main_dirty and not (archive_ready and _archive_dirty(self.hub, state)):
                         last = state.get("last_push")
                         if last and not _package_present(directory, _catalog(directory)[0].get(last["snapshot_id"])):
                             return skip("上次快照未完整到达，请核对云盘并手动重新备份")
                         return skip("无本地变更，包体摘要尚未核验")
-                with self._transfer():
-                    return dict(pushed=True, **self._push(automatic=True))
+                result = dict(pushed=False)
+                if main_dirty:
+                    with self._transfer():
+                        result = dict(pushed=True, **self._push(automatic=True))
+            if archive_ready:
+                from .archive_backup import backup_machine
+
+                try:
+                    backup_machine(self.hub, directory)
+                except (OSError, HubError, ValueError, sqlite3.DatabaseError):
+                    result.update(archive_pushed=False, reason="加密备份未完成，请核对解锁令牌和云盘")
+                else:
+                    result.update(archive_pushed=True)
+                    if not main_dirty:
+                        self.state.update(last_auto_push_at=now(), last_auto_skip_reason=None)
+            return result
         except OSError:
             return skip("云盘或本地暂不可写")
         except HubError as exc:
@@ -813,7 +867,7 @@ class Cloud:
                     platforms.parse_registry(incoming)
                 fault("pull_before_replace")
                 self._active(directory, state)
-                result = self._replace(sync, old, target, seq, registry, incoming, snapshot_id, diverged)
+                result = self._replace(sync, old, target, seq, registry, incoming, snapshot_id, diverged, directory)
                 report = sync.refresh_all_after_replace()
                 return dict(result, snapshot_id=snapshot_id, merged=diverged, sync=report)
 
@@ -892,7 +946,9 @@ class Cloud:
         with _transaction(live):
             live.execute("DELETE FROM hub_meta WHERE key='pending_pull'")
 
-    def _replace(self, sync, old, target, seq, registry, incoming, snapshot_id, diverged):
+    def _replace(self, sync, old, target, seq, registry, incoming, snapshot_id, diverged, directory):
+        from .archive_backup import guard_snapshot
+
         with _working_db(target) as dest:
             _checked(dest)
             remote_seq = _seq(dest)
@@ -916,6 +972,7 @@ class Cloud:
                                      WHERE mid=? AND visibility='shareable'""",
                                      local.execute("SELECT mid FROM memory WHERE visibility='private'"))
                     lineage.merge(local, dest)
+            guard_snapshot(self.hub, directory, dest)
             result = dict(change_seq=_seq(dest), has_open_conflicts=_blocked(dest), **_counts(dest))
             # 先登记全量发布任务，进程在覆写后意外退出也能续刷。
             sync.prepare_after_replace(dest, old)

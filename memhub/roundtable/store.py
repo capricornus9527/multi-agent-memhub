@@ -1456,8 +1456,9 @@ class RoundtableStore:
         self._cancel_open(db, m)
         m["gate_questions_json"] = None
         _pause(m, "ready_to_finalize")
-        seat = db.execute("""SELECT seat_id FROM rt_seat ORDER BY enabled DESC,
-            seat_id=? DESC, seat_id=? DESC, sort_order LIMIT 1""", (m["initiator"], m["coordinator"])).fetchone()
+        seat = db.execute("""SELECT seat_id FROM rt_seat ORDER BY
+            seat_id IS ? DESC, seat_id IS ? DESC, seat_id IS ? DESC, enabled DESC, sort_order LIMIT 1""",
+            (m["coordinator"], m["initiator"], next(iter(_participants(m))))).fetchone()
         task_id = _new_task(db, m, seat[0], "finalize")
         return dict(_save(db, m), task_id=task_id)
 

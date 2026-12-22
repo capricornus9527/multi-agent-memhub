@@ -68,7 +68,7 @@ def process_names():
     entry_type, create, first, advance, close = _toolhelp()
     snapshot = create(2, 0)
     if snapshot == c.c_void_p(-1).value:
-        return []
+        raise c.WinError()
     names = []
     try:
         entry = entry_type(size=c.sizeof(entry_type))
@@ -76,6 +76,8 @@ def process_names():
         while ok:
             names.append(entry.exe)
             ok = advance(snapshot, c.byref(entry))
+        if not names or c.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+            raise c.WinError()
     finally:
         close(snapshot)
     return names

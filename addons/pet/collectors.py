@@ -1,11 +1,9 @@
 """桌宠采样。进程探针和 Codex 会话目录均可注入，快照仅含展示字段。"""
-import csv
 from collections import deque
 from contextlib import closing, contextmanager, ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import lru_cache
-import io
 from itertools import islice
 import json
 import os
@@ -48,15 +46,11 @@ _SESSION_RANK_LIMIT = 128
 
 def _local_processes():
     if os.name == "nt":
-        args = ["tasklist", "/FO", "CSV", "/NH"]
-        options = dict(encoding="oem", creationflags=subprocess.CREATE_NO_WINDOW)
-    else:
-        args = ["ps", "-A", "-o", "comm="]
-        options = dict(encoding="utf-8")
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=4, check=True, errors="replace", **options)
-    if os.name == "nt":
-        return [row[0] for row in csv.reader(io.StringIO(result.stdout)) if row]
+        # 授权锁内只取 Toolhelp 快照，避免等待 tasklist 子进程。
+        from .desktop.win32_api import process_names
+        return process_names()
+    result = subprocess.run(["ps", "-A", "-o", "comm="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=4, check=True, errors="replace", encoding="utf-8")
     return result.stdout.splitlines()
 
 
@@ -811,9 +805,9 @@ def _replay_leases(activities, exits, now):
         family = event.route.model_family if event.route else None
         if family:
             latest[family, event.platform] = event
-        if event.stamp <= exits.get(event.platform, float("-inf")):
-            continue
-        tasks = sessions.setdefault((event.platform, event.session_id), {})
+        # 退出前仍要重放心跳归属，但不能让旧任务承接退出后的心跳。
+        exited = event.stamp <= exits.get(event.platform, float("-inf"))
+        tasks = sessions.setdefault((event.platform, event.session_id, exited), {})
         if event.selected:
             if not (event.previous and event.session_id and event.run_id):
                 continue
@@ -874,7 +868,9 @@ def _replay_leases(activities, exits, now):
             if span[0] - _HEARTBEAT_SEC <= event.stamp <= span[1]:
                 kept.add(event.event_id)
     leases = {}
-    for tasks in sessions.values():
+    for (_, _, exited), tasks in sessions.items():
+        if exited:
+            continue
         for event in tasks.values():
             if now < event.stamp + _HEARTBEAT_SEC:
                 leases.setdefault((event.route.model_family, event.platform), []).append(event)

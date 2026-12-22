@@ -100,6 +100,8 @@ def restore(cloud, snapshot_id, mid, vuid, *, expected_vuid, expected_meta, expe
                                (mid, vuid)).fetchone()
             if not row:
                 raise HubError("NOT_FOUND", "所选版本不属于这份快照中的该条记忆")
+            from .archive_backup import guard_snapshot
+            guard_snapshot(cloud.hub, directory, conn, vuid=vuid)
         if request_id is None:
             intent = [snapshot_id, expected_sha256, mid, vuid, expected_vuid, expected_meta]
             request_id = "history-" + sha256(compact(intent).encode()).hexdigest()

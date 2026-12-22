@@ -31,6 +31,7 @@ class HostLayout:
 HOST_LAYOUTS = MappingProxyType({
     "antigravity": HostLayout("antigravity", "AGENTS.md", "rules/*.md", "skills"),
     "codex": HostLayout("codex", "AGENTS.md", None, "skills"),
+    "workbuddy": HostLayout("workbuddy", "rules/global-memobridge.md", None, "skills"),
 })
 HOST_ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,47}"
 NORMALIZATION_VERSION = 1
@@ -147,6 +148,44 @@ def split_markdown_sections(text, *, allow_frontmatter=False):
         return dict(status="classified", shared=text, host_only="", warnings=["missing_host_section"])
     return dict(status="classified", shared=text[:start] + (text[end:] if end is not None else ""),
                 host_only=text[start:end], warnings=["content_after_host_section"] if end is not None else [])
+
+
+def managed_ranges(text):
+    """只写显式托管区。保留旧文件的只读清点语义。"""
+    if split_markdown_sections(text)["status"] != "classified":
+        invalid("重复宿主专属分段或代码围栏未闭合")
+    ranges = {}
+    offset = 0
+    fence = opened = None
+    private = False
+    for raw in text.splitlines(keepends=True):
+        body = raw.rstrip("\r\n")
+        marker = _FENCE.fullmatch(body)
+        if re.search(r"MEMOBRIDGE\s*:", body, re.I):
+            match = re.fullmatch(r"<!-- MEMOBRIDGE:(SHARED|L0):(START|END) -->", body)
+            if not match or fence or private:
+                invalid("托管边界损坏或位于非共享区域")
+            key, kind = match.groups()
+            if kind == "START":
+                if key in ranges or opened:
+                    invalid("重复或嵌套的托管标记")
+                opened = (key, offset + len(raw))
+            else:
+                if not opened or opened[0] != key:
+                    invalid("托管标记不匹配")
+                ranges[key.lower()] = (opened[1], offset)
+                opened = None
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = None
+        elif marker:
+            fence = marker[1]
+        elif _HOST_SECTION.fullmatch(body):
+            private = True
+        offset += len(raw)
+    if opened:
+        invalid("托管区未闭合")
+    return ranges
 
 
 def normalize_shared_text(text):

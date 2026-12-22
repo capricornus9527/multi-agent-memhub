@@ -336,8 +336,12 @@ class AgyCliAdapter(_CliAdapter):
                 "--settings", "--print-timeout")
     _probes = {}
 
-    def __init__(self, root: Path, *, explicit_bin=None, timeout_s=None, model=None, models=None):
+    def __init__(self, root: Path, *, explicit_bin=None, timeout_s=None, model=None, models=None,
+                 app_data_dir=None):
         super().__init__(root, explicit_bin=explicit_bin, timeout_s=timeout_s)
+        if app_data_dir not in (None, "antigravity", "antigravity-cli"):
+            invalid("未知 Antigravity 账号目录")
+        self.app_data_dir = app_data_dir
         self.model = model
         self.models = _AGY_MODELS | (models or {})
 
@@ -358,9 +362,13 @@ class AgyCliAdapter(_CliAdapter):
         return None
 
     def _turn(self, binary, cwd, temp_dir, prompt, effort, cancel_event, deadline, scope, timeout_s):
-        args = [binary, "--input-format", "stream-json", "--output-format", "stream-json",
-                "--model", self.model or self.models[effort], "--disable-slash-commands",
-                "--settings", _AGY_SETTINGS, "--print-timeout", f"{timeout_s:g}s"]
+        args = [binary, "--input-format", "stream-json", "--output-format", "stream-json"]
+        if self.app_data_dir:
+            args.append("--app-data-dir=" + self.app_data_dir)
+        if self.model != "":
+            args.extend(["--model", self.model or self.models[effort]])
+        args.extend(["--disable-slash-commands", "--settings", _AGY_SETTINGS,
+                     "--print-timeout", f"{timeout_s:g}s"])
         data = compact({"event": "user", "message": {"content": prompt}}) + "\n"
         if self.before_send:
             self.before_send()

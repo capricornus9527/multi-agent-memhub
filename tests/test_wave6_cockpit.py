@@ -598,15 +598,15 @@ class Wave6CockpitTests(WebCase):
         html, js, css = (request(self.server.url, target=u, headers=self.auth)[2].decode("utf-8")
                          for u in ("/", "/assets/app.js", "/assets/app.css"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
-        for label in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["projects", "profile", "steward", "platforms", "tools"])
+        for label in ("项目进展", "个人记忆", "记忆管家", "平台与 MCP", "工具与设置"):
             self.assertIn(label, nav)
         ids = re.findall(r'\bid="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), "DOM id 不能重复")
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|<style\b|(?:href|src)="https?://')
         self.assertNotRegex(css, r"@import|https?://")
         self.assertNotRegex(html + js + css, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        self.assertNotRegex(html + js, r"(?i)antigravity|codex|\.memhub\.json|staleDays|天未更新进展|data\.total\b")
+        self.assertNotRegex(html + js, r"(?i)\.memhub\.json|staleDays|天未更新进展|data\.total\b")
         self.assertIn("data.total_matched", js)
         self.assertIn("state.overview.open_sync_conflicts", js)
         self.assertIn("去处理冲突", js)

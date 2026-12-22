@@ -191,6 +191,7 @@ def _digest(text):
 class _Command:
     meeting_id: str | None
     refill_seq: int | None
+    copied: tuple | None = None
     event: threading.Event = field(default_factory=threading.Event)
     cancelled: bool = False
 
@@ -262,7 +263,12 @@ class ClipboardRelay:
                 self.engine.store.set_relay_enabled(meeting_id or previous, enabled)
             return state
 
-    def _send(self, meeting_id, refill_seq):
+    def select_copied(self, meeting_id, token):
+        with self._control:
+            if self.meeting_id == meeting_id and self.is_alive() and not self._closing.is_set():
+                self._send(meeting_id, self.backend.sequence(), copied=token)
+
+    def _send(self, meeting_id, refill_seq, *, copied=None):
         if not self.is_alive():
             if meeting_id is None:
                 return self.status()
@@ -271,7 +277,7 @@ class ClipboardRelay:
             self._thread.start()
             if not self._ready.wait(5) or not self.is_alive():
                 raise HubError("INVALID_STATE", "无法启动剪贴板接力")
-        command = _Command(meeting_id, refill_seq)
+        command = _Command(meeting_id, refill_seq, copied)
         with self._binding:
             self._commands.append(command)
         try:
@@ -325,7 +331,10 @@ class ClipboardRelay:
                             self._deactivate()
                             self._state = dict(self._state, enabled=mid is not None, meeting_id=mid,
                                                message="等待网页待办" if mid else "接力已关闭", warning=False)
-                        self._refresh(command)
+                        if command.copied is None:
+                            self._refresh(command)
+                        else:
+                            self._select_copied(command)
                         if switching and command.cancelled:
                             self._deactivate()
                             self._state = dict(self._state, enabled=False, meeting_id=None,
@@ -368,7 +377,7 @@ class ClipboardRelay:
         self._slot = None
         self._state = dict(self._state, active_task_id=None, seat_id=None)
 
-    def _head(self):
+    def _head(self, task_id=None):
         if not self.meeting_id or self._closing.is_set():
             return None
         with self.engine.store.read() as db:
@@ -377,8 +386,25 @@ class ClipboardRelay:
                 WHERE t.meeting_id=? AND m.status='active' AND t.round_no=m.current_round
                 AND t.generation_epoch=m.generation_epoch AND t.kind='web_relay'
                 AND t.status='waiting_external' AND t.prompt_text<>''
+                AND (? IS NULL OR t.task_id=?)
                 ORDER BY (t.task_id=?) DESC,t.rowid LIMIT 1""",
-                (self.meeting_id, self._slot[0] if self._slot else None)).fetchone()
+                (self.meeting_id, task_id, task_id, self._slot[0] if self._slot else None)).fetchone()
+
+    def _select_copied(self, command):
+        task = self._head(command.copied[0])
+        if task is None or _token(task) != command.copied or command.cancelled:
+            return
+        if not self._listening:
+            self.backend.listen(True)
+            self._listening = True
+        self._first_fill = False
+        self._slot = command.copied
+        self.self_written_seq = command.refill_seq
+        self.self_written_sha256 = _digest(delivery_prompt(task["prompt_text"]))
+        self._replaceable = None
+        self._state = dict(self._state, active_task_id=task["task_id"], seat_id=task["seat_id"])
+        self._notice("提示词已复制，请粘贴到网页，再复制完整回复")
+        self._incoming()
 
     def _switch_pending(self):
         # 在 _binding 内使用。另一线程排入禁用或切会后，当前在途读写都不得再提交。

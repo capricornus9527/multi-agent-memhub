@@ -21,7 +21,8 @@ from urllib.parse import parse_qsl
 from . import launcher, platforms, portable, prompts
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
-from .config import data_path
+from .config import checked_path, data_path
+from .coordination import read_state, save_state
 from .context_pack import attachment_revision, prepare_outbound, web_brief
 from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
@@ -54,6 +55,8 @@ _STATUS = {
     "SNAPSHOT_RECLAIMED": 410, "RETENTION_BLOCKED": 409,
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
     "MULTIPLE_HEADS": 409, "DEVICE_RETIRED": 409,
+    "RECOVERY_REQUIRED": 409,
+    "RULE_CONFLICT": 409,
 }
 _IMPORT_ROUTES = {"import_preview", "import_apply"}
 _PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio", "independent"}
@@ -73,6 +76,15 @@ _LOCAL_PARAMS = {
     "inbox_history": {"limit"},
 }
 _UI_THEMES = ("auto", "light", "dark")
+_V12_PARAMS = {
+    "conversation_archive": {"action", "q", "scope", "platform", "date_from", "date_to",
+                             "include_deleted", "limit", "cid", "chapter_seq", "around_turn"},
+    "about_me": {"mid", "cid"},
+    "steward": {"action", "platform", "task_id", "cid", "op_id"},
+    "platform_migrate": {"source", "target"},
+    "archive_backup": {"cloud_dir"},
+    "project_rules": {"scope"},
+}
 
 
 def _ui_prefs_defaults():
@@ -974,24 +986,320 @@ _RELAY_DIRECTIONS = (
 )
 
 
+def _query_int(args, name, default=None):
+    value = args.pop(name, None)
+    if value is None:
+        return default
+    if not re.fullmatch(r"[0-9]{1,9}", value):
+        invalid("无效数字参数 " + name)
+    return int(value)
+
+
+def _archive_view(hub, args):
+    from .archive import _COLUMNS, _limit, _public, _time
+    archive = hub.archive
+    action = args.pop("action", "list")
+    deleted = args.pop("include_deleted", "false")
+    if deleted not in ("true", "false"):
+        invalid("include_deleted 须为布尔值")
+    include = deleted == "true"
+    if action == "chapter":
+        seq = _query_int(args, "chapter_seq")
+        turn = _query_int(args, "around_turn")
+        if args.keys() != {"cid"}:
+            invalid("请指定档案编号")
+        return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn, include_deleted=include)
+    limit = _limit(_query_int(args, "limit", 30))
+    if action == "recent" and args.keys() <= {"scope", "platform"} and not include:
+        return archive.recent_chats(**args, include_unscoped=not args.get("scope"), limit=limit)
+    if action not in ("list", "search") or args.keys() - {"q", "scope", "platform", "date_from", "date_to"}:
+        invalid("未知档案查询或筛选条件")
+    query = args.pop("q", "").strip()
+    if query or action == "search":
+        return archive.conversation_search(query, **args, include_deleted=include, limit=limit)
+    where, values = archive._filter(args.get("scope"), args.get("platform"), include)
+    lower = _time(args["date_from"]) if "date_from" in args else None
+    upper = _time(args["date_to"], end=True) if "date_to" in args else None
+    if lower and upper and lower > upper:
+        invalid("开始时间晚于结束时间")
+    if lower:
+        where += " AND c.updated_at>=?"
+        values.append(lower)
+    if upper:
+        where += " AND c.updated_at<=?"
+        values.append(upper)
+    items = []
+    if archive.path.exists():
+        with archive._read() as db:
+            items = [_public(row) for row in db.execute(f"""SELECT {_COLUMNS} FROM conversations c
+                WHERE {where} ORDER BY c.updated_at DESC,c.cid LIMIT ?""", [*values, limit])]
+    return dict(items=items, grants=sorted(archive.grants()))
+
+
+def _project_rules(hub, args):
+    from .rules_writer import _read, _target
+    scope = line(args.get("scope"), "scope")
+    state = hub.local_state.project_snapshot()
+    with hub.db.read_strict() as conn:
+        _require_project(conn, state, scope)
+    items = []
+    for workspace in project_binding(state, scope)["paths"]:
+        try:
+            path = _target(hub, None, workspace)
+            if hub.local_state.project_snapshot()["path_to_scope"].get(workspace) != scope:
+                raise HubError("CONFLICT", "项目绑定已变化")
+            text = _read(path).decode("utf-8-sig")
+        except FileNotFoundError:
+            continue
+        except (HubError, OSError, UnicodeError):
+            items.append(dict(workspace=workspace, status="unavailable"))
+        else:
+            items.append(dict(workspace=workspace, status="ok", text=text))
+    return dict(items=items)
+
+
+def _about_view(hub, args):
+    from .about_me import build_about_me
+    if args and (len(args) != 1 or not next(iter(args.values()))):
+        invalid("请指定一个摘要来源")
+    report = build_about_me(hub)
+    if not args:
+        return report
+    key, value = next(iter(args.items()))
+    if not any(ref.get(key) == value for section in report["sections"] for ref in section["sources"]):
+        raise HubError("NOT_FOUND", "该来源已不在当前摘要中")
+    if key == "cid":
+        return hub.archive.conversation_chapter(value)
+    return _timeline(hub, value)
+
+
+def _backup_status(hub, args):
+    from . import archive_backup, retention
+    pending = read_state(data_path(hub.db.directory, "pending_rebind.json"))
+    configured = hub.local_state.read_readonly().get("cloud_dir")
+    directory = args.get("cloud_dir") or configured
+    state = dict(configured=bool(directory), directory=directory, pending_rebind=pending,
+                 key_configured=False, backed_up=False, clock=0, retention=None)
+    if directory:
+        root = archive_backup._root(hub, directory)
+        has_key = (root / "key_check.json").is_file()
+        state.update(key_configured=has_key,
+                     backed_up=(root / "manifest.enc").is_file(),
+                     clock=archive_backup._high_water(hub, root)[1] if has_key else 0,
+                     retention=retention.run(Cloud(hub)) if directory == configured else None)
+    return state
+
+
+def _confirmed(hub, body):
+    if not hub._writable:
+        raise HubError("FORBIDDEN", "当前服务为只读")
+    if body.get("confirm") is not True:
+        invalid("请确认本机操作")
+    return {key: value for key, value in body.items() if key not in ("action", "confirm")}
+
+
+def _archive_write(hub, body):
+    from .archive import _SURFACES
+    archive = hub.archive
+    args = _confirmed(hub, body)
+    action = body.get("action")
+    if action == "sync" and not args:
+        archive.refresh()
+        return dict(status="synced")
+    if action == "authorize" and args.keys() == {"platform", "enabled"}:
+        if not isinstance(args["platform"], str) or args["platform"] not in _SURFACES or type(args["enabled"]) is not bool:
+            invalid("请选择有效平台与采集开关")
+        return archive.authorize(**args)
+    if action == "import" and args.keys() == {"path"}:
+        try:
+            return archive.import_chatgpt_export(line(args["path"], "path", 4096))
+        except (OSError, ValueError) as exc:
+            raise HubError("INVALID_ARGUMENT", "无法读取 ChatGPT 导出包") from exc
+    if action in ("exclude", "purge") and args.keys() == {"cid"}:
+        cid = line(args["cid"], "cid")
+        archive.conversation_chapter(cid, include_deleted=True)
+        if action == "exclude":
+            archive.record_tombstone("hidden_session", cid, reason="user")
+        else:
+            archive.purge_conversations(cid)
+        return dict(status=action, cid=cid)
+    invalid("未知档案操作或参数")
+
+
+def _platform_write(hub, route, body):
+    args = _confirmed(hub, body)
+    action = body.get("action")
+    if action == "undo" and args.keys() == {"op_id"}:
+        return hub.undo_migration(args["op_id"])
+    if route == "platform_matrix":
+        if action == "toggle" and args.keys() == {"host_id", "server", "enabled"}:
+            return hub.set_mcp_enabled(**args, authorized=True)
+        if action == "sync" and args.keys() == {"source", "target", "servers"}:
+            return hub.sync_mcp(**args, authorized=True)
+    elif {"source", "target"} <= args.keys():
+        if action in ("preview", "export") and args.keys() <= {"source", "target", "servers"}:
+            return hub.migration_preview(**args)
+        if (action == "apply" and "revision" in args and args.keys() <= {"source", "target", "revision", "servers"}):
+            line(args["revision"], "revision")
+            return hub.apply_migration(**args, authorized=True)
+    invalid("未知平台操作或参数")
+
+
+def _backup_write(hub, body):
+    from . import retention
+    args = _confirmed(hub, body)
+    action = body.get("action")
+    cloud = Cloud(hub)
+    if action in ("retention_enable", "retention_disable") and not args:
+        if action == "retention_enable" and not retention.run(cloud)["verified_recovery"]:
+            raise HubError("RETENTION_BLOCKED", "请先通过当前云盘的沙箱恢复演练")
+        return retention.run(cloud, "configure" if action == "retention_enable" else "disable", confirm=True)
+    if action == "rebind" and args.keys() == {"old_path", "workspace_path"}:
+        path = data_path(hub.db.directory, "pending_rebind.json")
+        old = line(args["old_path"], "old_path", 4096)
+        workspace = str(validate_project_path(args["workspace_path"], paths=hub.runtime))
+        with file_lock(path.with_suffix(".lock")):
+            pending = read_state(path) or {}
+            if not (scope := pending.get("path_to_scope", {}).get(old)):
+                raise HubError("NOT_FOUND", "该旧目录没有待重绑的项目")
+            current = hub.local_state.project_snapshot()
+            if current["path_to_scope"].get(project_path_key(workspace)) != scope:
+                _rebind_project(hub, scope, None, workspace)
+            del pending["path_to_scope"][old]
+            if not pending["path_to_scope"]:
+                pending["status"] = "complete"
+            save_state(path, pending)
+        return dict(status=pending["status"], scope=scope, pending_rebind=pending)
+    if action not in ("set_key", "backup", "verify", "restore"):
+        invalid("未知换机备份操作")
+    allowed = {"cloud_dir", "secret", "target_root"}
+    if action in ("verify", "restore"):
+        allowed.add("expected_clock")
+    if args.keys() - allowed or ("target_root" in args) != (action == "restore"):
+        invalid("换机备份参数无效")
+    expected_clock = args.get("expected_clock", 0)
+    if type(expected_clock) is not int or expected_clock < 0:
+        invalid("expected_clock 必须为非负整数")
+    directory = args.get("cloud_dir", hub.local_state.read_readonly().get("cloud_dir"))
+    if not directory:
+        raise HubError("NOT_CONFIGURED", "请先选择备份目录")
+    directory = line(directory, "cloud_dir", 4096)
+    secret = args.get("secret")
+    if (secret is not None or action != "backup") and (
+            not isinstance(secret, str) or not secret.strip() or len(secret.encode("utf-8")) > 1024):
+        invalid("请输入换机口令或离线恢复码")
+    try:
+        if action in ("backup", "set_key"):
+            return hub.backup_machine(directory, secret)
+        if action == "verify":
+            return hub.verify_recovery(directory, secret, expected_clock=expected_clock)
+        target = checked_path(hub.runtime.external(line(args["target_root"], "target_root", 4096)))
+        return hub.restore_machine(directory, secret, target_root=target, expected_clock=expected_clock)
+    except (OSError, ValueError, KeyError) as exc:
+        raise HubError("INVALID_ARGUMENT", "换机备份操作失败，请核对恢复密钥、目录和备份完整性") from exc
+
+
+def _steward_view(hub, args):
+    from . import model_catalog, patrols, rules_writer, steward
+    from .dreaming import Dreaming
+    action = args.pop("action", None)
+    if action == "models" and args.keys() == {"platform"}:
+        return model_catalog.discover(hub, args["platform"])
+    if action == "patrol_logs" and args.keys() <= {"task_id"}:
+        return patrols.manage(hub, "logs", **args)
+    if action == "title_history" and args.keys() == {"cid"}:
+        cid = args["cid"]
+        hub.archive.conversation_chapter(cid)
+        with hub.archive._read() as db:
+            row = db.execute("SELECT title_locked FROM conversations WHERE cid=?", (cid,)).fetchone()
+            existing = db.execute("SELECT 1 FROM sqlite_schema WHERE name='title_history'").fetchone()
+            items = [dict(row) for row in db.execute(
+                "SELECT * FROM title_history WHERE cid=? ORDER BY id DESC", (cid,))] if existing else []
+        return dict(items=items, locked=bool(row and row[0]))
+    if action == "rule_preview" and args.keys() == {"op_id"}:
+        for item in rules_writer.proposals(hub):
+            if item["op_id"] == args["op_id"]:
+                return item
+        raise HubError("NOT_FOUND", "规则提案已处理或不存在")
+    if action is not None or args:
+        invalid("未知管家查询")
+    data = steward.run(hub, "status")
+    data["builtin"]["dreaming"]["progress"] = read_state(Dreaming(hub).path) or dict(paused=False)
+    data.update(rule_policy=rules_writer.policy(hub), rule_proposals=rules_writer.proposals(hub),
+                rule_journal=rules_writer.journal(hub)[:20], patrol_proposals=patrols.manage(hub, "list")["proposals"])
+    data["hosts"] = [{"id": k, "name": v["name"], "models": k in ("codex", "antigravity")}
+                     for k, v in platforms._read(hub.root).items()]
+    return data
+
+
 def _write(server, route, key, body):
+    if route == "conversation_archive":
+        return _archive_write(server.hub, body)
+    if route in ("platform_matrix", "platform_migrate"):
+        return _platform_write(server.hub, route, body)
+    if route == "archive_backup":
+        return _backup_write(server.hub, body)
     if route == "steward":
-        from .steward import run
+        from . import model_catalog, rules_writer, steward
         action = body.get("action")
+        if not isinstance(action, str) or body.get("confirm") is not True:
+            invalid("请确认管家操作")
+        params = {k: v for k, v in body.items() if k not in ("action", "confirm")}
+        hub = server.hub
+        if action in ("dreaming_pause", "dreaming_resume") and not params:
+            from .dreaming import Dreaming
+            _confirmed(hub, body)
+            dream = Dreaming(hub)
+            return dream.pause() if action == "dreaming_pause" else dream.resume()
+        if action in ("title_lock", "title_undo"):
+            from .title_patrol import TitlePatrol
+            _confirmed(hub, body)
+            if params.keys() != ({"cid", "locked"} if action == "title_lock" else {"cid"}):
+                invalid("请指定档案及操作")
+            hub.archive.conversation_chapter(params["cid"])
+            titles = TitlePatrol(hub)
+            return titles.set_locked(**params) if action == "title_lock" else titles.undo(**params)
+        if action == "configure_groups" and params and params.keys() <= {"builtin", "models"}:
+            return steward.configure_groups(hub, **params)
+        if action == "discover" and params.keys() in ({"platform"}, {"platform", "custom_id"}):
+            return model_catalog.discover(hub, **params)
+        if action == "probe_model" and params.keys() == {"level"} and params["level"] in ("L2", "L3"):
+            return steward.probe_model(hub, params["level"])
+        if action in ("patrol_list", "patrol_logs", "patrol_delete", "patrol_run", "patrol_configure"):
+            if params.keys() - {"task_id", "changes"}:
+                invalid("巡查配置字段无效")
+            return hub.patrol_manage(action.removeprefix("patrol_"), **params)
+        if action == "rule_policy" and params.keys() == {"policy"}:
+            return rules_writer.set_policy(hub, params["policy"])
+        if action == "rule_journal" and not params:
+            return dict(items=rules_writer.journal(hub))
+        decisions = {"rule_confirm": rules_writer.confirm, "rule_reject": rules_writer.reject,
+                     "rule_undo": rules_writer.undo}
+        if action in decisions and params.keys() == {"op_id"}:
+            return decisions[action](hub, params["op_id"])
         fields = {"configure": {"host", "scopes", "policy"}, "policy": {"policy"}, "disable": {"host"},
                   "idle": set(), "patrol": set(), "accept": {"entry_id", "proposal_rev"},
                   **dict.fromkeys(("ignore", "refine", "undo"), {"entry_id"})}
         if (not isinstance(action, str) or action not in fields
                 or body.keys() != fields[action] | {"action", "confirm"} or body["confirm"] is not True):
             invalid("请确认整理操作与所选范围")
-        return run(server.hub, executor=getattr(server, "steward_executor", None), **body)
+        result = steward.run(hub, executor=getattr(server, "steward_executor", None), **body)
+        if action == "idle" and hub._writable:
+            result["background"] = hub.steward_tick()
+        return result
     if route == "pet":
         from addons.pet.web_api import write
         return write(server.hub.root, body)
     if route == "pick_directory":
         return _pick_directory(server, body)
     if route.startswith("rt_"):
-        return rt_api.write(server, "rt_create" if route == "rt_meetings" else route, key, body)
+        result = rt_api.write(server, "rt_create" if route == "rt_meetings" else route, key, body)
+        if route == "rt_task_action" and body.get("action") == "copied":
+            relay = server.roundtable.clipboard_relay
+            if relay is not None and server.roundtable.is_leader:
+                relay.select_copied(result["meeting_id"], (key, body.get("expected_epoch"),
+                                    body.get("expected_attempt"), body.get("expected_rev")))
+        return result
     hub = server.hub
     if route == "check_receipt":
         from .receipts import verify_version
@@ -1071,7 +1379,7 @@ def _write(server, route, key, body):
                 fields.add("version")
         elif action in ("shown", "preflight"):
             fields.add("version")
-        elif action not in ("disable", "mcp_disable", "auto"):
+        elif action not in ("disable", "mcp_disable", "auto", "welcome_seen"):
             invalid("不支持该版本检查操作")
         if body.keys() != fields:
             invalid("版本检查参数无效")
@@ -1229,7 +1537,7 @@ class _Server(ThreadingHTTPServer):
         except BaseException:
             super().server_close()
             raise
-        if auto_exit:
+        if auto_exit and not desktop_host:
             threading.Thread(target=self._monitor, daemon=True, name="MemHub-lifecycle").start()
         threading.Thread(target=self._refresh_relay, daemon=True, name="MemHub-relay").start()
 
@@ -1255,12 +1563,18 @@ class _Server(ThreadingHTTPServer):
                     raise HubError("CONFLICT", "正在下载或重启，请稍候")
                 self.update_pending = True
             try:
-                staged = updates.stage_update(paths, options["version"])
+                def progress(phase):
+                    self.update_phase = phase
+
+                progress("download")
+                staged = updates.stage_update(paths, options["version"], progress=progress)
+                progress("restart")
                 # 只有桌面窗口能接收此行，在 Web 子进程的 Job Object 外启动更新器。
                 print(compact(staged), flush=True)
             except Exception:
                 with self.condition:
                     self.update_pending = False
+                    self.update_phase = None
                 raise
             return dict(restarting=True)
         report = updates.run(paths, action, **options)
@@ -1272,13 +1586,35 @@ class _Server(ThreadingHTTPServer):
                 self.cleanup_message = updates.cleanup_versions(paths)["message"]
             except (OSError, HubError):
                 self.cleanup_message = "旧版本目录暂未清理，将在下次空闲时重试。"
-        return dict(report, desktop_host=self.desktop_host, cleanup_message=self.cleanup_message)
+        return dict(report, desktop_host=self.desktop_host, cleanup_message=self.cleanup_message,
+                    update_phase=getattr(self, "update_phase", None))
 
     def serve_forever(self, poll_interval=0.1):
         with self.condition:
             self.serving = True
             self.condition.notify_all()
+        if self.desktop_host and self.auto_exit:
+            # Window.cs 的启动命令已消费握手字节，宿主保留写端直到关窗。
+            threading.Thread(target=self._watch_host, args=(sys.stdin.buffer,),
+                             daemon=True, name="MemoBridge-host").start()
         super().serve_forever(poll_interval)
+
+    def _watch_host(self, stream):
+        with suppress(OSError):
+            while stream.read(1):
+                pass
+        with self.condition:
+            if self.stopping:
+                return
+            self._drain()
+        self.shutdown()
+
+    def _drain(self):
+        self.stopping = True
+        if self.roundtable is not None:
+            self.roundtable.request_stop()
+        self.condition.notify_all()
+        self.condition.wait_for(lambda: not self.active_writes)
 
     def _monitor(self):
         with self.condition:
@@ -1289,9 +1625,7 @@ class _Server(ThreadingHTTPServer):
                 elif (remaining := deadline - monotonic()) > 0:
                     self.condition.wait(remaining)
                 else:
-                    self.stopping = True
-                    if self.roundtable is not None:
-                        self.roundtable.request_stop()
+                    self._drain()
                     break
             else:
                 return
@@ -1324,11 +1658,7 @@ class _Server(ThreadingHTTPServer):
 
     def server_close(self):
         with self.condition:
-            self.stopping = True
-            if self.roundtable is not None:
-                self.roundtable.request_stop()
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: not self.active_writes)
+            self._drain()
         try:
             if self.roundtable is not None:
                 self.roundtable.stop()
@@ -1360,6 +1690,7 @@ _ROUTES = {
     "/api/projects/status": ("project_status", "POST"),
     "/api/projects/scan-dirs": ("project_scan", "POST"),
     "/api/projects/organize": ("project_organize", "POST"),
+    "/api/projects/rules": ("project_rules", "GET"),
     "/api/memories": ("memories", "GET"),
     "/api/catalog/sources": ("catalog_sources", "GET, POST"),
     "/api/catalog/search": ("catalog_search", "GET"),
@@ -1367,6 +1698,11 @@ _ROUTES = {
     "/api/catalog/open": ("catalog_open", "POST"),
     "/api/ui-prefs": ("ui_prefs", "GET, POST"),
     "/api/steward": ("steward", "GET, POST"),
+    "/api/archive": ("conversation_archive", "GET, POST"),
+    "/api/about-me": ("about_me", "GET"),
+    "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
+    "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
+    "/api/archive-backup": ("archive_backup", "GET, POST"),
     "/api/updates": ("updates", "GET, POST"),
     "/api/inbox/scan": ("inbox_scan", "GET"),
     "/api/inbox/history": ("inbox_history", "GET"),
@@ -1598,10 +1934,21 @@ class _Handler(BaseHTTPRequestHandler):
                 from .prompt_drift import rule_slimming
                 data = rule_slimming(hub, redact=_config_label)
             elif route == "steward":
-                from .steward import run
-                data = run(hub, "status")
-                data["hosts"] = [{"id": k, "name": v["name"], "models": k == "codex"}
-                                 for k, v in platforms._read(hub.root).items()]
+                data = _steward_view(hub, args)
+            elif route == "conversation_archive":
+                data = _archive_view(hub, args)
+            elif route == "project_rules":
+                data = _project_rules(hub, args)
+            elif route == "about_me":
+                data = _about_view(hub, args)
+            elif route == "platform_matrix":
+                data = hub.mcp_matrix()
+            elif route == "platform_migrate":
+                if args.keys() != {"source", "target"}:
+                    invalid("请选择迁移来源与目标")
+                data = hub.migration_preview(**args)
+            elif route == "archive_backup":
+                data = _backup_status(hub, args)
             elif route == "ui_prefs":
                 data = _read_ui_prefs(hub.root)
             elif route == "updates":
@@ -1654,8 +2001,10 @@ class _Handler(BaseHTTPRequestHandler):
         if route.startswith("rt_") and server.roundtable is None:
             raise HubError("NOT_CONFIGURED", "圆桌启动失败，请检查圆桌库版本和完整性。核心记忆仍可使用。")
         if args and (writing or route not in ("memories", "rt_poll", "rt_meetings", "rt_detail", "rt_context")
-                     and route not in _READ_PARAMS and route not in _LOCAL_PARAMS):
+                     and route not in _READ_PARAMS and route not in _LOCAL_PARAMS and route not in _V12_PARAMS):
             invalid("不支持额外查询参数")
+        if route in _V12_PARAMS and args.keys() - _V12_PARAMS[route]:
+            invalid("不支持的查询参数")
         if route == "import_preview":
             body = self._body(route)
             server.hub.local_state.read_readonly()

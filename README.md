@@ -1,11 +1,13 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 正式版 v1.1.0](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.1.0) · [版本说明](docs/V1-NOTES.md) · [开发历史](HISTORY.md)
+[下载 Windows x64 正式版 v1.2.0](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.2.0) · [版本说明](docs/V1-NOTES.md) · [开发历史](HISTORY.md)
 
-本版未签名。下载后请核对发布页 SHA256。**已有安装支持友好升级并保留 `%LOCALAPPDATA%\MemHub` 全部个人资料**（V1.0 首次升级会迁移至双稳定入口布局并自动将主库安全升级至 Schema v5，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
+本版未签名。下载后请核对发布页 SHA256。**v1.1.0 用户可直接应用内一键升级至 v1.2.0**（主库冻结 Schema v5，新增对话档案与遗忘墓碑独立存于副库，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
 
 - **Windows x64 桌面版**双击 `MemoBridge-Setup.exe` 安装（支持全新安装与旧版升级，默认提供立即启动与桌面快捷方式）。也可完整解压 `MemoBridge-portable.zip` 后双击 `MemoBridge.exe`。两者均附带预编译 Python 环境，独立窗口需要微软 WebView2 Runtime。无需在浏览器打开。
-- **应用内自动更新与稳定入口**默认开启静默版本检查（24 小时节拍，可随时关闭），发现新版后支持应用内一键下载、SHA-256 校验与重启切换；桌面安装版提供稳定入口 `MemoBridge.exe` 与 `MemoBridgeMcp.exe`，后续升级无需再改各 AI 客户端的 MCP 配置，旧版本目录在释放后自动定时清理。
+- **应用内自动更新与稳定入口**默认开启静默版本检查（24 小时节拍，可随时关闭），发现新版自动弹窗提醒（支持 7 天后再提醒一次，随后转为侧栏安静入口），弹窗内即可一键更新并重启，失败自动回退；双稳定入口 `MemoBridge.exe` 与 `MemoBridgeMcp.exe` 让后续升级无需再改各 AI 客户端的 MCP 配置。
+- **独立对话档案与全历史自动记忆（V1.2）**：在获得授权后，将 Codex、Antigravity（桌面/CLI）、WorkBuddy、DSH 及 ChatGPT 官方导出包增量归档至本机独立档案库 `archive.sqlite3`，支持中文全文检索与遗忘记录防复活；配合后台深度回顾、按需分层简报、只读「关于我」与按创建日自动整理标题，让本地多个 AI 工具共享类似 ChatGPT 网页版的长期理解能力。
+- **记忆管家升级、加密换机备份与全新五入口界面（V1.2）**：管理台精简为「我的内容（项目进展 / 个人记忆）+ 系统功能（记忆管家 / 平台与 MCP / 工具与设置）」五入口与深浅双主题；记忆管家支持为日常整理与重要复核分别选择平台和模型，规则同步支持分级授权与保留后续手改的精确撤回；换机备份采用 Windows 原生端到端加密，并与普通云盘快照物理隔离。
 - **便携版创建快捷方式**可在启动后右键系统托盘中的忆桥图标。最小化收进托盘，双击图标或原快捷方式恢复窗口。关窗退出管理台，已独立启动的桌宠可继续运行。
 - **交给助手安装**可复制[安装任务说明](docs/V1-GUIDE.md#首次安装)。也可先读[版本说明](docs/V1-NOTES.md)了解实测范围。
 

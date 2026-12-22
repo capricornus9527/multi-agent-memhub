@@ -19,9 +19,11 @@ from memhub.models import KINDS, REQUIRED_SLOT, compact
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
 TOOLS = {
-    "memory_recall", "memory_record", "memory_supersede", "memory_archive",
+    "memory_brief", "memory_recall", "memory_record", "memory_supersede", "memory_archive",
     "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
     "roundtable_read", "roundtable_act", "memory_relay",
+    "recent_chats", "conversation_search", "conversation_chapter",
+    "rule_propose_or_apply", "patrol_upsert_task",
 }
 SCOPE = "双进程共享"
 TEXT = "第一行 🌏\n\n## 次级标题\n- 项目路径 E:\\测试\n- 标识符 memory_recall"

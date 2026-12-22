@@ -208,22 +208,27 @@ internal sealed class HubWindow : DpiForm
         };
         server.Start();
         serverStarted = true;
-        using (var input = server.StandardInput.BaseStream) {
-            server.Exited += delegate {
-                try { BeginInvoke((Action)delegate {
-                    serverExited.TrySetResult(true);
-                    if (closing) return;
-                    if (ready != null) Close();
-                    else if (view.CoreWebView2 != null) {
-                        message.Text = "本机服务已退出，请重新打开 忆桥 MemoBridge。";
-                        message.Show();
-                    }
-                }); } catch (InvalidOperationException) { }
-            };
-            server.EnableRaisingEvents = true;
-            if (!WebJob.AssignProcessToJobObject(job, server.Handle)) throw new Win32Exception();
-            input.WriteByte((byte)'1');
-        }
+        server.Exited += delegate {
+            try { BeginInvoke((Action)delegate {
+                serverExited.TrySetResult(true);
+                if (closing) return;
+                if (ready != null) Close();
+                else ShowFailure("本机服务已退出，请重新打开 忆桥 MemoBridge。");
+            }); } catch (InvalidOperationException) { }
+        };
+        server.EnableRaisingEvents = true;
+        if (!WebJob.AssignProcessToJobObject(job, server.Handle)) throw new Win32Exception();
+        var input = server.StandardInput.BaseStream;
+        input.WriteByte((byte)'1');
+        input.Flush();
+    }
+
+    private void ShowFailure(string text)
+    {
+        view.Hide();
+        message.Text = text;
+        message.Show();
+        message.BringToFront();
     }
 
     internal static ProcessStartInfo UpdateCommand(string installRoot, string restartOptions, string json)
@@ -310,11 +315,16 @@ internal sealed class HubWindow : DpiForm
             core.DownloadStarting += (s, a) => { a.Cancel = true; };
             core.NavigationCompleted += async (s, a) => {
                 if (closing) return;
-                message.Visible = !a.IsSuccess;
-                if (a.IsSuccess) view.Focus();
-                else message.Text = "管理台未能载入，请关闭窗口后重试。";
+                if (server.HasExited) return; // Exited 负责提示或结束健康检查
+                if (!a.IsSuccess) {
+                    ShowFailure("管理台未能载入，请关闭窗口后重试。");
+                    if (ready != null) BeginInvoke((Action)Close);
+                    return;
+                }
+                view.Show();
+                message.Hide();
+                view.Focus();
                 if (ready == null) return;
-                if (!a.IsSuccess) { BeginInvoke((Action)Close); return; }
                 try { await CheckReady(); }
                 catch (Exception) { if (!closing) Close(); }
             };
@@ -334,9 +344,9 @@ internal sealed class HubWindow : DpiForm
                 }
             }
         } catch (WebView2RuntimeNotFoundException) {
-            message.Text = "需要 Microsoft Edge WebView2 Runtime。请从微软官网安装后重新启动。";
+            ShowFailure("需要 Microsoft Edge WebView2 Runtime。请从微软官网安装后重新启动。");
         } catch (Exception ex) {
-            if (!closing) message.Text = "无法启动 忆桥 MemoBridge\n" + ex.Message;
+            if (!closing) ShowFailure("无法启动 忆桥 MemoBridge\n" + ex.Message);
         }
         if (!closing && ready != null) Close();
     }
@@ -345,11 +355,15 @@ internal sealed class HubWindow : DpiForm
     {
         base.OnFormClosing(e);
         if (e.Cancel || drained) return;
-        // 断开生命周期流。保留消息循环和两个事件，直到服务完成在途保存并自行退出。
+        // 关闭标准输入发送 EOF。保留消息循环和两个事件，直到服务完成在途保存并自行退出。
         e.Cancel = true;
         Hide();
         if (closing) return;
         closing = true;
+        if (serverStarted) {
+            try { server.StandardInput.Close(); }
+            catch (IOException) { } // 服务已退出，管道已断开
+        }
         legacyNotice.Hide();
         view.Dispose();
         message.Text = "正在等待本机服务保存并退出，请稍后重新打开 忆桥 MemoBridge。";
