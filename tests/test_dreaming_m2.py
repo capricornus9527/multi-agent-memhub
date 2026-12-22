@@ -4,6 +4,7 @@ from memhub.about_me import build_about_me
 from memhub.archive import _hash
 from memhub.briefing import build_brief
 from memhub.dreaming import Dreaming
+from memhub.models import HubError
 from tests.common import HubCase
 from tests.test_archive_m1 import chat
 
@@ -48,7 +49,7 @@ class DreamingTests(HubCase):
     def test_latest_wins_and_retraction(self):
         self.sync(chat("old"), chat("new", updated_at=1720000000,
                   turns=[dict(role="user", text="已变更", created_at=1720000000)]))
-        self.assertEqual(self.dream.backfill()["pending"], 1)
+        self.assertEqual(self.dream.backfill(limit=1)["pending"], 1)
         self.assertEqual(self.calls[0]["turns"][0]["text"], "已变更")
         self.dream.backfill()
         self.assertEqual([r["text"] for r in self.dream.current(None)], ["已变更"])
@@ -60,6 +61,27 @@ class DreamingTests(HubCase):
         self.sync(chat("old"))
         self.dream.backfill()
         self.assertFalse(self.dream.current(None))
+
+    def test_keywords_accept_mixed_entries_and_require_three_distinct_values(self):
+        self.sync(chat("keywords"))
+        words = [{"text": " 量子传感 "}, {"text": "", "keyword": "热泵技术"}, {"name": "光谱仪器"},
+                 {"value": "射电望远镜"}, "", "热泵技术", {"value": 8}, "星际介质", "潮汐演化", "截断条目"]
+        dream = Dreaming(self.hub, lambda _: dict(keywords=words))
+        self.assertEqual(dream.backfill()["covered"], 1)
+        with self.archive._read() as db:
+            from json import loads
+            keys = loads(db.execute("SELECT keywords_json FROM chapters").fetchone()[0])
+        self.assertEqual(keys, ["量子传感", "热泵技术", "光谱仪器", "射电望远镜", "星际介质", "潮汐演化"])
+        self.sync(chat("too-few"))
+        with self.assertRaisesRegex(HubError, "3–6"):
+            Dreaming(self.hub, lambda _: dict(keywords=["光谱", {"text": "光谱"}, {"name": "热泵"}])).backfill()
+
+    def test_backfill_checks_idle_between_sessions_and_batches_three(self):
+        self.sync(*(chat(str(i)) for i in range(5)))
+        state = self.dream.backfill(idle=lambda: not self.calls)
+        self.assertEqual((state["covered"], state["pending"]), (1, 4))
+        state = self.dream.backfill()
+        self.assertEqual((state["covered"], state["pending"]), (4, 1))
 
     def test_supersede_retracts_slotless_dream_from_both_views(self):
         old, new = "原先判断采用夜间训练", "纠正为采用白天训练"

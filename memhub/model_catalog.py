@@ -35,6 +35,8 @@ def discover(hub, platform, *, custom_id=None):
     validate(platform, "" if custom_id is None else custom_id)
     result = dict(platform=platform, default="", discovered=[], observed=[], verified=[],
                   custom=[custom_id] if custom_id else [], errors=[])
+    if platform == "dsh":
+        result.update(default="default", custom=[])
     archive = Archive(hub)
     live = not hub.runtime.isolated and test_host() is None
 
@@ -70,7 +72,7 @@ def discover(hub, platform, *, custom_id=None):
         record = read_state(checked_path(path)) or {}
         if record.get("platform") == platform:
             for model, stamp in record.get("verified", {}).items():
-                if stamp >= time.time() - 30 * 86400:
+                if (platform != "dsh" or model == "default") and stamp >= time.time() - 30 * 86400:
                     add("verified", model)
     return result
 
@@ -89,6 +91,8 @@ def local_health(hub, platform, model):
     if platform == "dsh":
         return dict(quota_state="quota_unexposed")
     if hub.runtime.isolated or test_host() is not None:
+        if platform == "workbuddy":
+            return dict(quota_state="quota_unexposed")
         return dict(reason="隔离运行未连接余额探针")
     if platform == "antigravity":
         from addons.pet.providers.agy_cli import read_antigravity_quota
@@ -107,8 +111,10 @@ def local_health(hub, platform, model):
         from addons.pet.providers.workbuddy_cli import _records, _usage
         report = _usage(_records(checked_path(_default_path(hub.runtime, platform, "").parent)), time.time())
         values = [item["remaining_percent"] for item in report["items"]
-                  if "remaining_percent" in item and (not model or item["label"].startswith(model + " "))]
+                  if type(item.get("remaining_percent")) in (int, float)
+                  and (not model or model.lower() == "auto" or item["label"].startswith(model + " "))]
         if values:
             return dict(remaining=min(values))
-        return dict(reason="WorkBuddy rawUsage 缺少有效 quota 窗口，credit 仅代表调用用量")
+    if platform == "workbuddy":
+        return dict(quota_state="quota_unexposed")
     return dict(reason="未授权或未连接本机额度来源")

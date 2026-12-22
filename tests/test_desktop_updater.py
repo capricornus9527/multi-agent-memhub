@@ -36,6 +36,44 @@ def sample(folder, version, window, *, runtime=b"fixture"):
     return sha256(raw).hexdigest()
 
 
+class WindowPreferenceTests(unittest.TestCase):
+    def test_compiled_host_reads_current_close_behavior_and_tolerates_invalid_json(self):
+        from tools.build_desktop import CORE, CSC, FORMS, WINDOW, compile_exe, extract_sdk
+
+        sdk = ROOT / ".build/webview2/sdk.nupkg"
+        if not CSC.is_file() or not sdk.is_file():
+            self.skipTest("本机没有已缓存的 WebView2 SDK 或 C# 编译器")
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-window-prefs-")))
+        env = host_environment(folder)
+        extract_sdk(folder, sdk)
+        compile_exe(folder, WINDOW, "Window.cs", "/r:" + CORE, "/r:" + FORMS)
+        source = folder / "ReadPref.cs"
+        source.write_text('''
+using System;
+using System.Reflection;
+class ReadPref {
+    static void Main(string[] args) {
+        var type = Assembly.LoadFrom(args[0]).GetType("HubWindow", true);
+        var method = type.GetMethod("ExitOnClose", BindingFlags.Static | BindingFlags.NonPublic);
+        foreach (string root in args[1].Split('|'))
+            Console.WriteLine(method.Invoke(null, new object[] {root}));
+    }
+}''', "utf-8")
+        subprocess.run([CSC, "/nologo", source], cwd=folder, env=env, check=True, timeout=30)
+        contents = (None, "{", '{"theme":"dark"}', '{"close_action":true}',
+                    '{"close_action":"tray"}', '{"theme":"dark","close_action":"exit"}')
+        roots = []
+        for index, content in enumerate(contents):
+            root = folder / str(index)
+            (root / "data").mkdir(parents=True)
+            if content is not None:
+                (root / "data/ui_prefs.json").write_text(content, "utf-8")
+            roots.append(str(root))
+        result = subprocess.run([folder / "ReadPref.exe", folder / WINDOW, "|".join(roots)], cwd=folder,
+                                env=env, capture_output=True, check=True, timeout=30)
+        self.assertEqual(result.stdout.decode().splitlines(), ["False"] * 5 + ["True"])
+
+
 class DesktopTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

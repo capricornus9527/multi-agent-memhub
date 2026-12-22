@@ -18,6 +18,24 @@ def chat(key, title="编译", **overrides):
 
 
 class ArchiveTests(HubCase):
+    def test_dsh_unreadable_file_and_surrogate_are_skipped(self):
+        from unittest.mock import patch
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        for name, text in (("denied", "无权限"), ("broken", "\ud800"), ("valid", "有效会话")):
+            (sessions / (name + ".json")).write_text(
+                json.dumps(dict(identity={}, rows=dict(turnOutline=text))), "utf-8")
+        read = type(sessions).read_bytes
+
+        def read_bytes(path):
+            if path == sessions / "denied.json":
+                raise PermissionError("fixture")
+            return read(path)
+
+        self.hub.archive.authorize("dsh", True)
+        with patch.object(type(sessions), "read_bytes", read_bytes):
+            self.assertEqual(self.hub.archive.sync("dsh", path=sessions)["inserted"], 1)
+
     def setUp(self):
         super().setUp()
         self.archive = self.hub.archive
@@ -212,6 +230,35 @@ class ArchiveTests(HubCase):
         outline, = a.conversation_search("大纲", platform="dsh")["items"]
         self.assertFalse(outline["full_text_available"])
         self.assertEqual(outline["model_observed"], "deepseek")
+
+    def test_dsh_v7_ingests_both_formats_and_skips_bad_cache_files(self):
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        fixtures = {
+            "bad-json": "{",
+            "wrong-root": "[]",
+            "wrong-identity": '{"record":{"identity":[],"rows":{}}}',
+            "wrong-rows": '{"record":{"identity":{},"rows":[{},42]}}',
+            "legacy": '{"identity":{"sessionId":"old"},"rows":[{"turnOutline":"旧式大纲"}]}',
+            "wrapped": '{"version":7,"record":{"identity":{},"rows":{"turnOutline":"新版大纲",'
+                       '"modelSelection":{"model":"deepseek"}}}}',
+        }
+        for name, body in fixtures.items():
+            (sessions / f"{name}.json").write_text(body, "utf-8")
+        self.archive.authorize("dsh", True)
+        self.assertEqual(self.archive.sync("dsh", path=sessions)["inserted"], 2)
+        item = self.archive.conversation_search("新版大纲", platform="dsh")["items"][0]
+        self.assertEqual(item["model_observed"], "deepseek")
+        with self.archive._read() as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT external_id FROM conversations")},
+                             {"old", "wrapped"})
+        # 暂时损坏的缓存不能触发已入库会话的永久隐藏。
+        (sessions / "wrapped.json").write_text("{", "utf-8")
+        for _ in range(2):
+            self.assertEqual(self.archive.sync("dsh", path=sessions)["status"], "ok")
+        with self.archive._read() as db:
+            state = db.execute("SELECT status,miss_count FROM conversations WHERE external_id='wrapped'").fetchone()
+            self.assertEqual(tuple(state), ("active", 0))
 
     def test_relay_archive_only_and_disambiguation(self):
         workspace = self.root / "工程"

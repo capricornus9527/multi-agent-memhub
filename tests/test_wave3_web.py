@@ -656,9 +656,9 @@ class ConsoleTests(WebCase):
         html, js = (request(self.server.url, target=url, headers=self.auth)[2].decode()
                     for url in ("/", "/assets/app.js"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 4)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
-        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(nav.count("<button"), 5)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["projects", "profile", "steward", "platforms", "tools"])
+        for title in ("项目进展", "个人记忆", "记忆管家", "平台与 MCP", "工具与设置"):
             self.assertIn(title, nav)
         self.assertNotRegex(html + js, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
         for title in ("一键打包背景发给 AI", "300 字个人说明书", "独立审稿查错", "新窗口接手进度",

@@ -191,6 +191,7 @@ class Service:
         self._writable = initialize
         self._sessions = OrderedDict()
         self._session_lock = threading.Lock()
+        self._steward_lock = threading.Lock()
         if initialize:
             from .installation import create_layout, read_layout, upgrade_installed
 
@@ -1214,36 +1215,51 @@ class Service:
             raise HubError("FORBIDDEN", "只读模式不能修改规则")
         return propose_or_apply(self, **fields)
 
-    def refresh_timeline(self):
+    def refresh_timeline(self, *, cancel_event=None):
         from .steward import builtin_config, builtin_result
         if not self._writable or not builtin_config(self)["timeline"]["enabled"]:
             return
         try:
-            self.archive.refresh()
+            if cancel_event is None:
+                self.archive.refresh()
+            else:
+                self.archive.refresh(cancel_event=cancel_event)
         except Exception as exc:
             builtin_result(self, "timeline", error=str(exc), backlog=1)
             raise
-        builtin_result(self, "timeline")
+        if cancel_event is None or not cancel_event.is_set():
+            builtin_result(self, "timeline")
 
-    def steward_tick(self):
-        """管理台的空闲节拍。独立记录各项失败，不中断其他任务。"""
+    def steward_tick(self, *, cancel_event=None):
+        """后台空闲节拍，与手动请求共用同一入口。"""
+        if not self._writable:
+            raise HubError("FORBIDDEN", "只读模式不能执行后台任务")
+        if not self._steward_lock.acquire(blocking=False):
+            return dict(status="waiting")
+        try:
+            return self._steward_tick(cancel_event or threading.Event())
+        finally:
+            self._steward_lock.release()
+
+    def _steward_tick(self, cancel_event):
         from . import steward
         from .briefing import render_l0_pointer
         from .dreaming import Dreaming
-        if not self._writable:
-            raise HubError("FORBIDDEN", "只读模式不能执行后台任务")
+        from .patrols import manage
         config = steward.builtin_config(self)
         report = {}
-        if config["timeline"]["enabled"] and self.archive.grants():
+        if not cancel_event.is_set() and config["timeline"]["enabled"] and self.archive.grants():
             try:
-                self.refresh_timeline()
+                self.refresh_timeline(cancel_event=cancel_event)
             except (HubError, OSError, sqlite3.Error) as exc:
                 report["timeline"] = str(exc)
         live = config["live_brief_sync"]
-        if live["enabled"]:
+        if not cancel_event.is_set() and live["enabled"]:
             failures = []
             report["live_brief_sync"] = {}
             for host in live["hosts"]:
+                if cancel_event.is_set():
+                    return report
                 try:
                     result = self.rule_propose_or_apply(host_id=host, zone="l0", change="routine",
                         content=render_l0_pointer(self), reason="同步活跃简报导航")
@@ -1254,16 +1270,17 @@ class Service:
                     failures.append(f"{host} {exc}")
             steward.builtin_result(self, "live_brief_sync", error="，".join(failures) or None,
                                    backlog=len(failures))
-        if config["dreaming"]["enabled"]:
+        if not cancel_event.is_set() and config["dreaming"]["enabled"]:
             try:
-                dream = Dreaming(self, executor=steward.dream_executor(self))
-                state = dream.backfill(idle=lambda: steward.is_idle(self))
+                dream = Dreaming(self, executor=steward.dream_executor(self, cancel_event=cancel_event))
+                state = dream.backfill(idle=lambda: not cancel_event.is_set() and steward.is_idle(self))
                 report["dreaming"] = state
                 steward.builtin_result(self, "dreaming", backlog=state["pending"])
             except (HubError, OSError, sqlite3.Error) as exc:
                 report["dreaming"] = str(exc)
                 steward.builtin_result(self, "dreaming", error=str(exc), backlog=1)
-        report["custom_patrols"] = self.patrol_manage("tick")
+        if not cancel_event.is_set():
+            report["custom_patrols"] = manage(self, "tick", cancel_event=cancel_event)
         return report
 
     def brief(self, scope=None, **options):

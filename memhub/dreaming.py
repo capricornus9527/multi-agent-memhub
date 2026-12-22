@@ -40,9 +40,16 @@ def _extract(response, turns):
     end = max(t["event_time"] for t in turns)
     raw = {"event_time": min(_time(response.get("event_time") or end), end)}
     words = response.get("keywords", [])
-    if not isinstance(words, list) or any(not isinstance(w, str) for w in words):
+    if not isinstance(words, list):
         invalid("关键词格式错误")
-    raw["keywords"] = list(dict.fromkeys(w.strip() for w in words if w.strip()))[:6]
+    cleaned = []
+    for word in words:
+        if isinstance(word, dict):
+            word = next((v for key in ("text", "keyword", "name", "value")
+                         if isinstance(v := word.get(key), str) and v.strip()), "")
+        if isinstance(word, str) and word.strip():
+            cleaned.append(word.strip())
+    raw["keywords"] = list(dict.fromkeys(cleaned))[:6]
     if len(raw["keywords"]) < 3:
         invalid("回顾需提供 3–6 个概念关键词")
     user_times = [t["event_time"] for t in turns if t["role"] == "user"]
@@ -125,7 +132,7 @@ class Dreaming:
         return pending, self._state(covered=len(rows)-len(pending), pending=len(pending),
                                     cursor=pending[0]["cid"] if pending else None)
 
-    def backfill(self, limit=1, *, idle=lambda: True):
+    def backfill(self, limit=3, *, idle=lambda: True):
         """每个空闲节拍至多处理 limit 个会话。游标以已提交指纹重新校准。"""
         if type(limit) is not int or limit < 1:
             invalid("批量上限必须是正整数")
@@ -145,6 +152,10 @@ class Dreaming:
                     if self._stage_one(row, idle):
                         self._stage_two(row)
                 except Exception as exc:
+                    if (isinstance(exc, HubError) and
+                            (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
+                             or getattr(exc, "runtime_state", None) in ("paused_quota", "cooldown"))):
+                        break
                     self._state(error=type(exc).__name__)
                     raise
                 self._state(error=None)

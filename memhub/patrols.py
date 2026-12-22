@@ -175,7 +175,7 @@ def _execute(hub, task, manual, executor, state):
     return 0
 
 
-def manage(hub, action, *, task_id=None, changes=None, executor=None):
+def manage(hub, action, *, task_id=None, changes=None, executor=None, cancel_event=None):
     path = _path(hub)
     if changes is not None and (action != "configure" or not isinstance(changes, dict)
                                 or changes.keys() - {"enabled", "interval_minutes", "platform", "model"}):
@@ -188,7 +188,8 @@ def manage(hub, action, *, task_id=None, changes=None, executor=None):
     if not hub._writable:
         raise HubError("FORBIDDEN", "只读模式不能执行或配置巡查")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(path.with_suffix(".lock")):
+    lock_options = {"timeout": 0} if cancel_event is not None else {}
+    with file_lock(path.with_suffix(".lock"), **lock_options):
         state = _load(path)
         tasks = [t for t in state["tasks"] if t["task_id"] == task_id]
         if action == "tick":
@@ -206,15 +207,23 @@ def manage(hub, action, *, task_id=None, changes=None, executor=None):
             _validate(task)
             task.update(runtime_state="ok" if task["enabled"] else "disabled", reason="", backlog=0)
         elif action in ("tick", "run"):
+            if executor is None and cancel_event is not None:
+                from functools import partial
+                from .steward import complete
+                executor = partial(complete, cancel_event=cancel_event)
             logs = []
             for task in tasks:
-                task["last_run"] = now()
-                log = dict(task_id=task["task_id"], at=task["last_run"])
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                log = dict(task_id=task["task_id"], at=now())
                 try:
                     count = _execute(hub, task, action == "run", executor, state)
                     task.update(last_success=now(), reason="", backlog=0, runtime_state="ok")
                     log.update(status="ok", count=count)
                 except Exception as exc:
+                    if isinstance(exc, HubError) and exc.code == "CANCELLED":
+                        logs.append(dict(log, status="cancelled", reason=exc.message))
+                        break
                     reason = exc.message if isinstance(exc, HubError) else type(exc).__name__
                     code = getattr(exc, "runtime_state", exc.code.lower()) if isinstance(exc, HubError) else ""
                     status = code if code in ("paused_quota", "quota_error", "disabled") else "cooldown"
@@ -222,6 +231,7 @@ def manage(hub, action, *, task_id=None, changes=None, executor=None):
                     log.update(status=status, reason=reason)
                 if not task["enabled"]:
                     task["runtime_state"] = "disabled"
+                task["last_run"] = log["at"]
                 logs.append(log)
                 state["logs"] = (state["logs"] + [log])[-200:]
                 save_state(path, state)

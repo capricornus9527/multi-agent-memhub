@@ -193,7 +193,7 @@ class V12WebTests(WebCase):
         self.assertTrue(self.api(path)["builtin"]["dreaming"]["progress"]["paused"])
         self.post(path, "dreaming_resume")
         self.post(path, "configure_groups", models={"L2":dict(platform="dsh"), "L3":dict(platform="workbuddy")})
-        self.assertEqual(self.api(path + "?action=models&platform=dsh")["default"], "")
+        self.assertEqual(self.api(path + "?action=models&platform=dsh")["default"], "default")
         self.assertEqual(self.api(path + "?action=patrol_logs&task_id=sample")["logs"], [])
         self.api(path, dict(action="patrol_configure", confirm=True, task_id="sample",
                             changes=dict(prompt="覆盖")), status=400)

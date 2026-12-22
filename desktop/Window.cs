@@ -38,7 +38,7 @@ internal sealed class HubWindow : DpiForm
         BackColor = SystemColors.Info, ForeColor = SystemColors.InfoText, UseMnemonic = false
     };
     private RegisteredWaitHandle listener, legacyListener, abortListener;
-    private bool serverStarted, closing, drained;
+    private bool serverStarted, closing, drained, exitRequested;
 
     [STAThread]
     static int Main(string[] args)
@@ -173,10 +173,9 @@ internal sealed class HubWindow : DpiForm
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, Text); }
         });
-        menu.Items.Add("退出管理台", null, delegate { Close(); });
+        menu.Items.Add("退出管理台", null, delegate { ExitWindow(); });
         tray.ContextMenuStrip = menu;
         tray.Visible = true;
-        Resize += delegate { if (WindowState == FormWindowState.Minimized) Hide(); };
     }
 
     void RestoreWindow()
@@ -212,7 +211,7 @@ internal sealed class HubWindow : DpiForm
             try { BeginInvoke((Action)delegate {
                 serverExited.TrySetResult(true);
                 if (closing) return;
-                if (ready != null) Close();
+                if (ready != null) ExitWindow();
                 else ShowFailure("本机服务已退出，请重新打开 忆桥 MemoBridge。");
             }); } catch (InvalidOperationException) { }
         };
@@ -265,7 +264,7 @@ internal sealed class HubWindow : DpiForm
             }
             await Task.Delay(150);
         }
-        if (!closing && ready != null) Close();
+        if (!closing && ready != null) ExitWindow();
     }
 
     protected override async void OnShown(EventArgs e)
@@ -283,7 +282,7 @@ internal sealed class HubWindow : DpiForm
         try {
             if (abort != null)
                 abortListener = ThreadPool.RegisterWaitForSingleObject(abort, delegate {
-                    try { BeginInvoke((Action)Close); } catch (InvalidOperationException) { }
+                    try { BeginInvoke((Action)ExitWindow); } catch (InvalidOperationException) { }
                 }, null, Timeout.Infinite, true);
             CoreWebView2Environment.GetAvailableBrowserVersionString();
             StartServer();
@@ -318,7 +317,7 @@ internal sealed class HubWindow : DpiForm
                 if (server.HasExited) return; // Exited 负责提示或结束健康检查
                 if (!a.IsSuccess) {
                     ShowFailure("管理台未能载入，请关闭窗口后重试。");
-                    if (ready != null) BeginInvoke((Action)Close);
+                    if (ready != null) BeginInvoke((Action)ExitWindow);
                     return;
                 }
                 view.Show();
@@ -326,7 +325,7 @@ internal sealed class HubWindow : DpiForm
                 view.Focus();
                 if (ready == null) return;
                 try { await CheckReady(); }
-                catch (Exception) { if (!closing) Close(); }
+                catch (Exception) { if (!closing) ExitWindow(); }
             };
             core.Navigate(url);
             while (!closing) {
@@ -335,7 +334,7 @@ internal sealed class HubWindow : DpiForm
                 try {
                     // 由窗体启动，更新器不属于 Web 服务的 Job，并等待本进程完全退出。
                     using (Process.Start(UpdateCommand(installRoot, restartOptions, command))) { }
-                    Close();
+                    ExitWindow();
                 }
                 catch (Exception error) {
                     legacyNotice.Text = "更新未启动，当前版本可继续使用。请重新打开管理台后重试。\n" + error.Message;
@@ -348,22 +347,51 @@ internal sealed class HubWindow : DpiForm
         } catch (Exception ex) {
             if (!closing) ShowFailure("无法启动 忆桥 MemoBridge\n" + ex.Message);
         }
-        if (!closing && ready != null) Close();
+        if (!closing && ready != null) ExitWindow();
+    }
+
+    private void ExitWindow()
+    {
+        exitRequested = true;
+        Close();
+    }
+
+    internal static bool ExitOnClose(string root)
+    {
+        try {
+            string path = InstallLayout.Plain(Path.Combine(root, @"data\ui_prefs.json"));
+            Dictionary<string, object> fields;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+                fields = new JavaScriptSerializer().DeserializeObject(reader.ReadToEnd()) as Dictionary<string, object>;
+            object action;
+            return fields != null && fields.TryGetValue("close_action", out action)
+                && string.Equals(action as string, "exit", StringComparison.Ordinal);
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     protected override async void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
         if (e.Cancel || drained) return;
-        // 关闭标准输入发送 EOF。保留消息循环和两个事件，直到服务完成在途保存并自行退出。
-        e.Cancel = true;
-        Hide();
+        bool userClosing = e.CloseReason == CloseReason.UserClosing;
+        if (userClosing) {
+            e.Cancel = true;
+            Hide();
+            if (!exitRequested && !ExitOnClose(userRoot)) return;
+        }
         if (closing) return;
         closing = true;
+        // 关闭标准输入发送 EOF。用户退出时保留消息循环等待服务完成在途保存。
         if (serverStarted) {
             try { server.StandardInput.Close(); }
             catch (IOException) { } // 服务已退出，管道已断开
         }
+        if (!userClosing) return;
         legacyNotice.Hide();
         view.Dispose();
         message.Text = "正在等待本机服务保存并退出，请稍后重新打开 忆桥 MemoBridge。";
@@ -372,7 +400,7 @@ internal sealed class HubWindow : DpiForm
         if (browser != null) await Task.WhenAny(browserExited.Task, Task.Delay(8000));
         if (serverStarted && !server.HasExited) await serverExited.Task;
         drained = true;
-        BeginInvoke((Action)Close);
+        if (!IsDisposed) BeginInvoke((Action)ExitWindow);
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)

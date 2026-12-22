@@ -547,6 +547,13 @@
 
       <!-- ================= 4. 设置与同步（低频维护全收在这里） ================= -->
       <section id="page-settings" class="page stack" hidden>
+        <article class="plate stack">
+          <label for="closeAction">窗口关闭行为</label>
+          <select id="closeAction">
+            <option value="tray">隐藏到系统托盘，继续后台运行（默认）</option>
+            <option value="exit">退出管理台并停止后台运行</option>
+          </select>
+        </article>
         <div class="seg-group" id="settingsTabs" role="tablist" aria-label="设置分类">
           <button data-stab="cloud" aria-pressed="true">☁️ 云盘同步与备份</button>
           <button data-stab="advanced" aria-pressed="false">📄 高级维护与合并</button>

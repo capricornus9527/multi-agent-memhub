@@ -1,6 +1,14 @@
-# 忆桥 MemoBridge V1.2 发布说明
+# 忆桥 MemoBridge V1.2.1 发布说明
 
-版本为 v1.2.0，渠道 stable。环境为 Windows、Python 3.12、SQLite 3.45（主库保持 Schema v5 不变，新增对话档案库 `archive.sqlite3`）及官方 MCP SDK 2.3.0。升级前请先阅读[安装与迁出指南](V1-GUIDE.md)。
+版本为 v1.2.1，渠道 stable。环境为 Windows、Python 3.12、SQLite 3.45（主库保持 Schema v5 不变，新增对话档案库 `archive.sqlite3`）及官方 MCP SDK 2.3.0。升级前请先阅读[安装与迁出指南](V1-GUIDE.md)。
+
+## V1.2.1 热修复亮点
+
+- **接入 WorkBuddy 与 DSH 隔离无头执行器**：L2/L3 后台管家新增 WorkBuddy（自动发现桌面端内置 CodeBuddy CLI，以 `--permission-mode plan --tools "" --no-session-persistence --strict-mcp-config` 严格只读隔离运行）与 DSH（DeepSeek Harness `--profile headless --permission-mode read-only --approval-policy never`）执行器，支持实时空闲判定、本地预算限额与状态检测。
+- **DSH 档案采集兼容与单文件隔离**：兼容 DSH v7 嵌套 `{"version": 7, "record": {"identity": ..., "rows": ...}}` 与旧版平铺格式；单个损坏、不可读或含非法 UTF-8 代理字符的缓存文件自动跳过，不再中断或回滚整批采集。
+- **后台管家迁移至独立守护线程并放宽回顾吞吐**：`hub.steward_tick()` 脱离管理台前端页面定时器，改由后端独立守护线程按短周期心跳调度（支持优雅退出与时间线采集即时取消排空），并在满足空闲冷却与每日预算上限时批量推进深度回顾。
+- **Dreaming 关键词提示词与对象条目兼容**：提示词显式声明 `keywords` 为 3–6 个字符串数组，且 `_extract()` 兼容从对象条目提取文本，解决部分模型返回对象数组导致的格式拒收问题。
+- **Windows 桌面窗口最小化与关闭行为优化**：最小化（`-`）回归标准 Windows 行为保留在任务栏；「工具与设置」新增关闭行为可选项（最小化到系统托盘后台运行 / 关闭窗口时直接退出后台程序），托盘菜单「退出管理台」始终执行完整优雅退出。
 
 ## V1.2 新增与升级亮点
 
@@ -19,5 +27,5 @@
 ## 使用边界
 
 - 本版未做代码签名，安装前请核对发布页 SHA-256。普通云盘快照未加密（含私有记忆），如需端到端加密换机请使用「加密换机备份」；生产云盘旧快照自动回收前须先完成一次加密恢复演练并显式授权。
-- DSH YAML 配置、WorkBuddy 独立无头 CLI 及非 Codex 平台远端标题写回受限于对应宿主公开能力，已按实测边界自动降级为只读片段、本地展示名或迁移提示。
+- DSH YAML 配置及非 Codex 平台远端标题写回受限于对应宿主公开能力，已按实测边界自动降级为只读片段、本地展示名或迁移提示；DSH 无头执行器目前跟随平台默认模型并受本地每日上限约束。
 - 后台回顾、标题整理与自定义任务均仅在管理台空闲且满足冷却与额度条件时运行，不注册 Windows 常驻计划任务。

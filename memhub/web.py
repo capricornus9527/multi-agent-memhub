@@ -5,6 +5,7 @@ import difflib
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,7 +22,7 @@ from urllib.parse import parse_qsl
 from . import launcher, platforms, portable, prompts
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
-from .config import checked_path, data_path
+from .config import checked_path, data_path, test_host
 from .coordination import read_state, save_state
 from .context_pack import attachment_revision, prepare_outbound, web_brief
 from .db import SCHEMA_VERSION, file_lock
@@ -88,15 +89,18 @@ _V12_PARAMS = {
 
 
 def _ui_prefs_defaults():
-    return dict(theme="auto", custom_prompts=[], prompt_usage={}, hidden_prompts=[])
+    return dict(theme="auto", close_action="tray", custom_prompts=[], prompt_usage={}, hidden_prompts=[])
 
 
 def _validate_ui_prefs(data):
-    if not isinstance(data, dict) or data.keys() - {"theme", "custom_prompts", "prompt_usage", "hidden_prompts"}:
+    if not isinstance(data, dict) or data.keys() - _ui_prefs_defaults().keys():
         invalid("界面偏好格式无效")
     theme = data.get("theme", "auto")
     if theme not in _UI_THEMES:
         invalid("theme 必须为 auto、light 或 dark")
+    close_action = data.get("close_action", "tray")
+    if close_action not in ("tray", "exit"):
+        invalid("close_action 必须为 tray 或 exit")
     prompts = data.get("custom_prompts", [])
     if not isinstance(prompts, list) or len(prompts) > 30:
         invalid("custom_prompts 最多 30 条")
@@ -138,7 +142,7 @@ def _validate_ui_prefs(data):
     if not isinstance(hidden, list) or len(hidden) > 50 or not all(
             isinstance(x, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", x) for x in hidden):
         invalid("hidden_prompts 格式无效")
-    return dict(theme=theme, custom_prompts=cleaned_prompts, prompt_usage=cleaned_usage,
+    return dict(theme=theme, close_action=close_action, custom_prompts=cleaned_prompts, prompt_usage=cleaned_usage,
                 hidden_prompts=list(dict.fromkeys(hidden)))
 
 
@@ -156,7 +160,7 @@ def _read_ui_prefs(root):
 
 def _change_ui_pref(current, body):
     revision, field = body["revision"], body.get("field")
-    keys = {"theme": {"expected", "value"}, "hidden_prompts": {"expected", "value"},
+    keys = {"theme": {"expected", "value"}, "close_action": {"expected", "value"}, "hidden_prompts": {"expected", "value"},
             "prompt": {"id", "expected", "value"}, "usage": {"id"}}
     if (not isinstance(revision, str) or not re.fullmatch("missing|[0-9a-f]{64}", revision)
             or not isinstance(field, str) or field not in keys
@@ -176,9 +180,10 @@ def _change_ui_pref(current, body):
         before, after = (_validate_ui_prefs({field: ids})[field] for ids in (expected, value))
         current[field] = [k for k in current[field] if k not in before or k in after]
         current[field].extend(k for k in after if k not in before and k not in current[field])
-    elif field == "theme":
+    elif field in ("theme", "close_action"):
         if current[field] != expected:
-            raise HubError("VERSION_CONFLICT", "主题已在另一窗口修改，请核对后重新选择")
+            label = "主题" if field == "theme" else "窗口关闭行为"
+            raise HubError("VERSION_CONFLICT", f"{label}已在另一窗口修改，请核对后重新选择")
         current[field] = value
     else:
         prompts = current["custom_prompts"]
@@ -1494,7 +1499,7 @@ def _deny_host(*args, **kwargs):
 class _Server(ThreadingHTTPServer):
     def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None,
                  desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                 adapter_factory=None, clipboard_relay_factory=None, desktop_host=False):
+                 adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None):
         # 只有进程内的受信调用方可以提供替身。隔离启动不能回退到系统 API 或自动席位。
         if hub.runtime.isolated:
             md_opener = md_opener or _deny_host
@@ -1521,6 +1526,11 @@ class _Server(ThreadingHTTPServer):
         self.idle_grace = idle_grace
         self.condition = threading.Condition()
         self.stop_event = threading.Event()
+        self.steward_stop = threading.Event()
+        self.steward_thread = None
+        if steward_interval is None and not hub.runtime.isolated and test_host() is None:
+            steward_interval = 90
+        self.steward_interval = steward_interval if hub._writable else None
         self.active_clients = self.active_writes = 0
         self.serving = False
         self.stopping = self.ever_connected = False
@@ -1592,12 +1602,32 @@ class _Server(ThreadingHTTPServer):
     def serve_forever(self, poll_interval=0.1):
         with self.condition:
             self.serving = True
+            if self.steward_interval and not self.stopping and self.steward_thread is None:
+                self.steward_thread = threading.Thread(target=self._run_steward, daemon=True, name="MemoBridge-steward")
+                self.steward_thread.start()
             self.condition.notify_all()
         if self.desktop_host and self.auto_exit:
             # Window.cs 的启动命令已消费握手字节，宿主保留写端直到关窗。
             threading.Thread(target=self._watch_host, args=(sys.stdin.buffer,),
                              daemon=True, name="MemoBridge-host").start()
-        super().serve_forever(poll_interval)
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self.steward_stop.set()
+
+    def _run_steward(self):
+        from . import steward
+        while not self.steward_stop.wait(self.steward_interval):
+            with suppress(HubError), self.activity():
+                try:
+                    self.hub.steward_tick(cancel_event=self.steward_stop)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("后台管家节拍失败（%s）", type(exc).__name__)
+                if not self.steward_stop.is_set():
+                    try:
+                        steward.run(self.hub, "idle", cancel_event=self.steward_stop)
+                    except Exception as exc:
+                        logging.getLogger(__name__).warning("后台记忆巡检失败（%s）", type(exc).__name__)
 
     def _watch_host(self, stream):
         with suppress(OSError):
@@ -1611,6 +1641,7 @@ class _Server(ThreadingHTTPServer):
 
     def _drain(self):
         self.stopping = True
+        self.steward_stop.set()
         if self.roundtable is not None:
             self.roundtable.request_stop()
         self.condition.notify_all()
@@ -1660,6 +1691,8 @@ class _Server(ThreadingHTTPServer):
         with self.condition:
             self._drain()
         try:
+            if self.steward_thread is not None:
+                self.steward_thread.join()
             if self.roundtable is not None:
                 self.roundtable.stop()
         finally:
@@ -2068,7 +2101,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None,
                 desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                adapter_factory=None, clipboard_relay_factory=None, desktop_host=False):
+                adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
@@ -2080,7 +2113,7 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
     return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
-                   desktop_host=desktop_host,
+                   desktop_host=desktop_host, steward_interval=steward_interval,
                    adapter_factory=adapter_factory, clipboard_relay_factory=clipboard_relay_factory,
                    desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener, directory_picker=directory_picker)
 

@@ -522,7 +522,7 @@ class Wave6CockpitTests(WebCase):
 
         initial = self.api("/api/ui-prefs")
         self.assertEqual(initial.pop("revision"), "missing")
-        self.assertEqual(initial, dict(theme="auto", custom_prompts=[], prompt_usage={}, hidden_prompts=[]))
+        self.assertEqual(initial, dict(theme="auto", close_action="tray", custom_prompts=[], prompt_usage={}, hidden_prompts=[]))
         self.assertFalse(prefs_file.exists())
         self.assertFalse(prefs_lock.exists())
 

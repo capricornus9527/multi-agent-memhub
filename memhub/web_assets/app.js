@@ -133,7 +133,7 @@ const state = {
   tool: 'catalog',
   stab: 'cloud',
   overview: { memories: 0, versions: 0, scopes: [], kinds: {}, actors: [], conflicts: 0, pending: 0, open_sync_conflicts: 0, csrf_token: '' },
-  uiPrefs: { theme: 'auto', custom_prompts: [], prompt_usage: {}, hidden_prompts: [] },
+  uiPrefs: { theme: 'auto', close_action: 'tray', custom_prompts: [], prompt_usage: {}, hidden_prompts: [] },
   allActive: [],
   globalItems: [],
   cmdScope: '',
@@ -222,8 +222,14 @@ async function readUiPrefs() {
   try {
     return await api('/api/ui-prefs');
   } catch (err) {
-    return {theme: 'auto', custom_prompts: [], hidden_prompts: [], prompt_usage: {}, warning: err.message};
+    return {theme: 'auto', close_action: 'tray', custom_prompts: [], hidden_prompts: [], prompt_usage: {},
+            warning: err.message};
   }
+}
+
+function renderCloseAction() {
+  $('closeAction').value = state.uiPrefs.close_action || 'tray';
+  $('closeAction').disabled = !state.uiPrefs.revision || !!state.uiPrefs.warning;
 }
 
 let prefsQueue = Promise.resolve();
@@ -247,6 +253,7 @@ function saveUiPrefs(change, base) {
       throw err;
     } finally {
       applyTheme(state.uiPrefs.theme);
+      renderCloseAction();
       renderPromptGrid();
     }
   });
@@ -677,6 +684,7 @@ async function refreshAll() {
     state.userCardData = results[4];
 
     applyTheme(state.uiPrefs.theme);
+    renderCloseAction();
     if (state.uiPrefs.warning) showToast(state.uiPrefs.warning);
     $('onlineDot').classList.add('online');
     $('sidebarStats').textContent = '运行正常 · ' + state.overview.memories + ' 条记忆';
@@ -4147,6 +4155,13 @@ document.querySelectorAll('[data-theme-choice]').forEach(function (b) {
   };
 });
 
+$('closeAction').onchange = async function () {
+  this.disabled = true;
+  try { await saveUiPrefs({field: 'close_action', value: this.value}); }
+  catch (err) { showToast(err.message); }
+  finally { renderCloseAction(); }
+};
+
 document.querySelectorAll('[data-close]').forEach(function (b) {
   b.onclick = function () {
     const dlg = b.closest('dialog');
@@ -4463,7 +4478,7 @@ $('mergeScopeBtn').onclick = function () {
   });
 };
 
-/* 低频整理。管理台关闭时不保留任何调度进程。 */
+/* 页面空闲时刷新版本状态。管家由本机服务独立调度。 */
 let patrolTimer = null;
 function schedulePatrol() {
   if (patrolTimer !== null || typeof window.setTimeout !== 'function') return;
@@ -4471,25 +4486,13 @@ function schedulePatrol() {
   const active = function () { lastInput = Date.now(); };
   window.addEventListener('pointerdown', active);
   window.addEventListener('keydown', active);
-  patrolTimer = window.setTimeout(async function tick() {
+  patrolTimer = window.setTimeout(function tick() {
     const idle = Date.now() - lastInput >= 15000;
     // 首屏及空闲时只请求本机，联网周期与失败退避由后端统一判断。
     if (idle && updateProbeDue() && (!updateReport || updateReport.enabled || updateReport.mode === 'desktop')) {
       loadUpdates('auto');
     }
-    if ($('stewardPanel').open || !idle) {
-      patrolTimer = window.setTimeout(tick, 60000);
-      return;
-    }
-    try {
-      const r = await api('/api/steward', {action:'idle', confirm:true});
-      if (r.status !== 'waiting') patrolReason = r.reason || '';
-      if (r.status === 'processed' && state.page === 'profile') await loadMemories();
-    } catch (err) {
-      $('stewardNote').textContent = err.message;
-    } finally {
-      patrolTimer = window.setTimeout(tick, 3600000);
-    }
+    patrolTimer = window.setTimeout(tick, idle ? 3600000 : 60000);
   }, 15000);
 }
 
@@ -4503,7 +4506,7 @@ async function stewardAction(action, options) {
     const policy = data.policy, configured = !!data.host;
     if (response) patrolReason = response.reason || (response.status === 'unchanged' ? '没有变化。' : '');
     note.textContent = patrolReason +
-      ' 上次巡检 ' + fmtDate(data.last_run, true) + ' · 每次最多 20 条 · 仅在本机管理台或手动触发';
+      ' 上次巡检 ' + fmtDate(data.last_run, true) + ' · 每次最多 20 条 · 本机后台或手动触发';
     const box = $('stewardSettings'), form = el('div','row wrap gap-xs');
     const host = el('select','select-sm'), scopes = el('div','row wrap gap-xs');
     data.hosts.forEach(function (h) {
@@ -4957,6 +4960,13 @@ function renderModels(data, destination) {
       const request = ++revision;
       const selected = initial ? item.model : '';
       custom.value = '';
+      const isDsh = platform.value === 'dsh';
+      models.disabled = custom.disabled = isDsh;
+      if (isDsh) {
+        v3Select([['default', '跟随平台默认']], 'default', models);
+        note.textContent = 'DSH 无头模式使用平台默认模型。';
+        return;
+      }
       note.textContent = '正在发现模型…';
       v3Select([['', '跟随平台默认']], '', models);
       try {
@@ -4989,7 +4999,8 @@ function renderModels(data, destination) {
       v3Label('平台', platform), v3Label('模型', models), v3Label('自定义模型 ID', custom), note,
       v3Label('每日调用上限', daily), v3Label('每次字符上限', maxChars), v3Label('每日字符上限', chars),
       btn('保存 ' + level, () => stewardAction('configure_groups', {models:{[level]:{
-        platform:platform.value, model:custom.value.trim() || models.value, enabled:enabled.checked,
+        platform:platform.value, model:platform.value === 'dsh' ? 'default' : custom.value.trim() || models.value,
+        enabled:enabled.checked,
         daily_calls:Number(daily.value), max_chars:Number(maxChars.value), daily_chars:Number(chars.value)
       }}}), 'btn primary sm'),
       btn('核验额度', () => stewardAction('probe_model', {level}), 'btn ghost sm'));
@@ -5046,6 +5057,13 @@ function renderStewardGroups(data) {
     const platform = v3Select([['', '继承 L2'], ...v3Platforms], item.platform || '');
     const model = el('input'), output = el('div', 'stack-sm');
     model.value = item.model || '';
+    const usesDsh = () => (platform.value || (data.models.L2 || {}).platform) === 'dsh';
+    platform.onchange = () => {
+      model.disabled = usesDsh();
+      if (model.disabled) model.value = '';
+      model.placeholder = model.disabled ? '跟随 DSH 默认模型' : '';
+    };
+    platform.onchange();
     const prompt = el('details', 'sub-box');
     prompt.append(el('summary', '', '查看提示词'), el('pre', '', item.prompt));
     const actions = el('div', 'row wrap gap-xs');

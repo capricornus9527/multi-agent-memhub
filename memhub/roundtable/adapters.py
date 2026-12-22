@@ -145,6 +145,9 @@ class _CliAdapter:
         with _slot(self.lock, event, deadline):
             return self._probe(binary, event, deadline)
 
+    def _launch(self, binary):
+        return [binary], self.env
+
     def _probe(self, binary, event, deadline):
         if self.runtime.isolated:
             checked_path(self.runtime.external(binary))
@@ -155,8 +158,9 @@ class _CliAdapter:
         # 串行锁内的首次探测也绑定 Job，避免 --help 挂死阻塞关窗。
         if key not in self._probes:
             with tempfile.TemporaryDirectory(dir=self.directory, prefix="rt-probe-", ignore_cleanup_errors=True) as folder:
-                code, help_text, err_text = _execute([binary, *self.help_args], Path(folder), event,
-                                                     min(deadline, monotonic() + 10), env=self.env)
+                argv, env = self._launch(binary)
+                code, help_text, err_text = _execute([*argv, *self.help_args], Path(folder), event,
+                                                     min(deadline, monotonic() + 10), env=env)
             flags = set(re.findall(r"--[\w-]+", help_text + "\n" + err_text))
             missing = [flag for flag in self.required if flag not in flags]
             self._probes[key] = dict(ok=code == 0 and not missing, missing=missing)
@@ -383,10 +387,174 @@ class AgyCliAdapter(_CliAdapter):
         return AdapterResult(text, tail)
 
 
+def _uninstall_locations(matches):
+    if os.name != "nt":
+        return
+    import winreg
+
+    key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(hive, key, access=winreg.KEY_READ | view) as uninstall:
+                    for index in range(winreg.QueryInfoKey(uninstall)[0]):
+                        try:
+                            name = winreg.EnumKey(uninstall, index)
+                            with winreg.OpenKey(uninstall, name) as app:
+                                if not matches(name.casefold()):
+                                    label, _ = winreg.QueryValueEx(app, "DisplayName")
+                                    if not matches(label.casefold()):
+                                        continue
+                                location, _ = winreg.QueryValueEx(app, "InstallLocation")
+                                if location:
+                                    path = Path(os.path.expandvars(location.strip('" ')))
+                                    if path.is_absolute():
+                                        yield path
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+
+class _StdinCliAdapter(_CliAdapter):
+    def _configured_binaries(self, *variables):
+        for value in (self.explicit_bin, *(os.getenv(name) for name in variables)):
+            if value:
+                binary = checked_path(self.runtime.external(value)) if self.runtime.isolated else Path(value)
+                if binary.is_file():
+                    yield str(binary.resolve())
+
+    def _turn(self, binary, cwd, temp_dir, prompt, effort, cancel_event, deadline, scope, timeout_s):
+        argv, env = self._launch(binary)
+        if self.before_send:
+            self.before_send()
+        code, output, tail = _execute([*argv, *self._arguments()], cwd, cancel_event, deadline,
+                                      prompt.encode("utf-8"), temp_dir=temp_dir, env=env)
+        if code:
+            raise HubError("CLI_ERROR", f"{self.command} 执行失败，退出码 {code}")
+        if not output.strip():
+            raise HubError("CLI_ERROR", f"{self.command} 回复为空")
+        return AdapterResult(output.strip(), tail)
+
+
+class WorkBuddyCliAdapter(_StdinCliAdapter):
+    command = "workbuddy"
+    profile_variable = "WORKBUDDY_HOME"
+    help_args = ("--help",)
+    required = ("--print", "--output-format", "--permission-mode", "--tools", "--no-session-persistence",
+                "--strict-mcp-config", "--mcp-config", "--max-turns")
+    _probes = {}
+
+    def __init__(self, root, *, explicit_bin=None, timeout_s=None, model=None):
+        super().__init__(root, explicit_bin=explicit_bin, timeout_s=timeout_s)
+        if model is not None and (not isinstance(model, str)
+                                  or model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", model)):
+            invalid("model 需要有效的模型标识")
+        self.model = model
+
+    def _node(self):
+        node = Path.home() / ".workbuddy/binaries/node/versions/current/node.exe"
+        if self.runtime.isolated:
+            profile = checked_path(self.runtime.external(os.getenv(self.profile_variable, "")))
+            node = checked_path(profile / "binaries/node/versions/current/node.exe")
+        return str(node) if node.is_file() else (None if self.runtime.isolated else shutil.which("node"))
+
+    @staticmethod
+    def _uses_node(binary):
+        path = Path(binary)
+        return path.suffix.lower() in (".mjs", ".js") or path.match("*/cli/bin/codebuddy")
+
+    def discover_binary(self, *, cancel_event=None, deadline=None):
+        for binary in self._configured_binaries("WORKBUDDY_CLI_BIN", "CODEBUDDY_CLI_BIN"):
+            if not self._uses_node(binary) or self._node():
+                return binary
+        if self.runtime.isolated:
+            return None
+        for command in ("codebuddy", "codebuddy.cmd", "cbc"):
+            if binary := shutil.which(command):
+                return binary
+        roots = list(_uninstall_locations(lambda name: name.startswith("workbuddy")))
+        if local := os.getenv("LOCALAPPDATA"):
+            roots.append(Path(local) / "Programs/WorkBuddy")
+        if program := os.getenv("ProgramFiles"):
+            roots.append(Path(program) / "WorkBuddy")
+        roots.extend(Path(drive + ":/WorkBuddy") for drive in ("E", "D", "C"))
+        versions = (version for root in roots for version in (root / "versions").glob("*") if version.is_dir())
+        for version in sorted(versions, key=lambda path: tuple(map(int, re.findall(r"[0-9]+", path.name))),
+                              reverse=True):
+            cli = version / "resources/app.asar.unpacked/cli"
+            module = cli / "dist/codebuddy-lite-wb.mjs"
+            if module.is_file() and self._node():
+                return str(module)
+            wrapper = cli / "bin/codebuddy"
+            if wrapper.is_file() and self._node():
+                return str(wrapper)
+        return None
+
+    def _launch(self, binary):
+        if self._uses_node(binary):
+            if not (node := self._node()):
+                raise HubError("NOT_CONFIGURED", "未找到 WorkBuddy 所需的 Node")
+            return [node, binary], self.env
+        return super()._launch(binary)
+
+    def _arguments(self):
+        args = ["--print", "--output-format", "text", "--permission-mode", "plan", "--tools", "",
+                "--no-session-persistence", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+                "--max-turns", "1"]
+        if self.model and self.model.lower() != "auto":
+            args.extend(["--model", self.model])
+        return args
+
+
+class DshCliAdapter(_StdinCliAdapter):
+    command = "dsh"
+    profile_variable = "DSH_HOME"
+    help_args = ("headless", "--help")
+    required = ("--permission-mode", "--approval-policy")
+    _probes = {}
+    _wrapper = Path("resources/runtime/cli/bin/dsh.cmd")
+    _module = Path("resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")
+
+    def discover_binary(self, *, cancel_event=None, deadline=None):
+        binary = next(self._configured_binaries("DSH_CLI_BIN"), None)
+        if binary or self.runtime.isolated:
+            return binary
+        for command in ("dsh", "dsh.cmd"):
+            if binary := shutil.which(command):
+                return binary
+        roots = []
+        if local := os.getenv("LOCALAPPDATA"):
+            roots.append(Path(local) / "Programs/DeepSeek Harness")
+        roots.extend(_uninstall_locations(lambda name: name == "deepseek harness"))
+        return next((str(root / self._wrapper) for root in roots if (root / self._wrapper).is_file()), None)
+
+    def _launch(self, binary):
+        path = Path(binary)
+        if path.name.lower() == "dsh.cmd":
+            roots = [path.parent]
+            if path.match("*/" + self._wrapper.as_posix()):
+                roots.append(path.parents[len(self._wrapper.parts) - 1])
+            for root in roots:
+                exe, module = root / "DeepSeek Harness.exe", root / self._module
+                if self.runtime.isolated:
+                    exe = checked_path(self.runtime.external(exe))
+                # Electron 能直接读取打包在 app.asar 内的 JS，OS 只能 stat 容器。
+                asar = root / "resources/app.asar"
+                if exe.is_file() and (module.is_file() or asar.is_file()):
+                    return [str(exe), "--expose-internals", str(module)], dict(os.environ, ELECTRON_RUN_AS_NODE="1")
+        return super()._launch(binary)
+
+    def _arguments(self):
+        return ["--profile", "headless", "--permission-mode", "read-only", "--approval-policy", "never", "-"]
+
+
 def validate_adapter_config(adapter_type, config):
     allowed = {"explicit_bin", "timeout_s"}
     if adapter_type == "agy_cli":
         allowed.update(("model", "models"))
+    if adapter_type == "workbuddy_cli":
+        allowed.add("model")
     if adapter_type == "codex_cli":
         allowed.add("readonly_mcps")
     if not isinstance(config, dict) or config.keys() - allowed:
@@ -405,7 +573,7 @@ def validate_adapter_config(adapter_type, config):
     models = config.get("models", {})
     if not isinstance(models, dict) or models.keys() - _EFFORT.keys():
         invalid("models 应按 fast、balanced、deep 指定模型")
-    if "model" in config:
+    if "model" in config and not (adapter_type == "workbuddy_cli" and config["model"] == ""):
         models = models | {"model": config["model"]}
     for value in models.values():
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}", value):
@@ -418,4 +586,8 @@ def get_adapter(adapter_type, root, config):
         return AgyCliAdapter(root, **config)
     if adapter_type == "codex_cli":
         return CodexCliAdapter(root, **config)
+    if adapter_type == "workbuddy_cli":
+        return WorkBuddyCliAdapter(root, **config)
+    if adapter_type == "dsh_cli":
+        return DshCliAdapter(root, **config)
     raise HubError("NOT_CONFIGURED", f"尚未启用 {adapter_type} 自动席位")

@@ -25,15 +25,25 @@ def _stamp(value):
     return 0
 
 
-def _records(directory):
+def _records(directory, *, on_log=None):
     projects = directory / "projects"
     if projects.resolve() != projects.absolute():
+        if on_log is not None:
+            raise OSError("WorkBuddy 项目目录已重定向")
         return
     candidates = []
-    for folder in projects.glob("*"):
-        if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+    for folder in projects.iterdir() if on_log is not None else projects.glob("*"):
+        if folder.is_symlink() or folder.is_junction():
+            if on_log is not None:
+                on_log()
             continue
-        for path in folder.glob("*.jsonl"):
+        if not folder.is_dir():
+            continue
+        for path in folder.iterdir() if on_log is not None else folder.glob("*.jsonl"):
+            if path.suffix.lower() != ".jsonl":
+                continue
+            if on_log is not None:
+                on_log()
             try:
                 if _plain_file(path):
                     candidates.append((path.stat().st_mtime_ns, path))

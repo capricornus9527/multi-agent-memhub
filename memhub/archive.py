@@ -290,11 +290,13 @@ class Archive:
             for cid in set(cids):
                 self._stone(db, "purged_range", line(cid, "cid"))
 
-    def _missing(self, db, platform, surface, account_sig, seen, success):
+    def _missing(self, db, platform, surface, account_sig, seen, success, *, confirm_missing=True,
+                 check=lambda: None):
         rows = db.execute("""SELECT cid,external_id,account_sig,miss_count,archived_at FROM conversations
                              WHERE platform=? AND surface=? AND status!='hidden_deleted'""",
                           (platform, surface)).fetchall()
         for row in rows:
+            check()
             cid = row["cid"]
             if not success or not account_sig or row["account_sig"] != account_sig:
                 db.execute("UPDATE conversations SET status='source_unavailable',miss_count=0 WHERE cid=?", (cid,))
@@ -302,7 +304,7 @@ class Archive:
                 db.execute("""UPDATE conversations SET miss_count=0,
                               status=CASE WHEN archived_at IS NULL THEN 'active' ELSE 'archived' END
                               WHERE cid=? AND (miss_count>0 OR status='source_unavailable')""", (cid,))
-            else:
+            elif confirm_missing:
                 db.execute("UPDATE conversations SET miss_count=miss_count+1 WHERE cid=?", (cid,))
                 if row["miss_count"] >= 1:
                     self._stone(db, "hidden_session", cid, reason="同一来源连续两次完整枚举缺失")
@@ -341,12 +343,14 @@ class Archive:
         _index(db, cid, title, turns)
         return "updated" if old else "inserted"
 
-    def sync(self, platform, surface="desktop", *, path=None, binary=None, rows=None, account_sig=None):
+    def sync(self, platform, surface="desktop", *, path=None, binary=None, rows=None, account_sig=None,
+             cancel_event=None):
         grant = self.grants().get(platform)
         if not grant or platform == "chatgpt" or surface not in _SURFACES[platform]:
             raise HubError("FORBIDDEN", "未获该平台档案授权")
         # 同一来源的枚举不得倒序提交。此锁不阻塞其他来源、撤权、查询或清除。
-        with file_lock(self.path.with_name(f"archive-{platform}-{surface}.lock")):
+        lock_options = {"timeout": 0} if cancel_event is not None else {}
+        with file_lock(self.path.with_name(f"archive-{platform}-{surface}.lock"), **lock_options):
             key = f"source:{platform}:{surface}"
             previous = None
             if self.path.exists():
@@ -359,42 +363,72 @@ class Archive:
                 if not sig or previous and previous[0] == grant and previous[1] != sig:
                     raise HubError("FORBIDDEN", "来源身份变化，请重新授权")
 
+            def check():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise HubError("CANCELLED", "档案采集已取消")
+
             try:
+                check()
                 complete = True
+                skipped = False
                 if rows is None:
                     from .archive_collectors import open_collector
-                    with open_collector(self.hub, platform, surface, path=path, binary=binary) as source:
+
+                    def mark_skipped():
+                        nonlocal skipped
+                        skipped = True
+
+                    with open_collector(self.hub, platform, surface, path=path, binary=binary,
+                                        on_skip=mark_skipped, check=check, cancel_event=cancel_event) as source:
                         account_sig, stream, complete = source
                         verify_identity(account_sig)
                         rows = list(stream)
                 else:
                     verify_identity(account_sig)
                 mapping = self.hub.local_state.project_snapshot()["path_to_scope"]
-                normalized = [_normalize(r, mapping) for r in rows]
+                normalized = []
+                for row in rows:
+                    check()
+                    normalized.append(_normalize(row, mapping))
                 seen = {r["external_id"] for r in normalized}
                 if len(seen) != len(normalized):
                     invalid("来源返回重复会话")
             except (HubError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+                if cancel_event is not None and cancel_event.is_set():
+                    return dict(status="cancelled")
                 with self._write() as db:
                     if self.grants().get(platform) == grant:
                         self._missing(db, platform, surface, None, (), False)
                 return dict(status="source_unavailable", reason="无法完整核验来源或账号已变化，已保留旧档案")
             counts = defaultdict(int)
-            with self._write() as db:
-                if self.grants().get(platform) != grant:
-                    raise HubError("FORBIDDEN", "枚举期间授权已改变")
-                identity = compact([grant, account_sig])
-                db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?)", (key, identity))
-                for row in normalized:
-                    counts[self._put(db, platform, surface, account_sig, row)] += 1
-                self._missing(db, platform, surface, account_sig, seen, complete)
+            try:
+                check()
+                with self._write() as db:
+                    if self.grants().get(platform) != grant:
+                        raise HubError("FORBIDDEN", "枚举期间授权已改变")
+                    identity = compact([grant, account_sig])
+                    db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?)", (key, identity))
+                    for row in normalized:
+                        check()
+                        counts[self._put(db, platform, surface, account_sig, row)] += 1
+                    # 损坏的缓存仍可能对应已入库的会话，跳过后不能将其判定为删除。
+                    check()
+                    self._missing(db, platform, surface, account_sig, seen, complete,
+                                  confirm_missing=not skipped, check=check)
+                    check()
+            except HubError as exc:
+                if exc.code == "CANCELLED":
+                    return dict(status="cancelled")
+                raise
             return dict(status="ok" if complete else "source_unavailable", **counts)
 
-    def refresh(self):
+    def refresh(self, *, cancel_event=None):
         for platform in self.grants():
             if platform != "chatgpt":
                 for surface in _SURFACES[platform]:
-                    self.sync(platform, surface)
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    self.sync(platform, surface, cancel_event=cancel_event)
 
     def import_chatgpt_export(self, path):
         rows = [_normalize(row, {}) for row in _export(checked_path(self.hub.runtime.external(path)))]

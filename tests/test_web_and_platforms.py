@@ -1139,6 +1139,106 @@ class WebDataTests(WebCase):
             self.api(path + "/demo/export", {}, status=404)
 
 
+class HotfixWebTests(WebCase):
+    def test_cancel_timeline_during_dsh_enumeration_preserves_existing_session(self):
+        from threading import Event
+        from memhub.archive_collectors import _dsh_record
+        sessions = self.root / "sessions"
+        sessions.mkdir()
+        archive = self.hub.archive
+        archive.authorize("dsh", True)
+        old = sessions / "old.json"
+        old.write_text('{"identity":{},"rows":{"title":"旧会话"}}', "utf-8")
+        archive.sync("dsh", path=sessions)
+        old.unlink()
+        archive.sync("dsh", path=sessions)
+        for name in ("first", "second", "third"):
+            (sessions / (name + ".json")).write_text('{"identity":{},"rows":{}}', "utf-8")
+        stop = Event()
+
+        def cancel_after_first(*args):
+            stop.set()
+            return _dsh_record(*args)
+
+        with patch("memhub.archive_collectors._default_path", return_value=sessions), \
+                patch("memhub.archive_collectors._dsh_record", side_effect=cancel_after_first) as parse:
+            self.hub.refresh_timeline(cancel_event=stop)
+            self.assertEqual(parse.call_count, 1)
+        with archive._read() as db:
+            rows = db.execute("SELECT external_id,status,miss_count FROM conversations").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("old", "active", 1)])
+
+    def test_close_action_pref_defaults_persists_and_checks_conflicts(self):
+        base = self.root / "data/ui_prefs.json"
+        base.write_text('{"theme":"dark"}', "utf-8")
+        self.start()
+        prefs = self.api("/api/ui-prefs")
+        self.assertEqual(prefs["close_action"], "tray")
+        change = dict(revision=prefs["revision"], field="close_action", expected="tray", value="exit")
+        self.api("/api/ui-prefs", change | dict(value="unknown"), status=400)
+        saved = self.api("/api/ui-prefs", change)
+        self.assertEqual((saved["close_action"], saved["theme"]), ("exit", "dark"))
+        self.assertEqual(json.loads(base.read_bytes())["close_action"], "exit")
+        self.api("/api/ui-prefs", change, status=409)
+
+    def test_steward_runs_without_page_and_shutdown_cancels_active_tick(self):
+        from threading import Event, current_thread
+        started, cancelled = Event(), Event()
+
+        def tick(cancel_event):
+            self.assertTrue(current_thread().daemon)
+            started.set()
+            if cancel_event.wait(3):
+                cancelled.set()
+
+        with patch.object(self.hub, "_steward_tick", side_effect=tick):
+            server, thread = start_server(self, steward_interval=0.01)
+            self.assertTrue(started.wait(3))
+            self.assertEqual(self.hub.steward_tick(), {"status": "waiting"})
+            server.shutdown()
+            server.server_close()
+            thread.join(1)
+            self.assertFalse(thread.is_alive() or server.steward_thread.is_alive())
+            self.assertTrue(cancelled.is_set())
+
+    def test_steward_default_off_in_isolation_and_even_explicitly_off_for_readonly(self):
+        server, _ = start_server(self)
+        self.assertIsNone(server.steward_thread)
+        self.hub = Service(self.root, initialize=False)
+        readonly, _ = start_server(self, steward_interval=0.01)
+        self.assertIsNone(readonly.steward_thread)
+
+    def test_ui_timer_only_refreshes_updates_and_close_control_saves_enum(self):
+        from tests.test_wave6_cockpit import cockpit_script
+        result = cockpit_script("""
+            const result = {calls:[]};
+            state.uiPrefs.revision = 'missing';
+            let tick;
+            window.setTimeout = (fn) => { tick = fn; return 1; };
+            window.addEventListener = () => {};
+            state.overview.csrf_token = 'token';
+            api = async (path, body) => {
+              result.calls.push([path, body]);
+              if (path === '/api/ui-prefs') return Object.assign({}, state.uiPrefs, {close_action:'exit'});
+              return {mode:'desktop', enabled:false};
+            };
+            (async function () {
+              schedulePatrol();
+              renderCloseAction();
+              result.initial = $('closeAction').value;
+              $('closeAction').value = 'exit';
+              await $('closeAction').onchange();
+              await tick();
+              result.saved = $('closeAction').value;
+            })();
+        """)
+        self.assertEqual((result["initial"], result["saved"]), ("tray", "exit"))
+        self.assertEqual(result["calls"], [
+            ["/api/ui-prefs", dict(revision="missing", field="close_action", value="exit", expected="tray")],
+            ["/api/updates", dict(action="auto")],
+        ])
+
+
 class LifecycleTests(WebCase):
     def test_start_server_propagates_failure_before_polling(self):
         with patch.object(web._Server, "serve_forever", side_effect=RuntimeError("启动失败")), \

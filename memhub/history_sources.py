@@ -320,7 +320,7 @@ class _History:
 
 @contextmanager
 def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isolated: bool, scratch_root=None,
-                desktop=False, account_models=False):
+                desktop=False, account_models=False, cancel_event=None):
     if platform not in ("codex", "antigravity", "agy"):
         invalid("未知的历史来源")
     if type(desktop) is not bool or desktop and platform != "antigravity":
@@ -353,7 +353,21 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
         (temp / ".git").mkdir()
         with job.spawn([str(binary), *options], cwd=temp, env=_environment(profile, temp, codex),
                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            done = threading.Event()
+            watcher = None
+            if cancel_event is not None:
+                def watch():
+                    while not done.wait(.05):
+                        if cancel_event.is_set():
+                            job.terminate()
+                            return
+
+                watcher = threading.Thread(target=watch, daemon=True, name="MemoBridge-history-cancel")
+                watcher.start()
             try:
                 yield _History(codex, profile, workspace, binary, proc, job, desktop=desktop)
             finally:
+                done.set()
+                if watcher is not None:
+                    watcher.join()
                 job.terminate()

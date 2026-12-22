@@ -5,6 +5,20 @@ from tests.test_archive_m1 import chat
 
 
 class PatrolTests(HubCase):
+    def test_cancelled_patrol_remains_due_on_next_tick(self):
+        archive = self.hub.archive
+        archive.authorize("workbuddy", True)
+        archive.sync("workbuddy", rows=[chat("c")], account_sig="test")
+        task = patrols.upsert_task(self.hub, name="取消重试", prompt="查错", enabled=True,
+                                   action="readonly_alert")["task"]
+
+        def cancel(*args, **kwargs):
+            raise HubError("CANCELLED", "退出")
+
+        patrols.manage(self.hub, "tick", executor=cancel)
+        current = next(t for t in patrols.manage(self.hub, "list")["tasks"] if t["task_id"] == task["task_id"])
+        self.assertEqual(current["last_run"], task["last_run"])
+        self.assertEqual(len(patrols.manage(self.hub, "tick", executor=lambda *a, **k: "NONE")["logs"]), 1)
     def test_recheck_grant_and_quota_failure(self):
         archive = self.hub.archive
         archive.authorize("workbuddy", True)
