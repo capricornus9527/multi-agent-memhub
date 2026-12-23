@@ -218,20 +218,22 @@ def _start_daemon(root, *, sessions_dir=None):
         raise
 
 
-def stop_daemon(root):
+def stop_daemon(root, *, expected=None):
     if not pet_dir(root).is_dir():
         return _status({})
     with _lock(root, ".control.lock"):
-        return _stop_daemon(root)
+        return _stop_daemon(root, expected=expected)
 
 
-def _stop_daemon(root):
+def _stop_daemon(root, *, expected=None):
     path = _path(root, "daemon.pid")
     if not path.exists():
         return _status({})
     with _lock(root, ".daemon.lock"):
         record = _read(root)
         status = _status(record)
+        if expected is not None and (record.get("pid"), record.get("birth")) != expected:
+            return status
         if not status["running"] or status["phase"] == "starting":
             _remove_pid(root)
             return _status({})

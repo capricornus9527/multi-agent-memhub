@@ -31,6 +31,7 @@ _MAX_BYTES = 8 * 1024 * 1024
 
 
 _COMMANDS = {"codex": "codex.exe", "antigravity": "agy.exe"}
+CLI_CACHE_PLATFORMS = frozenset(_COMMANDS)
 
 
 def _path_candidates(name):
@@ -72,6 +73,20 @@ def cli_file(candidate):
     return None
 
 
+def _cli_candidates(paths, source, name):
+    override = os.getenv("CODEX_BIN" if source == "codex" else "AGY_BIN")
+    if override and Path(override).is_absolute():
+        yield Path(override)
+    if source == "codex":
+        yield from codex_candidates(paths)
+    else:
+        yield from _path_candidates(name)
+        if local := os.getenv("LOCALAPPDATA"):
+            path = Path(local) / "agy/bin/agy.exe"
+            if path.is_absolute():
+                yield path
+
+
 def executable(paths, source, *, injected=None, refresh=False):
     """只查普通本机文件，绝不执行探针或搜索当前目录。缓存不构成授权。"""
     host = test_host()
@@ -93,7 +108,7 @@ def executable(paths, source, *, injected=None, refresh=False):
     elif saved and not refresh:
         candidates = [Path(saved["path"])]
     else:
-        candidates = codex_candidates(paths) if source == "codex" else _path_candidates(name)
+        candidates = _cli_candidates(paths, source, name)
     for candidate in candidates:
         found = cli_file(candidate) if injected is not None or candidate.name.casefold() == name else None
         if found is None:
@@ -187,12 +202,13 @@ def source_identity(codex, profile, binary, desktop):
 
 class _History:
     def __init__(self, codex, profile, workspace, binary, proc, job, *, desktop=False,
-                 stderr=lambda: (b"", False), cancel_event=None):
+                 stderr=lambda: (b"", False), cancel_event=None, deadline=None):
         self.desktop = desktop
         self.codex, self.profile, self.workspace, self.binary = codex, profile, workspace, binary
         self.proc, self.job, self.serial = proc, job, 0
         self.cancelled = cancel_event or threading.Event()
         self.stderr = stderr
+        self.deadline = deadline
         if codex:
             self._call("initialize", dict(clientInfo=_CLIENT))
             self._send(dict(method="initialized", params={}))
@@ -231,7 +247,7 @@ class _History:
             reason += "，宿主输出了诊断信息"
         return HubError("CLI_ERROR", reason)
 
-    def _call(self, method, params, update=None):
+    def _call(self, method, params, update=None, *, require_object=True):
         self.serial += 1
         expired = threading.Event()
 
@@ -239,7 +255,10 @@ class _History:
             expired.set()
             self.job.terminate()
 
-        timer = threading.Timer(_TIMEOUT, timeout)
+        remaining = _TIMEOUT if self.deadline is None else min(_TIMEOUT, self.deadline - monotonic())
+        if remaining <= 0:
+            raise HubError("TIMEOUT", "历史 CLI 响应超时，请重新核验连接")
+        timer = threading.Timer(remaining, timeout)
         timer.start()
         reason = "历史 CLI 返回的协议帧过多"
         try:
@@ -277,7 +296,7 @@ class _History:
                     if type(code) is int and -32768 <= code <= 32767:
                         reason += f"（JSON-RPC {code}）"
                     break
-                if not isinstance(frame.get("result"), dict):
+                if "result" not in frame or require_object and not isinstance(frame["result"], dict):
                     reason = "历史 CLI 返回了无效的查询结果"
                     break
                 if self.cancelled.is_set() or expired.is_set():
@@ -295,6 +314,11 @@ class _History:
         if expired.is_set():
             raise HubError("TIMEOUT", "历史 CLI 响应超时，请重新核验连接")
         raise self._cli_failure(reason)
+
+    def rate_limits(self):
+        if not self.codex:
+            invalid("额度查询仅支持 Codex")
+        return self._call("account/rateLimits/read", {}, require_object=False)
 
     def recent(self, limit=5):
         if type(limit) is not int or not 1 <= limit <= 5:
@@ -406,7 +430,7 @@ class _History:
 
 @contextmanager
 def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isolated: bool, scratch_root=None,
-                desktop=False, account_models=False, cancel_event=None):
+                desktop=False, account_models=False, cancel_event=None, timeout=None):
     if platform not in ("codex", "antigravity", "agy"):
         invalid("未知的历史来源")
     if type(desktop) is not bool or desktop and platform != "antigravity":
@@ -434,6 +458,7 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
         _unavailable()
     if scratch_root is not None:
         scratch_root = checked_path(scratch_root)
+    deadline = monotonic() + timeout if timeout is not None else None
     with tempfile.TemporaryDirectory(dir=scratch_root, prefix=".history-") as folder, WinJobObject() as job:
         temp = Path(folder)
         (temp / ".git").mkdir()
@@ -474,7 +499,7 @@ def open_source(platform, profile: Path, workspace: Path, *, binary: Path, isola
                 watcher.start()
             try:
                 yield _History(codex, profile, workspace, binary, proc, job, desktop=desktop,
-                               stderr=stderr_snapshot, cancel_event=cancel_event)
+                               stderr=stderr_snapshot, cancel_event=cancel_event, deadline=deadline)
             finally:
                 done.set()
                 if watcher is not None:

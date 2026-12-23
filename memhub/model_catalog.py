@@ -102,6 +102,31 @@ def cockpit():
     return directory
 
 
+def codex_quota(hub, binary):
+    from addons.pet.collectors import _live_windows
+
+    runtime = hub.runtime
+    profile = history_sources.default_profile(runtime, "codex")
+    with history_sources.open_source("codex", profile, runtime.user_root, binary=Path(binary),
+            isolated=runtime.isolated, scratch_root=hub.db.directory, account_models=True, timeout=3) as client:
+        snapshot = client.rate_limits()
+    invalid_balance = dict(reason="余额字段无效或格式异常")
+    if not isinstance(snapshot, dict):
+        return invalid_balance
+    buckets = snapshot.get("rateLimitsByLimitId")
+    limits = buckets.get("codex") if isinstance(buckets, dict) else None
+    if not isinstance(limits, dict):
+        limits = snapshot.get("rateLimits")
+    if not isinstance(limits, dict) or limits.get("limitId") not in (None, "codex"):
+        return invalid_balance
+    if limits.get("rateLimitReachedType"):
+        return dict(limited=True, remaining=None)
+    windows = _live_windows(snapshot)
+    if not windows or any(limits.get(key) is not None and key not in windows for key in ("primary", "secondary")):
+        return invalid_balance
+    return dict(remaining=min(100 - window["used_percent"] for window in windows.values()))
+
+
 def local_health(hub, platform, model):
     """沿用 agy_cli 和 workbuddy_cli 的窗口解析，积分消耗不能当成剩余百分比。"""
     if platform == "dsh":

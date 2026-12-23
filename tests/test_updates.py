@@ -46,6 +46,7 @@ class UpdateTests(WebCase):
         self.assertTrue(report["notify"])
         self.assertFalse(report["published"])
         self.assertEqual(report["release"]["version"], "v1.10.0")
+        self.assertEqual(report["release"]["body"], "跨版改进\n适用源版本：v1.0.0\n兼容风险：需核对本机改动")
         self.assertIn("v1.0.0", report["release"]["source_versions"])
         self.assertTrue(run(self.paths, "auto", at=self.at, opener=self.http)["notify"])
         run(self.paths, "shown", version="v1.10.0", at=self.at)
@@ -62,6 +63,64 @@ class UpdateTests(WebCase):
         self.assertIsNone(offline["published"])
         self.assertIsNotNone(offline["last_success"])
         self.assertEqual(offline["release"]["version"], "v1.10.0")
+
+    def test_current_notes_and_welcome_select_the_installed_version(self):
+        from unittest.mock import patch
+        from memhub.updates import run
+        docs = self.install / "docs"
+        docs.mkdir()
+        notes = docs / "V1-NOTES.md"
+        notes.write_text("# 发布说明\n\n## V1.2.3 更新亮点\n\n- **断点续传**\n\n## V1.2.1\n旧版\n", "utf-8")
+        with patch("memhub.updates.CURRENT", "v1.2.2"):
+            run(self.paths, "check", opener=self.http, at=self.at)
+        with patch("memhub.updates.CURRENT", "v1.2.3"):
+            report = run(self.paths, at=self.at)
+            self.assertEqual(report["welcome"], "v1.2.3")
+            self.assertEqual(report["current_notes"], "## V1.2.3 更新亮点\n\n- **断点续传**")
+            self.assertEqual(report["welcome_notes"], report["current_notes"])
+            self.assertEqual(run(self.paths, "welcome_seen")["welcome_notes"], report["current_notes"])
+            self.assertEqual(run(self.paths, at=self.at)["welcome_notes"], "")
+
+            notes.unlink()
+            body = "# 正式版说明\n\n- 一\n- 二\n"
+            def opener(req, *, timeout):
+                response = BytesIO(json.dumps([dict(tag_name="v1.2.3", draft=False, prerelease=False,
+                                      published_at="2026-12-23T00:00:00Z", body=body)]).encode())
+                response.status = 200
+                return response
+            self.assertEqual(run(self.paths, "check", at=self.at, opener=opener)["current_notes"], body)
+            self.assertEqual(run(self.paths, at=self.at)["current_notes"], body)
+
+    def test_skip_suppresses_one_version_without_blocking_manual_upgrade(self):
+        from memhub.updates import run
+
+        self.start()
+        path = "/api/updates"
+        run(self.paths, "check", at=self.at, opener=self.http)
+        version = self.api(path)["release"]["version"]
+        for body in (dict(action="skip", version=version), dict(action="skip", version="v1.9.9", confirm=True)):
+            self.assertEqual(self.api(path, body, status=400)["code"], "INVALID_ARGUMENT")
+
+        self.api(path, dict(action="defer", version=version, confirm=True))
+        skipped = self.api(path, dict(action="skip", version=version, confirm=True))
+        self.assertTrue(skipped["skipped"])
+        self.assertIsNone(skipped["deferred_until"])
+        later = self.at + timedelta(days=14)
+        saved = run(self.paths, "check", at=later, opener=self.http)
+        self.assertFalse(saved["notify"])
+        self.assertEqual((saved["status"], saved["release"]["version"]), ("available", version))
+
+        def next_release(req, *, timeout):
+            rows = json.loads(self.http(req, timeout=timeout).read())
+            rows[-1]["tag_name"] = "v1.11.0"
+            response = BytesIO(json.dumps(rows).encode())
+            response.status = 200
+            return response
+
+        report = run(self.paths, "check", at=later, opener=next_release)
+        self.assertTrue(report["notify"])
+        self.assertFalse(report["skipped"])
+        self.assertEqual(report["release"]["version"], "v1.11.0")
 
     def test_daily_default_backoff_and_explicit_opt_out(self):
         from memhub.updates import run
@@ -486,6 +545,9 @@ class DownloadTests(WebCase):
             def do_GET(self):
                 case.calls.append(self.path)
                 if self.path == "/asset":
+                    if getattr(case, "serve_asset", None):
+                        case.serve_asset(self)
+                        return
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(case.payload)))
                     self.end_headers()
@@ -563,6 +625,177 @@ class DownloadTests(WebCase):
         self.prepare(bad_member=True)
         with self.assertRaises(HubError):
             self.stage()
+
+    def test_interrupted_response_resumes_from_written_bytes(self):
+        from memhub.updates import stage_update
+        self.prepare()
+        requests, snapshots = [], []
+        split = len(self.payload) // 2
+
+        def serve(handler):
+            requested = handler.headers.get("Range")
+            requests.append((requested, handler.headers.get("If-Range")))
+            start = split if requested else 0
+            handler.send_response(206 if requested else 200)
+            handler.send_header("ETag", '"package-v1"')
+            handler.send_header("Content-Length", str(len(self.payload) - start))
+            if requested:
+                handler.send_header("Content-Range", f"bytes {start}-{len(self.payload)-1}/{len(self.payload)}")
+            handler.end_headers()
+            handler.wfile.write(self.payload[start:] if requested else self.payload[:split])
+
+        self.serve_asset = serve
+        stage_update(self.paths, self.tag, test_origin=self.origin, progress=snapshots.append)
+        self.assertEqual(requests, [(None, None), (f"bytes={split}-", '"package-v1"')])
+        self.assertEqual({item["stage"] for item in snapshots}, {"downloading", "verifying", "extracting"})
+        self.assertEqual(snapshots[-1]["downloaded_bytes"], len(self.payload))
+
+    def test_local_package_stages_without_release_check(self):
+        from memhub.updates import run, stage_local_update
+        self.prepare()
+        (self.paths.user_root / "updates" / "state.json").unlink()
+        source = self.paths.sandbox / "MemoBridge-portable.zip"
+        source.write_bytes(self.payload)
+        staged = stage_local_update(self.paths, str(source))
+        self.assertEqual(staged["version"], self.tag)
+        self.assertEqual(source.read_bytes(), self.payload)
+        self.assertEqual(self.calls, [])
+        pointer = self.install.parents[1] / "active.json"
+        pointer.write_text(json.dumps(dict(active=self.install.name, previous="v1.0.0")), "utf-8")
+        self.assertEqual(run(self.paths)["welcome"], self.install.name)
+        self.assertEqual(run(self.paths, "welcome_seen")["welcomed"], self.install.name)
+        self.assertIsNone(run(self.paths)["welcome"])
+
+    def test_local_package_rejects_wrong_hash_bad_manifest_and_downgrade(self):
+        from memhub.models import HubError
+        from memhub.updates import stage_local_update
+        source = self.paths.sandbox / "MemoBridge-portable.zip"
+        self.prepare()
+        source.write_bytes(self.payload)
+        with self.assertRaises(HubError) as mismatch:
+            stage_local_update(self.paths, str(source), sha256_digest="a" * 64)
+        self.assertEqual(mismatch.exception.code, "UPDATE_CHECKSUM")
+
+        self.prepare(bad_member=True)
+        source.write_bytes(self.payload)
+        with self.assertRaises(HubError) as invalid_file:
+            stage_local_update(self.paths, str(source))
+        self.assertEqual(invalid_file.exception.code, "UPDATE_CHECKSUM")
+
+        self.tag = "v1.0.0"
+        self.prepare()
+        source.write_bytes(self.payload)
+        with self.assertRaises(HubError) as old:
+            stage_local_update(self.paths, str(source))
+        self.assertEqual(old.exception.code, "VERSION_CONFLICT")
+        self.assertFalse(list((self.install.parents[1] / "staging").iterdir()))
+
+    def test_range_falls_back_on_200_or_inconsistent_partial_response(self):
+        from unittest.mock import patch
+        self.prepare()
+        split = len(self.payload) // 2
+        for kind in ("full", "etag", "range", "length", "416"):
+            requests = []
+            def serve(handler):
+                requested = handler.headers.get("Range")
+                requests.append(requested)
+                partial = bool(requested) and kind not in ("full", "416")
+                status = 206 if partial else (416 if requested and kind == "416" else 200)
+                handler.send_response(status)
+                handler.send_header("ETag", '"changed"' if requested and kind == "etag" else '"original"')
+                start = split if partial else 0
+                handler.send_header("Content-Length", str(len(self.payload) - start + (partial and kind == "length")))
+                if partial:
+                    header_start = start + (kind == "range")
+                    handler.send_header("Content-Range", f"bytes {header_start}-{len(self.payload)-1}/{len(self.payload)}")
+                handler.end_headers()
+                handler.wfile.write(self.payload[:split] if len(requests) == 1 else self.payload[start:])
+
+            self.serve_asset = serve
+            with self.subTest(kind=kind), patch("memhub.updates.sleep"):
+                self.assertEqual(self.stage()["version"], self.tag)
+                self.assertEqual(requests, [None, f"bytes={split}-"] + ([] if kind == "full" else [None]))
+
+    def test_total_deadline_interrupts_dripping_response_headers(self):
+        from threading import Event
+        from time import monotonic, sleep
+        from unittest.mock import patch
+        from memhub.models import HubError
+
+        self.prepare()
+        disconnected = Event()
+
+        def drip(handler):
+            try:
+                handler.wfile.write(b"HTTP/1.1 200 OK\r\nX-Drip: ")
+                for _ in range(30):
+                    handler.wfile.write(b"a")
+                    sleep(0.04)
+                handler.wfile.write(b"\r\nContent-Length: 1\r\n\r\nx")
+            except OSError:
+                disconnected.set()
+
+        self.serve_asset = drip
+        with patch("memhub.updates._DOWNLOAD_LIMIT", 0.35):
+            started = monotonic()
+            with self.assertRaises(HubError) as failure:
+                self.stage()
+            elapsed = monotonic() - started
+        self.assertEqual(failure.exception.code, "UPDATE_TIMEOUT")
+        self.assertLess(elapsed, 0.9)
+        self.assertTrue(disconnected.wait(0.4))
+
+    def test_slow_active_transfer_and_timeout_receipt_across_requests(self):
+        from email.message import Message
+        from unittest.mock import Mock, patch
+        from memhub.models import HubError
+        from memhub.updates import stage_update
+        self.prepare()
+        self.seconds = 0
+        split = len(self.payload) // 2
+        attempts = []
+        case = self
+
+        class SlowResponse(BytesIO):
+            def read1(self, count):
+                case.seconds += 20
+                if self.fail and self.tell() == split:
+                    raise TimeoutError
+                return super().read(min(count, max(1, split // 8), split - self.tell()) if self.fail else count)
+
+        def open_response(req, timeout):
+            attempts.append(req.get_header("Range"))
+            self.assertEqual(timeout, 30)
+            response = SlowResponse(self.payload)
+            response.status = 200
+            response.headers = Message()
+            response.headers["ETag"] = '"fixed"'
+            response.fail = len(attempts) == 1
+            if len(attempts) == 2:
+                raise TimeoutError
+            if len(attempts) == 3:
+                response = SlowResponse(self.payload[split:])
+                response.fail, response.status = False, 206
+                response.headers = Message()
+                response.headers["ETag"] = '"fixed"'
+                response.headers["Content-Range"] = f"bytes {split}-{len(self.payload)-1}/{len(self.payload)}"
+            response.headers["Content-Length"] = str(len(response.getvalue()))
+            return response
+
+        with patch("memhub.updates.request.build_opener", return_value=Mock(open=open_response)), \
+                patch("memhub.updates._ATTEMPTS", 2), patch("memhub.updates.sleep"), \
+                patch("memhub.updates.monotonic", side_effect=lambda: self.seconds):
+            with self.assertRaises(HubError) as timeout:
+                self.stage()
+            self.assertEqual(timeout.exception.code, "UPDATE_TIMEOUT")
+            self.assertIn("MB", timeout.exception.message)
+            self.assertIn("KB/s", timeout.exception.message)
+            self.assertGreater(self.seconds, 120)
+            snapshots = []
+            self.assertEqual(stage_update(self.paths, self.tag, test_origin=self.origin,
+                                          progress=snapshots.append)["version"], self.tag)
+            self.assertEqual(attempts, [None, f"bytes={split}-", f"bytes={split}-"])
+            self.assertEqual(snapshots[0]["downloaded_bytes"], split)
 
     def test_reject_external_redirect_zip_escape_bomb_and_incompatible_schema(self):
         from memhub.models import HubError

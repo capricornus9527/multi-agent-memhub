@@ -11,6 +11,7 @@ from .archive import TombstoneFilter, _hash, _time
 from .config import data_path
 from .coordination import read_state, save_state
 from .db import file_lock
+from .local_state import unique_keys
 from .models import HubError, compact, diagnostic_error, invalid, normalize_runtime_errors, now
 from .search import _tokens
 
@@ -20,6 +21,11 @@ _NOISE = re.compile(
     r"(?ms)^```(?:log|console|stdout|stderr)\b.*?^```|"
     r"^(?:\[tool\]|<tool_result>|Command: |Exit code: |Wall time: |"
     r'\{"(?:jsonrpc|tool_call_id|receipt_id)":)[^\n]*')
+
+
+_JSON_FENCE = re.compile(r"^[ \t]*```(?:json)?[ \t]*\r?\n(.*?)^[ \t]*```[ \t]*\r?$",
+                         re.IGNORECASE | re.MULTILINE | re.DOTALL)
+_JSON_BOUNDARY = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]]', re.DOTALL)
 
 
 def _clean(turns):
@@ -34,12 +40,54 @@ def _clean(turns):
             yield dict(role=row["role"], text=text, event_time=row["created_at"])
 
 
+def _decode_response(text, container=dict):
+    if isinstance(text, str):
+        fences = [m.group(1) for m in _JSON_FENCE.finditer(text)]
+        for source in (*fences, text):
+            stack = []
+            for match in _JSON_BOUNDARY.finditer(source):
+                token = match.group()
+                if token in ("{", "["):
+                    if not stack:
+                        start = match.start()
+                    stack.append("}" if token == "{" else "]")
+                elif token in ("}", "]") and stack:
+                    if token != stack.pop():
+                        stack.clear()
+                    elif not stack:
+                        try:
+                            value = json.loads(source[start:match.end()], object_pairs_hook=unique_keys)
+                            compact(value).encode("utf-8")
+                        except (ValueError, RecursionError):
+                            continue
+                        if isinstance(value, container):
+                            return value
+    raise HubError("CLI_ERROR", "回顾执行器返回无效 JSON")
+
+
+def _stamp(value, fallback):
+    if isinstance(value, str):
+        value = value.strip()
+        if value.endswith("z"):
+            value = value[:-1] + "Z"
+    if type(value) in (str, int, float) and value:
+        try:
+            return _time(value)
+        except HubError:
+            pass
+    return fallback
+
+
 def _extract(response, turns):
+    if isinstance(response, str):
+        response = _decode_response(response)
     if not isinstance(response, dict):
         invalid("回顾执行器须返回对象")
     end = max(t["event_time"] for t in turns)
-    raw = {"event_time": min(_time(response.get("event_time") or end), end)}
+    raw = {"event_time": min(_stamp(response.get("event_time"), end), end)}
     words = response.get("keywords", [])
+    if isinstance(words, str):
+        words = re.split(r"[,，、]", words)
     if not isinstance(words, list):
         invalid("关键词格式错误")
     cleaned = []
@@ -56,27 +104,38 @@ def _extract(response, turns):
     for kind in (*KINDS, "dormant_candidates"):
         values = response.get(kind, [])
         raw[kind] = []
-        if not user_times and kind != "ai_suggestion":
+        if values is None or not user_times and kind != "ai_suggestion":
             continue
         for obj in values if isinstance(values, list) else [values]:
             obj = {"text": obj} if isinstance(obj, str) else obj
             if (not isinstance(obj, dict) or not isinstance(obj.get("text"), str)
-                    or any(not isinstance(obj.get(key, ""), str)
+                    or any(obj.get(key) is not None and not isinstance(obj[key], str)
                            for key in ("action", "condition", "slot", "target_scope"))):
                 invalid("回顾条目字段无效")
             text = obj["text"].strip()
             if not text:
                 continue
-            stamp = min(_time(obj.get("event_time") or raw["event_time"]), max(user_times or [end]))
+            stamp = min(_stamp(obj.get("event_time"), raw["event_time"]), max(user_times or [end]))
             item = dict(text=text, slot=obj.get("slot") or _hash(text), event_time=stamp,
-                        action=obj.get("action", "merge"))
+                        action=(obj.get("action") or "merge").strip().lower())
             if kind == "dormant_candidates":
-                tags = obj.get("tags", raw["keywords"])
+                tags = obj.get("tags")
+                if tags is None:
+                    tags = raw["keywords"]
+                if isinstance(tags, str):
+                    tags = [tags]
                 if not isinstance(tags, list) or not all(isinstance(t, str) and t.strip() for t in tags):
                     invalid("触发标签格式错误")
-                item.update(tags=tags, condition=obj.get("condition", ""), target_scope=obj.get("target_scope"))
+                item.update(tags=tags, condition=obj.get("condition") or "", target_scope=obj.get("target_scope"))
             raw[kind].append(item)
     return raw
+
+
+def _chapter_failure(exc):
+    return (not getattr(exc, "runtime_state", None)
+            and (isinstance(exc, TimeoutError)
+                 or isinstance(exc, HubError)
+                 and exc.code in ("CLI_ERROR", "INVALID_ARGUMENT", "TIMEOUT", "INPUT_TOO_LARGE")))
 
 
 def _index_keywords(db, chapter, title, turns, words):
@@ -109,13 +168,15 @@ class Dreaming:
             WHERE target_key IN (c.cid,c.content_hash) OR fingerprint=c.content_hash)""", args
 
     def progress(self):
-        return normalize_runtime_errors(read_state(self.path) or dict(paused=False))
+        state = read_state(self.path) or {}
+        return normalize_runtime_errors({"paused": False, "failed": 0, "last_failure": None} | state)
 
     def _state(self, **updates):
         from .steward import _group_path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with file_lock(self.path.with_suffix(".lock")):
-            data = read_state(self.path) or dict(paused=False, cursor=None)
+            data = self.progress()
+            data.setdefault("cursor", None)
             data.update(updates)
             model_revision = (read_state(_group_path(self.hub)) or {}).get("model_revision")
             if data.get("error_revision") != model_revision or not data.get("current_error"):
@@ -134,15 +195,27 @@ class Dreaming:
     def resume(self):
         return self._state(paused=False)
 
-    def _queue(self):
+    def retry_failed(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.path.with_name("dreaming.lock")):
+            state = self.progress()
+            return self._queue(retry_failed=True)[1] if state.get("failed_sessions") else state
+
+    def _queue(self, *, retry_failed=False):
         where, args = self._eligible()
         with self.archive._read() as db:
             rows = db.execute(f"""SELECT c.*,d.revision FROM conversations c
                 LEFT JOIN dream_progress d USING(cid) WHERE {where}
                 ORDER BY c.updated_at DESC,c.cid""", args).fetchall()
-        pending = [r for r in rows if r["revision"] != r["content_hash"]]
-        return pending, self._state(covered=len(rows)-len(pending), pending=len(pending),
-                                    cursor=pending[0]["cid"] if pending else None)
+        failed = {} if retry_failed else self.progress().get("failed_sessions", {})
+        uncovered = [r for r in rows if r["revision"] != r["content_hash"]]
+        skipped = {r["cid"]: failed[r["cid"]] for r in uncovered
+                   if failed.get(r["cid"], {}).get("revision") == r["content_hash"]}
+        pending = [r for r in uncovered if r["cid"] not in skipped]
+        return pending, self._state(covered=len(rows)-len(uncovered), pending=len(pending),
+                                    failed_sessions=skipped, failed=len(skipped),
+                                    cursor=pending[0]["cid"] if pending else None,
+                                    **(dict(error=None, current_error=None) if retry_failed else {}))
 
     def backfill(self, limit=3, *, idle=lambda: True):
         """每个空闲节拍至多处理 limit 个会话。游标以已提交指纹重新校准。"""
@@ -155,6 +228,12 @@ class Dreaming:
             revision = saved.get("model_revision")
             stage = "queue"
             state, completed = None, set()
+
+            def describe(exc, stage):
+                level = getattr(exc, "model_level", "L2")
+                error = dict(diagnostic_error(exc), platform=routes[level]["platform"], level=level, stage=stage)
+                return normalize_runtime_errors(dict(current_error=error))["current_error"]
+
             try:
                 with self.archive._write() as db:
                     db.execute("""CREATE TABLE IF NOT EXISTS dream_progress(
@@ -163,8 +242,9 @@ class Dreaming:
                         cid TEXT REFERENCES conversations ON DELETE CASCADE, seq INTEGER,
                         content_hash TEXT, fingerprints TEXT, raw_extract TEXT, PRIMARY KEY(cid,seq))""")
                 pending, state = self._queue()
-                if not pending and not state["paused"]:
-                    return self._state(last_success=now())
+                failed = state["failed_sessions"]
+                if not pending and not state["paused"] and not state["failed"]:
+                    return self._state(error=None, current_error=None, last_success=now())
                 for row in pending[:limit]:
                     if (read_state(self.path) or {}).get("paused") or not idle():
                         break
@@ -175,23 +255,30 @@ class Dreaming:
                         stage = "integrate"
                         if self._stage_two(row):
                             completed.add(row["cid"])
-                            self._state(error=None, current_error=None, last_success=now())
-                    except HubError as exc:
-                        if (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
+                            self._state(last_success=now(), **({} if failed else dict(error=None, current_error=None)))
+                    except (HubError, TimeoutError) as exc:
+                        if isinstance(exc, HubError) and (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
                                 or getattr(exc, "runtime_state", None) in ("paused_quota", "cooldown")):
                             break
-                        raise
+                        if stage != "extract" or getattr(exc, "chapter", None) is None or not _chapter_failure(exc):
+                            raise
+                        error = describe(exc, getattr(exc, "dream_stage", stage))
+                        cid = row["cid"]
+                        summary = dict(error, cid=cid, chapter=getattr(exc, "chapter", None), at=now())
+                        failed[cid] = dict(summary, revision=row["content_hash"])
+                        self._state(failed_sessions=failed, failed=len(failed), last_failure=summary,
+                                    error=error["message"], current_error=error, last_error=error,
+                                    error_revision=revision)
                 stage = "queue"
                 return self._queue()[1]
             except Exception as exc:
-                level = getattr(exc, "model_level", "L2")
-                error = dict(diagnostic_error(exc), platform=routes[level]["platform"], level=level,
-                             stage="review" if level == "L3" else stage)
+                error = describe(exc, getattr(exc, "dream_stage", stage))
                 progress = {}
                 if state is not None:
-                    progress.update(pending=state["pending"] - len(completed),
+                    remaining = [r for r in pending if r["cid"] not in completed | failed.keys()]
+                    progress.update(pending=len(remaining),
                                     covered=state["covered"] + len(completed),
-                                    cursor=next((r["cid"] for r in pending if r["cid"] not in completed), None))
+                                    cursor=remaining[0]["cid"] if remaining else None)
                 self._state(error=error["message"], current_error=error, last_error=error,
                             error_revision=revision, **progress)
                 raise
@@ -240,13 +327,18 @@ class Dreaming:
                     slots = dict.fromkeys((v["slot"], v["title"]) for v in candidates
                                           if not suppressed.blocks_memory(*v))
                     known_slots = [dict(slot=slot, title=title) for slot, title in slots]
-                response = self.executor(dict(cid=cid, chapter=seq, turns=delta, stage=1, known_slots=known_slots,
+                payload = dict(cid=cid, content_hash=row["content_hash"], chapter=seq, turns=delta, stage=1,
+                    known_slots=known_slots,
                     target_scopes=sorted(dst for src, dst in self.shared_routes if row["scope"] == src),
                     fields=[*KINDS, "keywords", "event_time", "dormant_candidates"],
                     instruction="只认用户确认的事实和决定，区分建议与设想。给出3–6个同义概念词和原始时间。"
                                 "与 known_slots 中已有标题对应的条目优先复用其 slot。"
-                                "休眠候选仅限前提变化或可复用经验，跨项目只给脱敏经验和许可的 target_scope。"))
-                extracts.append(_extract(response, delta))
+                                "休眠候选仅限前提变化或可复用经验，跨项目只给脱敏经验和许可的 target_scope。")
+                try:
+                    extracts.append(_extract(self.executor(payload), delta))
+                except (HubError, TimeoutError) as exc:
+                    exc.chapter = seq
+                    raise
             words = list(dict.fromkeys(w for x in reversed(extracts) for w in x["keywords"]))[:6]
             with self.archive._write() as db:
                 if not self._valid(db, row):

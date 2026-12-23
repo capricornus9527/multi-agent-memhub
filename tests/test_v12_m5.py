@@ -544,7 +544,7 @@ class V12UpdatesTests(WebCase):
           api = async (path, body) => {
             if (body && body.action === 'welcome_seen') {
               result.pages.push(state.page);
-              return {welcomed:'v1.2.0'};
+              return {welcomed:'v1.2.0', welcome_notes:'## 本版亮点\\n- **断点续传**'};
             }
             return {cockpit:true, welcome:'v1.2.0', current:'v1.2.0'};
           };
@@ -555,11 +555,15 @@ class V12UpdatesTests(WebCase):
             navigate('projects');
             await Promise.resolve();
             result.after = nodeText($('upgradeWelcome'));
+            $('upgradeWelcome').children.find(node => nodeText(node) === '查看更新亮点').onclick();
+            result.notes = $('upgradeWelcome').children.find(node => node.id === 'upgradeWelcomeNotes').children
+              .map(node => [node.tag, nodeText(node)]);
           })();
         """)
         self.assertEqual(result["before"], "")
         self.assertEqual(result["pages"], ["projects"])
         self.assertIn("v1.2.0", result["after"])
+        self.assertEqual(result["notes"], [["h4", "本版亮点"], ["ul", "断点续传"]])
 
     def test_one_automatic_reminder_after_week_and_new_version(self):
         path = self.root / "updates" / "state.json"
@@ -601,25 +605,97 @@ class V12UpdatesTests(WebCase):
     def test_update_dialog_one_click_and_welcome(self):
         result = cockpit_script("""
           const result = {calls:[]};
-          window.setInterval = () => 1;
-          window.clearInterval = () => {};
+          let poll, progress, complete;
+          window.setInterval = callback => { poll = callback; return 1; };
+          window.clearInterval = () => { result.stopped = true; };
           api = async (path, body) => {
-            result.calls.push(body.action);
-            return {restarting:true};
+            if (!body) return progress;
+            result.calls.push([path, body]);
+            return new Promise(resolve => { complete = resolve; });
           };
-          const release = {version:'v1.3.0', summary:'<img onerror=evil()>', package_sha256:'a', manifest_sha256:'b'};
-          renderUpgradeWelcome('v1.2.0');
-          openUpdateDialog({release, desktop_host:true, mode:'desktop', status:'available'});
+          const release = {version:'v1.3.0', package_sha256:'a', manifest_sha256:'b',
+            body:['# 版本', '## 新增', '### 下载', '- **断点续传**', '3. 校验 `ZIP`', '',
+              '<img onerror=evil()>', '', '末尾说明'].join('\\n')};
+          openUpdateDialog({release, current:'v1.2.2', desktop_host:true, mode:'desktop', status:'available'});
           (async () => {
-            await $('updateNow').onclick();
+            const pending = $('updateNow').onclick();
+            progress = {stage:'downloading', percent:25, downloaded_bytes:1048576, total_bytes:4194304, speed_bps:524288};
+            await poll();
+            result.transfer = [$('updateProgressBar').value, $('updateMetrics').textContent, $('updateCancel').disabled];
+            progress = Object.assign({}, progress, {stage:'verifying', percent:100, downloaded_bytes:4194304, speed_bps:0});
+            await poll();
+            result.verify = $('updatePhase').textContent;
+            complete({restarting:true});
+            await pending;
             result.open = $('updateDialog').open;
-            result.welcome = nodeText($('upgradeWelcome'));
-            result.status = $('updateProgress').textContent;
+            result.status = $('updatePhase').textContent;
             result.summary = nodeText($('updateHighlights'));
+            result.tags = $('updateHighlights').children.map(node => node.tag);
+            result.inline = ['strong', 'code', 'img'].map(tag => {
+              const node = $('updateHighlights').querySelector(tag);
+              return node ? nodeText(node) : null;
+            });
+            result.version = [$('updateTargetVersion').textContent, $('updateCurrentVersion').textContent];
+            progress = Object.assign({}, progress, {stage:'failed', error_detail:'桌面更新器未能启动，请重试。'});
+            await poll();
+            result.handoff = [$('updateFailure').textContent, $('updateNow').disabled];
           })();
         """)
-        self.assertEqual(result["calls"], ["install"])
+        self.assertEqual(result["calls"], [["/api/updates", dict(action="install", confirm=True, version="v1.3.0")]])
         self.assertTrue(result["open"])
-        self.assertIn("v1.2.0", result["welcome"])
+        self.assertEqual(result["version"], ["v1.3.0", "当前版本 v1.2.2，新版本已可用。"])
+        self.assertEqual(result["transfer"], [25, "25% · 已下载 1.00 MB / 4.00 MB · 512.0 KB/s", True])
+        self.assertIn("校验", result["verify"])
         self.assertIn("安全重启", result["status"])
         self.assertIn("<img onerror=evil()>", result["summary"])
+        self.assertTrue(result["summary"].endswith("末尾说明"))
+        self.assertEqual(result["tags"], ["h3", "h4", "h5", "ul", "ol", "p", "p"])
+        self.assertEqual(result["inline"], ["断点续传", "ZIP", None])
+        self.assertTrue(result["stopped"])
+        self.assertEqual(result["handoff"], ["桌面更新器未能启动，请重试。", False])
+
+    def test_update_failure_offers_browser_download_and_offline_upgrade(self):
+        result = cockpit_script("""
+          const result = {calls:[]};
+          window.setInterval = () => 1;
+          window.clearInterval = () => {};
+          const zip = 'https://example.test/MemoBridge-portable.zip';
+          const data = {desktop_host:true, mode:'desktop', status:'available', current:'v1.2.2',
+            release:{version:'v1.2.3', package_sha256:'a', manifest_sha256:'b', asset_url:zip}};
+          api = async (path, body) => {
+            result.calls.push([path, body]);
+            if (body.action === 'install') throw new Error('更新包校验失败，请重新下载。');
+            if (body.action === 'install_local') throw new Error('本地路径不可用。');
+            return Object.assign({}, data, {skipped:true});
+          };
+          copyText = async text => { result.url = text; return true; };
+          (async () => {
+            openUpdateDialog(data);
+            await $('updateNow').onclick();
+            result.failed = [$('updateFailure').textContent, $('updateFallback').hidden, $('updateNow').disabled];
+            await $('updateBrowserDownload').onclick();
+            $('updateChooseLocal').onclick();
+            result.form = [$('updateLocalForm').hidden, $('updateDownloadStatus').textContent];
+            $('updateLocalPath').value = '  C:/Downloads/MemoBridge-portable.zip  ';
+            $('updateLocalSha').value = 'c'.repeat(64);
+            await $('updateLocalForm').onsubmit({preventDefault() {}});
+            await $('updateLater').onclick();
+            result.skipped = [$('updateDialog').open, $('updateStatus').textContent];
+            renderUpdates(Object.assign({}, data, {release:null, status:'current'}));
+            $('installLocalUpdate').onclick();
+            result.offline = [$('installLocalUpdate').hidden, $('updateDialogTitle').textContent,
+              $('updateLocalForm').hidden, $('updateLocalPath').value];
+          })();
+        """)
+        self.assertEqual(result["failed"], ["更新包校验失败，请重新下载。", False, False])
+        self.assertEqual(result["url"], "https://example.test/MemoBridge-portable.zip")
+        self.assertEqual(result["form"], [False, "已复制下载地址，请在浏览器打开。"])
+        self.assertEqual(result["calls"], [
+            ["/api/updates", dict(action="install", version="v1.2.3", confirm=True)],
+            ["/api/updates", dict(action="install_local", path="C:/Downloads/MemoBridge-portable.zip",
+                                  sha256="c" * 64, confirm=True)],
+            ["/api/updates", dict(action="skip", version="v1.2.3", confirm=True)],
+        ])
+        self.assertFalse(result["skipped"][0])
+        self.assertIn("已跳过 v1.2.3", result["skipped"][1])
+        self.assertEqual(result["offline"], [False, "本地包升级", False, ""])

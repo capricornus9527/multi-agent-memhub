@@ -1,18 +1,24 @@
 """正式版检查、只读 Git 预检、桌面更新暂存与闲置版本回收。"""
+from concurrent.futures import Future, wait
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 import ctypes
-from functools import cache
+from ctypes import wintypes
+from functools import cache, partial
 from hashlib import file_digest, sha256
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import socket
 import stat
 import subprocess
-from time import monotonic
-from urllib.error import HTTPError
+from threading import Lock, Thread, Timer
+from time import monotonic, sleep
+from typing import NamedTuple
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 from urllib import request
@@ -75,7 +81,7 @@ def _release(row):
         if isinstance(value, str) and re.fullmatch("sha256:[0-9a-f]{64}", value):
             return value[7:]
     commit = heading("候选提交", "")
-    return dict(version=tag, summary=summary[:280], source_versions=heading("适用源版本", "请核对发布说明"),
+    return dict(version=tag, body=text, summary=summary[:280], source_versions=heading("适用源版本", "请核对发布说明"),
                 commit=commit if re.fullmatch("[0-9a-f]{40}", commit) else None,
                 risk=heading("兼容风险", "跨主版本需单独迁移" if _version(tag)[0] > _version(CURRENT)[0]
                              else "升级前检查本机改动与数据兼容性"),
@@ -85,7 +91,7 @@ def _release(row):
 def _latest(open_http):
     # GitHub List releases。只请求固定仓库的公开元数据，分页地址不取自远端文本。
     best = None
-    published = False
+    current = None
     for page in range(1, 11):
         req = request.Request(f"{_API}?per_page=100&page={page}", headers={
             "Accept": "application/vnd.github+json", "User-Agent": "MemoBridge",
@@ -102,11 +108,11 @@ def _latest(open_http):
         for row in rows:
             release = _release(row)
             if release and release["version"] == CURRENT and CHANNEL == "stable":
-                published = True
+                current = release
             if release and _newer(release["version"]) and (not best or _version(release["version"]) > _version(best["version"])):
                 best = release
         if len(rows) < 100:
-            return best, published
+            return best, current
     raise ValueError  # 无法穷尽时不声称已核实最新版本。
 
 
@@ -137,14 +143,17 @@ def _read(path):
         raise HubError("INVALID_STATE", "更新设置损坏，已保留原文件") from exc
 
 
-def _report(state, at):
+def _report(state, at, previous=None):
     status = state.get("status", "unknown") if _same_build(state) and not state.get("checking") else "unknown"
     release = state.get("release") if _same_build(state) else None
     if release and _newer(release["version"]):
-        release = dict(release, url=_PAGE + release["version"])
+        tag = release["version"]
+        release = dict(release, url=_PAGE + tag, release_url=_PAGE + tag,
+                       asset_url=_DOWNLOAD + tag + "/" + _PACKAGE, body=release.get("body", ""))
     else:
         release = None
     deferred = bool(release and state.get("deferred") == release["version"])
+    skipped = bool(release and state.get("skipped") == release["version"])
     count = state.get("defer_count", 1 if state.get("deferred_until") else 0) if deferred else 0
     until = state.get("deferred_until") if deferred else None
     if not until or at >= datetime.fromisoformat(until):
@@ -155,15 +164,50 @@ def _report(state, at):
                 mcp=state.get("mcp") is True, enabled=state["enabled"], release=release,
                 status=status,
                 last_attempt=state.get("last_attempt"), last_success=state.get("last_success"),
-                notify=bool(release and count < 2 and until is None
+                notify=bool(release and not skipped and count < 2 and until is None
                             and release["version"] not in state.get("announced", [])),
-                deferred_until=until, defer_count=count, cockpit=_version(CURRENT) >= (1, 2, 0),
-                welcome=_welcome(state), last_seen_version=state.get("last_seen_version"))
+                deferred_until=until, defer_count=count, skipped=skipped, cockpit=_version(CURRENT) >= (1, 2, 0),
+                welcome=_welcome(state, previous), last_seen_version=state.get("last_seen_version"))
 
 
-def _welcome(state):
-    previous = _version(state.get("last_seen_version", state.get("current")))
+def _welcome(state, previous=None):
+    previous = _version(state.get("last_seen_version", state.get("current", previous)))
     return CURRENT if previous and previous < _version(CURRENT) and _version(CURRENT) >= (1, 2, 0) else None
+
+
+def _previous_version(base, install):
+    if base is None or install.name != CURRENT:
+        return None
+    try:
+        path = data_path(base, "active.json")
+        with path.open("rb") as source:
+            raw = source.read(4097)
+        pointer = json.loads(raw, object_pairs_hook=unique_keys) if len(raw) <= 4096 else {}
+        if isinstance(pointer, dict) and pointer.get("active") == CURRENT:
+            return pointer.get("previous")
+    except (HubError, OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _current_notes(paths, state):
+    try:
+        path = data_path(paths.install_root, "docs", "V1-NOTES.md")
+        with path.open(encoding="utf-8") as source:
+            text = source.read(256 * 1024 + 1)
+        if len(text) <= 256 * 1024:
+            heading = re.search(r"^##? .*?\b" + re.escape(CURRENT) + r"(?![\w.]).*$", text, re.I | re.M)
+            if heading:
+                if heading[0].startswith("# "):
+                    return text
+                following = text[heading.end():]
+                return heading[0] + re.split(r"(?m)^#{1,2} ", following, maxsplit=1)[0].rstrip()
+    except (HubError, OSError, UnicodeError):
+        pass
+    for release in (state.get("current_release"), state.get("release")):
+        if isinstance(release, dict) and release.get("version") == CURRENT and isinstance(release.get("body"), str):
+            return release["body"]
+    return ""
 
 
 def _program_name(name):
@@ -361,10 +405,14 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
     at = (at or datetime.now(UTC)).astimezone(UTC)
     path = data_path(paths.user_root, "updates", "state.json")
     state = _read(path)
-    mode = ("desktop" if desktop_root(paths.install_root) else
+    base = desktop_root(paths.install_root)
+    prior_version = _previous_version(base, paths.install_root)
+    mode = ("desktop" if base else
             "git" if (paths.install_root / ".git").is_dir() else "archive")
     def report():
-        return dict(_report(state, at), mode=mode)
+        result = _report(state, at, prior_version)
+        notes = _current_notes(paths, state)
+        return dict(result, mode=mode, current_notes=notes, welcome_notes=notes if result["welcome"] else "")
     if action == "preflight":
         return _preflight(paths, version, target, state)
     automatic = action in ("auto", "mcp_auto")
@@ -372,9 +420,9 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
     if action == "status" or automatic and state.get(key) is not True:
         return report()
     if action not in ("enable", "disable", "mcp_enable", "mcp_disable", "mcp_auto",
-                      "shown", "defer", "welcome_seen", "check", "auto"):
+                      "shown", "defer", "skip", "welcome_seen", "check", "auto"):
         invalid("未知版本检查动作")
-    if action in ("enable", "mcp_enable", "defer") and confirm is not True:
+    if action in ("enable", "mcp_enable", "defer", "skip") and confirm is not True:
         invalid("启用或暂缓检查须明确确认")
     path.parent.mkdir(parents=True, exist_ok=True)
     if automatic or action == "check":
@@ -398,9 +446,11 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
             try:
                 if isolated and opener is None:
                     raise OSError
-                release, published = _latest(opener if isolated else request.build_opener(_NoRedirect()).open)
-                result.update(release=release, published=published, status="available" if release else "current",
+                release, current = _latest(opener if isolated else request.build_opener(_NoRedirect()).open)
+                result.update(release=release, published=current is not None, status="available" if release else "current",
                               failures=0, last_success=at.isoformat())
+                if current:
+                    result["current_release"] = dict(version=CURRENT, body=current["body"])
             except (OSError, HTTPException, ValueError, TypeError, AttributeError, RecursionError):
                 result.update(failures=min(6, failures + 1) if type(failures) is int else 1)
             with file_lock(path.with_suffix(".lock")):
@@ -408,8 +458,12 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                 if state.get("checking") == token:
                     state.pop("checking")
                     state.pop("requester", None)
-                    if _version(state.get("current")):
-                        state.setdefault("last_seen_version", state["current"])
+                    seen = state.get("current") if _version(state.get("current")) else prior_version
+                    if _version(seen):
+                        state.setdefault("last_seen_version", seen)
+                    cached = state.get("release") or {}
+                    if cached.get("version") == CURRENT and isinstance(cached.get("body"), str):
+                        result.setdefault("current_release", dict(version=CURRENT, body=cached["body"]))
                     state.update(result)
                     save_state(path, state)
                 return report()
@@ -436,12 +490,20 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                              announced=[v for v in state.get("announced", []) if v != version])
             elif not current["deferred_until"]:
                 state.update(defer_count=2, deferred_until=None)
+        elif action == "skip":
+            release = report()["release"]
+            if not release or version != release["version"]:
+                invalid("仅能跳过当前发现的新版")
+            state["skipped"] = version
+            if state.get("deferred") == version:
+                for field in ("deferred", "defer_count", "deferred_until"):
+                    state.pop(field, None)
         elif action == "welcome_seen":
-            claimed = _welcome(state)
+            claimed = _welcome(state, prior_version)
             if state.get("last_seen_version") != CURRENT:
                 state["last_seen_version"] = CURRENT
                 save_state(path, state)
-            return dict(report(), welcomed=claimed)
+            return dict(report(), welcomed=claimed, welcome_notes=_current_notes(paths, state) if claimed else "")
         save_state(path, state)
         return dict(report(), claimed=True) if action == "shown" else report()
 
@@ -454,49 +516,309 @@ _ENTRIES = {"MemoBridge.exe", "MemoBridgeMcp.exe", "MemoBridgeUpdater.exe", "act
 _REQUIRED = {"MemoBridgeWindow.exe", "runtime/python.exe", "hub.py"}
 _MAX_DOWNLOAD = 256 * 1024**2
 _MAX_EXPANDED = 768 * 1024**2
+_BLOCK = 256 * 1024
+_READ_TIMEOUT = 30
+_DOWNLOAD_LIMIT = 1800
+_ATTEMPTS = 5
 
 
-def _download(url, destination, expected, loopback, progress):
-    """手动处理每一跳，拒绝将校验交给已完成重定向的响应对象。"""
-    handlers = [_NoRedirect()]
-    if loopback:
-        handlers.append(request.ProxyHandler({}))
-    http = request.build_opener(*handlers)
-    deadline = monotonic() + 120
+class _TransferError(HubError):
+    def __init__(self, code, message, *, retry=False):
+        super().__init__(code, message)
+        self.retry = retry
+
+
+def progress_state():
+    return dict(downloaded_bytes=0, total_bytes=None, percent=None, speed_bps=0,
+                stage=None, error_detail=None, asset_url=None, release_url=None)
+
+
+class _DownloadDeadline:
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.expired = False
+        self.closed = False
+        self.socket = None
+        self.lock = Lock()
+        self.timer = Timer(max(0, deadline - monotonic()), self._expire)
+        self.timer.daemon = True
+
+    def __enter__(self):
+        self.timer.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.timer.cancel()
+        with self.lock:
+            self.closed = True
+            if self.socket is not None:
+                self.socket.close()
+                self.socket = None
+
+    def _expire(self):
+        with self.lock:
+            if not self.closed:
+                self.expired = True
+                if self.socket is not None:
+                    with suppress(OSError):
+                        self.socket.shutdown(socket.SHUT_RDWR)
+
+    def remaining(self):
+        remaining = self.deadline - monotonic()
+        if self.expired or remaining <= 0:
+            raise TimeoutError
+        return remaining
+
+    def connection(self, factory, *args, **kwargs):
+        conn = factory(*args, **kwargs)
+        connect = conn._create_connection
+
+        def track(*args, **kwargs):
+            sock = connect(*args, **kwargs)
+            try:
+                with self.lock:
+                    self.remaining()
+                    if self.closed:
+                        raise TimeoutError
+                    # TLS 会接管原句柄，HTTP 响应也可能通过 makefile 持有连接。
+                    # 复制句柄后，shutdown 仍作用于同一底层连接。
+                    if self.socket is not None:
+                        self.socket.close()
+                    self.socket = sock.dup()
+                return sock
+            except BaseException:
+                sock.close()
+                raise
+
+        conn._create_connection = track
+        return conn
+
+    def open(self, http, req):
+        timeout = min(_READ_TIMEOUT, self.remaining())
+        reply = Future()
+
+        def read_headers():
+            try:
+                response = http.open(req, timeout=timeout)
+            except Exception as exc:
+                reply.set_exception(exc)
+            else:
+                reply.set_result(response)
+
+        def discard(completed):
+            try:
+                completed.result().close()
+            except HTTPError as exc:
+                exc.close()
+            except Exception:
+                pass
+
+        # 系统 DNS 解析没有可供关闭的 socket。等待线程只负责联网，超时后不持有下载锁。
+        Thread(target=read_headers, name="MemoBridge-update-headers", daemon=True).start()
+        if not wait((reply,), timeout=max(0, self.deadline - monotonic())).done:
+            self._expire()
+            reply.add_done_callback(discard)
+            raise TimeoutError
+        return reply.result()
+
+
+class _DownloadHTTP(request.HTTPHandler):
+    def __init__(self, watch):
+        super().__init__()
+        self.connection = partial(watch.connection, HTTPConnection)
+
+    def http_open(self, req):
+        return self.do_open(self.connection, req)
+
+
+class _DownloadHTTPS(request.HTTPSHandler):
+    def __init__(self, watch):
+        super().__init__()
+        self.connection = partial(watch.connection, HTTPSConnection)
+
+    def https_open(self, req):
+        return self.do_open(self.connection, req, context=self._context)
+
+
+def _open_asset(http, url, headers, loopback, watch):
+    # 每次重试从发布页地址出发，重新取得可能已过期的 CDN 重定向地址。
     for _ in range(5):
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+        except ValueError as exc:
+            raise _TransferError("UPDATE_HTTP", "更新下载重定向地址无效。") from exc
         if loopback:
             allowed = parsed.scheme == "http" and parsed.netloc == loopback
         else:
             allowed = (parsed.scheme == "https" and (parsed.netloc in _ASSET_HOSTS or
                        parsed.netloc == "github.com" and url.startswith(_DOWNLOAD)))
-        if not allowed or "\\" in url or parsed.fragment or monotonic() >= deadline:
-            raise ValueError("不允许的下载地址或超时")
+        if not allowed or "\\" in url or parsed.fragment:
+            raise _TransferError("UPDATE_HTTP", "更新下载重定向到不允许的地址。")
         try:
-            response = http.open(request.Request(url, headers={"User-Agent": "MemoBridge"}), timeout=10)
+            return watch.open(http, request.Request(url, headers=headers))
         except HTTPError as exc:
+            if exc.code == 416 and "Range" in headers:
+                return exc
             with exc:
-                if exc.code not in (301, 302, 303, 307, 308) or not exc.headers.get("Location"):
-                    raise ValueError("下载请求失败") from exc
-                url = urljoin(url, exc.headers["Location"])
-            continue
-        with response:
-            size = int(response.headers.get("Content-Length", "0"))
-            if response.status != 200 or not 0 <= size <= _MAX_DOWNLOAD or monotonic() >= deadline:
-                raise ValueError("下载大小异常")
-            digest, count = sha256(), 0
-            with destination.open("xb") as output:
-                while chunk := response.read1(256 * 1024):
-                    count += len(chunk)
-                    if count > _MAX_DOWNLOAD or monotonic() >= deadline:
-                        raise ValueError("下载超时或超过大小限制")
-                    output.write(chunk)
-                    digest.update(chunk)
-            progress("verify")
-            if (size and count != size) or digest.hexdigest() != expected:
-                raise ValueError("更新包 SHA-256 不匹配")
+                if exc.code in (301, 302, 303, 307, 308) and exc.headers.get("Location"):
+                    url = urljoin(url, exc.headers["Location"])
+                else:
+                    hint = "，请核对代理认证" if exc.code == 407 else ""
+                    raise _TransferError("UPDATE_HTTP", f"更新下载请求失败（HTTP {exc.code}）{hint}。",
+                                         retry=exc.code in (408, 429, 500, 502, 503, 504)) from exc
+        except (URLError, TimeoutError):
+            raise
+        except (OSError, HTTPException) as exc:
+            raise _TransferError("UPDATE_CONNECTION", "无法建立下载连接，请检查网络或代理设置。",
+                                 retry=True) from exc
+    raise _TransferError("UPDATE_HTTP", "更新下载重定向次数过多。")
+
+
+def _response_header(response, name):
+    values = response.headers.get_all(name, [])
+    if len(values) > 1:
+        raise _TransferError("UPDATE_HTTP", f"下载响应包含重复的 {name}。")
+    return values[0].strip() if values else None
+
+
+def _download_span(response, offset, etag, total):
+    """返回本次响应结束偏移及整包大小。None 表示服务器未提供大小。"""
+    length = _response_header(response, "Content-Length")
+    actual_etag = _response_header(response, "ETag")
+    content_range = _response_header(response, "Content-Range")
+    if (length is not None and (not re.fullmatch(r"[0-9]{1,10}", length) or not 0 < int(length) <= _MAX_DOWNLOAD)
+            or _response_header(response, "Content-Encoding") not in (None, "identity")):
+        raise _TransferError("UPDATE_HTTP", "下载响应的长度或编码无效。")
+    size = int(length) if length is not None else None
+    if response.status == 200 and content_range is None:
+        return size, size, actual_etag
+    match = re.fullmatch(r"bytes ([0-9]{1,10})-([0-9]{1,10})/([0-9]{1,10})", content_range or "")
+    if response.status == 206 and offset and match:
+        first, last, whole = map(int, match.groups())
+        if (first == offset <= last < whole <= _MAX_DOWNLOAD and total in (None, whole)
+                and (size is None or size == last - first + 1) and actual_etag == etag):
+            return last + 1, whole, actual_etag
+    raise _TransferError("UPDATE_HTTP", "续传响应的 ETag、Content-Range 或 Content-Length 不一致。")
+
+
+def _download(url, destination, receipt, expected, loopback, progress):
+    started = monotonic()
+    with _DownloadDeadline(started + _DOWNLOAD_LIMIT) as watch:
+        handlers = [_NoRedirect(), _DownloadHTTP(watch), _DownloadHTTPS(watch)]
+        if loopback:
+            handlers.append(request.ProxyHandler({}))
+        http = request.build_opener(*handlers)
+        _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started)
+
+
+def _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started):
+    deadline = watch.deadline
+    downloaded = transferred = 0
+    speed = 0.0
+    total = etag = None
+
+    def reset():
+        nonlocal downloaded, total, etag
+        destination.unlink(missing_ok=True)
+        receipt.unlink(missing_ok=True)
+        downloaded, total, etag = 0, None, None
+
+    try:
+        saved = json.loads(receipt.read_bytes()) if receipt.stat().st_size <= 4096 else {}
+        size = destination.stat().st_size
+        saved_total, saved_etag = saved.get("total"), saved.get("etag")
+        if (saved.get("sha256") != expected or saved.get("url") != url or not 0 < size <= _MAX_DOWNLOAD
+                or saved_total is not None and (type(saved_total) is not int or not size <= saved_total <= _MAX_DOWNLOAD)
+                or saved_etag is not None and not isinstance(saved_etag, str)):
+            raise ValueError
+        downloaded, total, etag = size, saved_total, saved_etag
+    except (FileNotFoundError, ValueError, AttributeError, RecursionError):
+        reset()
+
+    def publish(stage, error=None):
+        progress(stage, downloaded_bytes=downloaded, total_bytes=total,
+                 percent=round(100 * downloaded / total, 1) if total else None,
+                 speed_bps=round(speed) if error is None else 0, error_detail=error)
+
+    for attempt in range(_ATTEMPTS):
+        speed = 0.0
+        publish("downloading")
+        headers = {"User-Agent": "MemoBridge", "Accept-Encoding": "identity"}
+        if downloaded and downloaded != total:
+            headers["Range"] = f"bytes={downloaded}-"
+            if re.fullmatch(r'"[^"\x00-\x20\x7f]*"', etag or ""):
+                headers["If-Range"] = etag
+        try:
+            if not downloaded or downloaded != total:
+                with _open_asset(http, url, headers, loopback, watch) as response:
+                    watch.remaining()
+                    try:
+                        end, whole, validator = _download_span(response, downloaded, etag, total)
+                    except _TransferError:
+                        if not downloaded:
+                            raise
+                        reset()
+                        raise _TransferError("UPDATE_HTTP", "续传响应不一致，需重新下载整包。", retry=True)
+                    if response.status == 200:
+                        reset()
+                    total, etag = whole, validator
+                    save_state(receipt, dict(sha256=expected, url=url, total=total, etag=etag))
+                    publish("downloading")
+                    sampled_at = monotonic()
+                    with destination.open("ab") as output:
+                        while True:
+                            watch.remaining()
+                            try:
+                                chunk = response.read1(_BLOCK)
+                            except TimeoutError:
+                                raise
+                            except (HTTPException, OSError) as exc:
+                                raise _TransferError("UPDATE_CONNECTION", "下载连接中断，请检查网络或代理。",
+                                                     retry=True) from exc
+                            watch.remaining()
+                            if not chunk:
+                                break
+                            if downloaded + len(chunk) > (end if end is not None else _MAX_DOWNLOAD):
+                                raise _TransferError("UPDATE_HTTP", "下载内容超过声明长度或大小上限。")
+                            output.write(chunk)
+                            downloaded += len(chunk)
+                            transferred += len(chunk)
+                            now = monotonic()
+                            sample = len(chunk) / max(0.001, now - sampled_at)
+                            speed = 0.8 * speed + 0.2 * sample if speed else sample
+                            sampled_at = now
+                            publish("downloading")
+                    if end is not None and downloaded < end or total is not None and downloaded < total:
+                        raise _TransferError("UPDATE_CONNECTION", "下载连接提前关闭，更新包尚未传完。", retry=True)
+            total = downloaded
+            publish("verifying")
+            if not downloaded or _checksum(destination) != expected:
+                raise _TransferError("UPDATE_CHECKSUM", "更新包 SHA-256 与发布摘要不一致，请重新下载。")
             return
-    raise ValueError("重定向过多")
+        except URLError as exc:
+            timed_out = isinstance(exc.reason, TimeoutError)
+            if not timed_out:
+                error = _TransferError("UPDATE_CONNECTION", "无法连接下载服务器，请检查网络或代理设置。", retry=True)
+        except TimeoutError:
+            timed_out = True
+        except _TransferError as exc:
+            timed_out, error = False, exc
+        except (ConnectionError, HTTPException):
+            timed_out = False
+            error = _TransferError("UPDATE_CONNECTION", "下载连接中断，请检查网络或代理。", retry=True)
+        expired = watch.expired or monotonic() >= deadline
+        if expired:
+            watch._expire()
+        if timed_out or expired:
+            average = transferred / max(0.001, monotonic() - started)
+            error = _TransferError("UPDATE_TIMEOUT", f"下载超时，已下载 {downloaded / 1024**2:.2f} MB，"
+                                   f"平均速度 {average / 1024:.1f} KB/s。", retry=True)
+        if not error.retry or attempt == _ATTEMPTS - 1 or expired:
+            if not error.retry:
+                reset()
+            raise error
+        publish("downloading", error.message)
+        sleep(min(0.25 * 2**attempt, max(0, deadline - monotonic())))
 
 
 def _compatible(doc, version):
@@ -528,18 +850,36 @@ def _member(info):
     return name
 
 
-def _unpack(package, work, version, expected):
-    prefix = f"versions/{version}/"
+def _unpack(package, work, current, *, version=None, expected=None, cached=None, progress):
     with zipfile.ZipFile(package) as archive:
         items = archive.infolist()
         if (len(items) > 12000 or sum(info.file_size for info in items) > _MAX_EXPANDED
                 or len({i.filename.casefold() for i in items}) != len(items)):
             raise ValueError("更新包重复或异常膨胀")
+        manifest = archive.getinfo("MANIFEST.json")
+        _member(manifest)
+        if manifest.file_size > 8 * 1024**2:
+            raise ValueError("清单过大")
+        raw = archive.read(manifest)
+        if expected is not None and sha256(raw).hexdigest() != expected:
+            raise HubError("UPDATE_CHECKSUM", "更新包 MANIFEST 的 SHA-256 与发布摘要不一致。")
+        doc = json.loads(raw, object_pairs_hook=unique_keys)
+        tag = doc.get("version") if isinstance(doc, dict) else None
+        if (not _version(tag) or _version(tag)[0] != _version(current)[0] or _version(tag) <= _version(current)
+                or version is not None and tag != version):
+            raise HubError("VERSION_CONFLICT", "离线或在线更新包必须是同一主版本的更新正式版。")
+        if cached and cached.get("version") == tag:
+            for key, checksum in (("manifest_sha256", lambda: sha256(raw).hexdigest()),
+                                  ("package_sha256", lambda: _checksum(package))):
+                digest = cached.get(key)
+                if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest) and checksum() != digest:
+                    raise HubError("UPDATE_CHECKSUM", "离线更新包或清单的 SHA-256 与已缓存的发布摘要不一致。")
+        version = tag
+        files = _compatible(doc, version)
+        prefix = f"versions/{version}/"
         for info in items:
             name = _member(info)
             if name == "MANIFEST.json":
-                if info.file_size > 8 * 1024**2:
-                    raise ValueError("清单过大")
                 continue
             if name.startswith(prefix):
                 relative = name[len(prefix):]
@@ -547,10 +887,6 @@ def _unpack(package, work, version, expected):
                     _program_name(relative)
             elif name not in _ENTRIES:
                 raise ValueError("未知的更新包成员")
-        raw = archive.read("MANIFEST.json")
-        if sha256(raw).hexdigest() != expected:
-            raise ValueError("清单 SHA-256 不匹配")
-        files = _compatible(json.loads(raw, object_pairs_hook=unique_keys), version)
         if (set(archive.namelist()) != files.keys() | {"MANIFEST.json"} or not _ENTRIES <= files.keys()
                 or archive.getinfo(prefix + "MANIFEST.json").file_size > 8 * 1024**2
                 or archive.getinfo("active.json").file_size > 4096
@@ -562,11 +898,12 @@ def _unpack(package, work, version, expected):
         if (not _REQUIRED <= hashes.keys() or hashes != {n[len(prefix):]: h for n, h in files.items()
                 if n.startswith(prefix) and n != prefix + "MANIFEST.json"}):
             raise ValueError("版本清单不完整")
+        progress("extracting")
         # 只把当前版本写入刚创建的目录，稳定入口也须核对摘要，但不覆盖正在运行的程序。
         for name, digest in files.items():
             content = archive.read(name)
             if sha256(content).hexdigest() != digest:
-                raise ValueError("程序文件摘要不匹配")
+                raise HubError("UPDATE_CHECKSUM", "更新包内文件的 SHA-256 与 MANIFEST 不一致。")
             if name.startswith(prefix):
                 target = work / name
                 target.parent.mkdir(exist_ok=True, parents=True)
@@ -577,13 +914,60 @@ def _unpack(package, work, version, expected):
     return dict(stage=str(work / "versions" / version), version=version, digest=sha256(inner).hexdigest())
 
 
-def stage_update(paths, version, *, test_origin=None, progress=lambda phase: None):
-    paths = runtime(paths)
+def _update_base(paths):
     base = desktop_root(paths.install_root)
+    if (not base or not _version(paths.install_root.name) or overlaps(base, paths.user_root)
+            or test_host() is not None and not paths.isolated
+            or paths.isolated and not base.is_relative_to(paths.sandbox)):
+        invalid("仅版本化桌面安装支持原地更新。")
+    return base
+
+
+def _stage(paths, base, acquire, callback, *, version=None, expected=None, release=None, cached=None):
+    state = progress_state()
+    if release:
+        state.update(asset_url=release.get("asset_url"), release_url=release.get("release_url"))
+
+    def progress(stage, **fields):
+        state.update(fields, stage=stage)
+        if stage != "downloading":
+            state.update(speed_bps=0, error_detail=None)
+        callback(dict(state))
+
+    staging = data_path(base, "staging")
+    work = data_path(staging, uuid4().hex)
+    created = success = False
+    try:
+        work.mkdir(parents=True)
+        created = True
+        package = acquire(work, progress)
+        progress("verifying")
+        result = _unpack(package, work, paths.install_root.name, version=version, expected=expected,
+                         cached=cached, progress=progress)
+        package.unlink()
+        success = True
+        return result
+    except (zipfile.BadZipFile, zlib.error, ValueError, KeyError, TypeError, RecursionError) as exc:
+        reason = exc.args[0] if type(exc) is ValueError and exc.args and exc.args[0] in (
+            "更新包重复或异常膨胀", "清单过大", "未知的更新包成员", "包内容与清单不一致", "版本清单不完整",
+            "清单与发布版本不一致", "文件摘要缺失", "压缩成员不安全", "暂存目录重定向") else None
+        raise HubError("UPDATE_EXTRACT", f"更新包校验或解压失败（{reason or 'ZIP 或 MANIFEST 结构无效'}）。") from exc
+    except OSError as exc:
+        raise HubError("UPDATE_EXTRACT" if state["stage"] == "extracting" else "IO_ERROR",
+                       "解压更新包失败，请检查磁盘空间和暂存目录权限。" if state["stage"] == "extracting" else
+                       "无法读取或写入更新包，请检查本地文件、磁盘空间和暂存目录权限。") from exc
+    finally:
+        if created and not success:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def stage_update(paths, version, *, test_origin=None, progress=lambda snapshot: None):
+    paths = runtime(paths)
+    base = _update_base(paths)
     report = run(paths)
     release = report.get("release") or {}
-    if (not base or report["status"] != "available" or release.get("version") != version
-            or not _newer(version) or _version(version)[0] != _version(CURRENT)[0]
+    if (report["status"] != "available" or release.get("version") != version
+            or _version(version) <= _version(paths.install_root.name) or _version(version)[0] != _version(CURRENT)[0]
             or not all(isinstance(release.get(key), str) and re.fullmatch("[0-9a-f]{64}", release[key])
                        for key in ("package_sha256", "manifest_sha256"))):
         invalid("请先检查更新并确认正式版、适用版本与两个发布摘要。")
@@ -597,23 +981,59 @@ def stage_update(paths, version, *, test_origin=None, progress=lambda phase: Non
         url = test_origin + "/" + _PACKAGE
     elif test_origin is not None:
         invalid("正式下载不接受自定义来源")
-    work = data_path(base, "staging", uuid4().hex)
-    work.mkdir(parents=True)
-    package = work / _PACKAGE
-    success = False
+
+    def acquire(work, report_progress):
+        package = work / _PACKAGE
+        with file_lock(base / ".download.lock", timeout=0):
+            partial = data_path(work.parent, ".download.part")
+            receipt = data_path(work.parent, ".download.json")
+            _download(url, partial, receipt, release["package_sha256"], loopback, report_progress)
+            partial.replace(package)
+            receipt.unlink(missing_ok=True)
+        return package
+
+    return _stage(paths, base, acquire, progress, version=version, expected=release["manifest_sha256"], release=release)
+
+
+def stage_local_update(paths, source, *, sha256_digest=None, progress=lambda snapshot: None):
+    paths = runtime(paths)
+    base = _update_base(paths)
+    if not isinstance(source, str) or not source or "\x00" in source or len(source) > 1024:
+        invalid("请选择本机的 MemoBridge-portable.zip。")
+    source = checked_path(paths.external(source))
+    if (source.suffix.lower() != ".zip" or overlaps(source, base) or overlaps(source, paths.user_root)
+            or not source.is_file()):
+        invalid("请选择安装目录和应用数据目录之外的本地 ZIP 更新包。")
+    if sha256_digest is not None and (not isinstance(sha256_digest, str)
+                                      or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256_digest)):
+        invalid("发布页 SHA-256 应为 64 位十六进制字符串。")
+    cached = None
     try:
-        progress("download")
-        _download(url, package, release["package_sha256"], loopback, progress)
-        result = _unpack(package, work, version, release["manifest_sha256"])
-        package.unlink()
-        success = True
-        return result
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, RecursionError,
-            RuntimeError, zipfile.BadZipFile, zlib.error) as exc:
-        raise HubError("IO_ERROR", "下载或校验更新失败，未更改当前版本。请检查网络和发布摘要。") from exc
-    finally:
-        if not success:
-            shutil.rmtree(work, ignore_errors=True)
+        cached = _read(data_path(paths.user_root, "updates", "state.json")).get("release")
+    except (HubError, OSError):
+        pass  # 离线入口可以在版本检查状态不可读时使用。
+
+    def acquire(work, report_progress):
+        package = work / _PACKAGE
+        report_progress("verifying")
+        with source.open("rb") as stream, package.open("xb") as output:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= _MAX_DOWNLOAD:
+                invalid("离线更新包为空或超过大小上限。")
+            count = 0
+            while block := stream.read(_BLOCK):
+                count += len(block)
+                if count > size:
+                    raise HubError("UPDATE_CHECKSUM", "复制期间离线更新包大小发生变化。")
+                output.write(block)
+            if count != size:
+                raise HubError("UPDATE_CHECKSUM", "复制期间离线更新包大小发生变化。")
+        report_progress("verifying", downloaded_bytes=size, total_bytes=size, percent=100)
+        if sha256_digest and _checksum(package) != sha256_digest.lower():
+            raise HubError("UPDATE_CHECKSUM", "离线更新包 SHA-256 与提供的发布摘要不一致。")
+        return package
+
+    return _stage(paths, base, acquire, progress, cached=cached)
 
 
 @cache
@@ -670,9 +1090,150 @@ def _idle_install(folder):
     return seen == hashes.keys()
 
 
+class _OldProcess(NamedTuple):
+    version: str
+    kind: str
+    pid: int
+    birth: str
+    root: Path | None
+
+
+def _process_rows(paths):
+    if paths.isolated or test_host() is not None:
+        return []
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = """
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.Encoding]::UTF8
+    $rows = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'python%.exe'" |
+        Where-Object { $_.ExecutablePath -and $_.CommandLine -and $_.CreationDate } |
+        ForEach-Object { @{
+            pid = $_.ProcessId
+            image = $_.ExecutablePath
+            command = $_.CommandLine
+            birth = [string]$_.CreationDate.ToUniversalTime().ToFileTimeUtc()
+        } })
+    ConvertTo-Json -InputObject $rows -Compress
+    """
+    result = subprocess.run([str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
+                            cwd=paths.install_root, capture_output=True, encoding="utf-8-sig",
+                            creationflags=subprocess.CREATE_NO_WINDOW, check=True, timeout=5)
+    return json.loads(result.stdout)
+
+
+def _command_args(command):
+    parse = ctypes.WinDLL("shell32").CommandLineToArgvW
+    parse.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    release = ctypes.WinDLL("kernel32").LocalFree
+    release.argtypes, release.restype = [wintypes.HLOCAL], wintypes.HLOCAL
+    count = ctypes.c_int()
+    argv = parse(command, ctypes.byref(count))
+    if not argv:
+        return []
+    try:
+        return argv[:count.value]
+    finally:
+        release(ctypes.cast(argv, ctypes.c_void_p))
+
+
+def _old_processes(paths, folders):
+    from addons.pet.daemon import _birth
+
+    runtimes = {folder / "runtime": folder for folder in folders}
+    if not runtimes:
+        return []
+    matches = []
+    for row in _process_rows(paths):
+        image = Path(row["image"])
+        folder = runtimes.get(image.parent)
+        if folder is None or not re.fullmatch(r"python[^\\/]*\.exe", image.name, re.I):
+            continue
+        try:
+            checked_path(image)
+        except (HubError, OSError):
+            continue
+        args = _command_args(row["command"])[1:]
+        while args:
+            if args[0] in ("-B", "-u", "-Xutf8"):
+                args = args[1:]
+            elif args[:2] == ["-X", "utf8"]:
+                args = args[2:]
+            else:
+                break
+        if not args or Path(args[0]) not in (folder / "hub.py", Path("hub.py")):
+            continue
+        args, root = args[1:], None
+        while args and args[0] in ("--root", "--isolated"):
+            if args[0] == "--isolated":
+                args = args[1:]
+            elif len(args) >= 2:
+                root, args = Path(args[1]), args[2:]
+            else:
+                args = []
+        if args[:1] == ["mcp"]:
+            kind = "mcp"
+        elif args[:1] == ["pet"] and args[1:3] in (["desktop", "run"], ["daemon", "run"]):
+            kind = args[1]
+        else:
+            continue
+        pid = row["pid"]
+        birth = _birth(pid)
+        # CIM 的时间精度为微秒。用同一创建时刻的原生 FILETIME 校验停止票据。
+        if birth and int(birth) // 10 == int(row["birth"]) // 10:
+            matches.append(_OldProcess(folder.name, kind, pid, birth, root))
+    return matches
+
+
+def _close_pet_window(pid, birth):
+    from addons.pet.daemon import _birth
+    from addons.pet.desktop.win32_api import _bind
+
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enumerate_windows = _bind(user, "EnumWindows", wintypes.BOOL, callback, wintypes.LPARAM)
+    owner = _bind(user, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    window_class = _bind(user, "GetClassNameW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    post = _bind(user, "PostMessageW", wintypes.BOOL, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    @callback
+    def close(hwnd, _):
+        actual = wintypes.DWORD()
+        name = ctypes.create_unicode_buffer(100)
+        if (owner(hwnd, ctypes.byref(actual)) and actual.value == pid
+                and window_class(hwnd, name, len(name)) and name.value.startswith(f"MemHubDesktopPet.{pid}.")
+                and _birth(pid) == birth):
+            post(hwnd, 0x0010, 0, 0)  # WM_CLOSE 走旧桌宠自身的退出流程。
+        return True
+
+    enumerate_windows(close, 0)
+    deadline = monotonic() + 1
+    while _birth(pid) == birth and monotonic() < deadline:
+        sleep(0.025)
+
+
+def _stop_old_pet(paths, process):
+    from addons.pet.daemon import _birth, stop_daemon
+    from addons.pet.desktop.manager import stop_desktop
+
+    if _birth(process.pid) != process.birth:
+        return True
+    if process.root is not None and process.root != paths.user_root:
+        return False
+    try:
+        stop = stop_desktop if process.kind == "desktop" else stop_daemon
+        stop(paths.user_root, expected=(process.pid, process.birth))
+        if process.kind == "desktop" and process.root == paths.user_root and _birth(process.pid) == process.birth:
+            _close_pet_window(process.pid, process.birth)
+    except (OSError, HubError, RuntimeError):
+        pass
+    return _birth(process.pid) != process.birth
+
+
 def cleanup_versions(paths):
     paths = runtime(paths)
-    result = dict(busy=False, removed=[], message="")
+    result = dict(busy=False, busy_sources=[], removed=[], message="", deferred=False,
+                  active=False, pet_detected=False, pet_restarted=False, retry_pet=False)
     base = desktop_root(paths.install_root)
     if not base or overlaps(base, paths.user_root) or paths.isolated and not base.is_relative_to(paths.sandbox):
         return result
@@ -680,33 +1241,81 @@ def cleanup_versions(paths):
         # 与独立安装器/更新器的 FileShare.None 互斥，切换中直接等下次巡检。
         with file_lock(base / ".update.lock", timeout=0):
             pointer = json.loads(data_path(base, "active.json").read_bytes(), object_pairs_hook=unique_keys)
-            if (not isinstance(pointer, dict) or "previous" not in pointer
-                    or pointer.get("pending_health", False) is not False):
+            if not isinstance(pointer, dict) or "previous" not in pointer:
                 return result
             active, previous = pointer.get("active"), pointer["previous"]
             if (not _version(active) or paths.install_root.name != active
                     or previous is not None and not _version(previous)):
                 return result
-            for folder in data_path(base, "versions").iterdir():
-                if not _version(folder.name) or _version(folder.name) >= _version(active):
+            if pointer.get("pending_health", False) is not False:
+                return dict(result, deferred=True)
+            result["active"] = True
+            folders = []
+            for folder in sorted(data_path(base, "versions").iterdir()):
+                if _version(folder.name) and _version(folder.name) < _version(active):
+                    try:
+                        if checked_path(folder).is_dir():
+                            folders.append(folder)
+                    except (HubError, OSError):
+                        continue
+            try:
+                processes = _old_processes(paths, folders)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+                processes = []  # 继续依靠文件占用探测，未知来源保持未知。
+            pets = [process for process in processes if process.kind != "mcp"]
+            result["pet_detected"] = bool(pets)
+            blocked = {process.version: {"mcp"} for process in processes if process.kind == "mcp"}
+            restart = own_daemon_busy = own_desktop_busy = False
+            for process in sorted(pets, key=lambda item: item.kind):  # 先停采样器，再停窗口。
+                own = process.root in (None, paths.user_root)
+                wait_for_daemon = own and process.kind == "desktop" and own_daemon_busy
+                if not wait_for_daemon and _stop_old_pet(paths, process):
+                    restart |= process.kind == "desktop"
+                else:
+                    blocked.setdefault(process.version, set()).add("pet")
+                    own_daemon_busy |= own and process.kind == "daemon"
+                    own_desktop_busy |= own and process.kind == "desktop"
+            busy = set().union(*blocked.values())
+            for folder in folders:
+                if folder.name in blocked:
                     continue
                 try:
-                    if not checked_path(folder).is_dir():
-                        continue
-                    python = data_path(folder, "runtime/python.exe")
-                    if python.is_file() and _busy(python):
-                        result["busy"] = True
+                    programs = data_path(folder, "runtime")
+                    if any(_busy(checked_path(exe)) for exe in programs.glob("python*.exe") if exe.is_file()):
+                        busy.add("unknown")
                         continue
                     if folder.name == previous or not _idle_install(folder):
                         continue
                     shutil.rmtree(folder)
                     result["removed"].append(folder.name)
                 except PermissionError:
-                    result["busy"] = True
+                    busy.add("unknown")
                 except (OSError, ValueError, HubError, TypeError, RecursionError):
                     continue
-    except (OSError, ValueError, HubError, RecursionError):
+            result.update(busy=bool(busy), busy_sources=sorted(busy), retry_pet=own_daemon_busy or own_desktop_busy)
+            if restart and not own_desktop_busy:
+                from addons.pet.desktop.manager import start_desktop
+                try:
+                    # 启动方会绑定本版 runtime 和同一用户目录，并与并发启动请求互斥。
+                    start_desktop(paths)
+                    result["pet_restarted"] = True
+                except (HubError, OSError, RuntimeError, ValueError):
+                    result["message"] = "旧版桌宠已退出，新版桌宠未能启动，可在办公区重试。"
+    except (PermissionError, HubError):
+        result["deferred"] = not result["active"]
+    except (OSError, ValueError, RecursionError):
         pass
-    if result["busy"]:
-        result["message"] = "检测到仍有宿主运行旧版 MCP，重启对应客户端即可生效"
+    sources = set(result["busy_sources"])
+    messages = []
+    if {"mcp", "pet"} <= sources:
+        messages.append("旧版 MCP 宿主与旧版桌宠仍在运行。请重启对应客户端，桌宠将在下次巡检时重试切换。")
+    elif "mcp" in sources:
+        messages.append("检测到仍有宿主运行旧版 MCP，重启对应客户端即可生效。")
+    elif "pet" in sources:
+        messages.append("检测到旧版桌宠仍在运行，将在下次巡检时重试切换。")
+    if "unknown" in sources:
+        messages.append("有旧版本文件仍被占用，将在下次巡检时重试清理。")
+    if result["message"]:
+        messages.append(result["message"])
+    result["message"] = "".join(messages)
     return result

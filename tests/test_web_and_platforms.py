@@ -828,7 +828,8 @@ class UpdatePanelTests(WebCase):
         entered, release = threading.Event(), threading.Event()
 
         def verified(paths, version, *, progress):
-            progress("verify")
+            progress(dict(stage="verifying", downloaded_bytes=55, total_bytes=55, percent=100, speed_bps=0,
+                          error_detail=None, asset_url="https://example.test/package", release_url="https://example.test/release"))
             entered.set()
             self.assertTrue(release.wait(5))
             return staged
@@ -839,13 +840,18 @@ class UpdatePanelTests(WebCase):
                 self.api(path, invalid, status=400)
             stage.assert_not_called()
             self.api(path, body, status=409)
+            failed = self.api(path)
+            self.assertEqual((failed["stage"], failed["error_detail"]), ("failed", "校验失败"))
             self.assertEqual(pipe.getvalue(), "")
             stage.side_effect = verified
             with ThreadPoolExecutor(1) as pool:
                 pending = pool.submit(self.api, path, body)
                 try:
                     self.assertTrue(entered.wait(3))
-                    self.assertEqual(self.api(path)["update_phase"], "verify")
+                    status = self.api(path)
+                    self.assertEqual((status["update_phase"], status["stage"], status["percent"]),
+                                     ("verify", "verifying", 100))
+                    self.assertEqual((status["downloaded_bytes"], status["total_bytes"], status["speed_bps"]), (55, 55, 0))
                     self.api(path, body, status=409)
                 finally:
                     release.set()
@@ -854,6 +860,51 @@ class UpdatePanelTests(WebCase):
             self.assertEqual(stage.call_count, 2)
             self.assertEqual(pipe.getvalue().count("\n"), 1)
             self.assertEqual(json.loads(pipe.getvalue()), staged)
+
+    def test_offline_update_is_confirmed_and_handed_to_same_window(self):
+        from io import StringIO
+        self.start(desktop_host=True)
+        path = "/api/updates"
+        source = str(self.hub.runtime.sandbox / "MemoBridge-portable.zip")
+        staged = dict(stage=str(self.root / "暂存"), version="v1.2.3", digest="a" * 64)
+        with patch("sys.stdout", new_callable=StringIO) as pipe, \
+                patch("memhub.updates.stage_local_update", return_value=staged) as local:
+            body = dict(action="install_local", path=source, confirm=True, sha256="b" * 64)
+            self.api(path, dict(body, confirm=False), status=400)
+            self.api(path, dict(body, version="v9.0.0"), status=400)
+            self.api(path, dict(body, sha256=None), status=400)
+            local.assert_not_called()
+            self.assertTrue(self.api(path, body)["restarting"])
+            self.assertEqual(self.api(path)["stage"], "switching")
+            self.assertEqual(local.call_args.args, (self.hub.runtime, source))
+            self.assertEqual(local.call_args.kwargs["sha256_digest"], "b" * 64)
+            self.assertEqual(json.loads(pipe.getvalue()), staged)
+
+    def test_startup_waits_for_update_confirmation_and_leaves_daemon_only_window_closed(self):
+        from memhub.web import _autostart
+        self.start(desktop_host=True)
+        self.server.startup_update_cleanup = True
+        steps = [dict(deferred=True), dict(deferred=False, active=True, pet_detected=True, retry_pet=True),
+                 dict(deferred=False, active=True, pet_detected=False)]
+        with patch.object(self.server, "_cleanup_versions", side_effect=steps) as clean, \
+                patch.object(self.server.stop_event, "wait", return_value=False), patch("memhub.web._start_pet_desktop") as start:
+            _autostart(self.server, self.root)
+        self.assertFalse(self.server.startup_update_cleanup)
+        self.assertEqual(clean.call_count, 3)
+        start.assert_not_called()
+
+    def test_desktop_handoff_rejection_updates_progress_and_releases_install_slot(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from memhub.web import _Server
+
+        server = SimpleNamespace(condition=threading.Condition(), update_progress=dict(stage="switching"),
+                                 update_pending=True, stopping=False, _drain=Mock(), shutdown=Mock())
+        _Server._watch_host(server, BytesIO(b"F"))
+        self.assertEqual((server.update_progress["stage"], server.update_progress["error_code"]),
+                         ("failed", "UPDATE_SWITCH"))
+        self.assertFalse(server.update_pending)
 
     def test_release_actions_are_specific_to_installation_and_confirmed_version(self):
         from tests.test_wave6_cockpit import cockpit_script

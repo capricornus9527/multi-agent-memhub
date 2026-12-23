@@ -437,6 +437,10 @@ class _StdinCliAdapter(_CliAdapter):
             self.before_send()
         code, output, tail = _execute([*argv, *self._arguments()], cwd, cancel_event, deadline,
                                       prompt.encode("utf-8"), temp_dir=temp_dir, env=env)
+        if self.command == "workbuddy" and (re.search(
+                r"\b(?:authentication (?:required|failed)|not (?:logged in|authenticated)|login required|unauthorized)\b",
+                tail, re.IGNORECASE) or (code or not output.strip()) and re.search(r"(?<![\w/])/login\b", tail, re.I)):
+            raise HubError("CLI_ERROR", "WorkBuddy CLI 登录鉴权失败，请打开 CodeBuddy CLI 执行 /login 后重试")
         if code:
             raise HubError("CLI_ERROR", f"{self.command} 执行失败，退出码 {code}")
         if not output.strip():

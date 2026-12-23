@@ -52,7 +52,7 @@ internal static class Updater
             return 0;
         } catch (Exception ex) {
             if (quiet) Console.Error.WriteLine(ex.Message);
-            else MessageBox.Show(ex.Message, "忆桥更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            else MessageBox.Show("切换版本失败。\n" + ex.Message, "忆桥更新未完成", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 1;
         }
     }

@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import json
 import os
+import time
 import uuid
 import _winapi
 
@@ -42,7 +43,14 @@ def save_state(path, data):
             stream.write(compact(data))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp, path)
+        for attempt in range(6):
+            try:
+                os.replace(temp, path)
+                break
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.01 * 2 ** attempt)
     finally:
         temp.unlink(missing_ok=True)
 

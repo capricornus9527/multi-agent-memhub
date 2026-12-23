@@ -28,6 +28,37 @@ class DreamingTests(HubCase):
     def sync(self, *rows):
         self.archive.sync("codex", rows=rows, account_sig="a")
 
+    def test_oversized_chapter_is_skipped_so_next_session_completes(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        self.sync(chat("long", updated_at=1730000000, turns=[
+            dict(role="user", text="超长样本" * 800, created_at=1700000000)]),
+            chat("normal", updated_at=1720000000))
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=True, max_chars=1600, daily_calls=1)})
+        runner = SimpleNamespace(headless=True, health=lambda: dict(remaining=90, idle_minutes=60), adapter=Mock())
+        runner.adapter.run_turn.return_value = SimpleNamespace(raw_text='{"keywords":["部署","索引","发布"]}')
+        dream = Dreaming(self.hub, steward.dream_executor(self.hub))
+
+        with patch("memhub.steward._executor", return_value=runner):
+            state = dream.backfill()
+        self.assertEqual((state["failed"], state["covered"], state["pending"]), (1, 1, 0))
+        self.assertEqual(state["last_failure"]["code"], "INPUT_TOO_LARGE")
+        self.assertIn("超过单次字符上限", state["last_failure"]["message"])
+        runner.adapter.run_turn.assert_called_once()
+        self.assertIn("部署 archiveIndex", runner.adapter.run_turn.call_args.kwargs["prompt"])
+        self.assertEqual(steward.groups(self.hub)["models"]["L2"]["runtime_state"], "cooldown")
+        self.assertEqual(dream.retry_failed()["pending"], 1)
+
+        steward.configure_groups(self.hub, models={
+            "L3": dict(enabled=True, platform="antigravity", max_chars=8000)})
+        runner.adapter.run_turn.reset_mock()
+        with patch("memhub.steward._executor", return_value=runner):
+            state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
+        self.assertEqual((state["failed"], state["covered"], state["pending"]), (0, 2, 0))
+        runner.adapter.run_turn.assert_called_once()
+        self.assertEqual(runner.adapter.run_turn.call_args.kwargs["effort"], "deep")
+
     def test_tick_reports_real_backlog_and_clears_current_error_after_success(self):
         self.sync(chat("1"), chat("2"), chat("3"), chat("4"))
         steward.configure_groups(self.hub, builtin={"timeline": {"enabled": False}, "dreaming": {"enabled": True}},
@@ -47,18 +78,22 @@ class DreamingTests(HubCase):
             self.assertEqual(state["current_error"], dict(code="CLI_ERROR", message="宿主连接拒绝 [已脱敏:密钥]",
                                                          platform="codex", level="L2", stage="extract"))
             runtime = steward.groups(self.hub)["builtin"]["dreaming"]
-            self.assertEqual(runtime["backlog"], 4)
+            self.assertEqual((runtime["backlog"], state["failed"]), (1, 3))
+            self.assertEqual(runtime["runtime_state"], "error")
             self.assertEqual(runtime["reason"], state["error"])
             self.assertIsNone(runtime["last_success"])
         with patch("memhub.steward.dream_executor", return_value=lambda _: good), \
                 patch("memhub.steward.is_idle", return_value=True):
             state = self.hub.steward_tick()["dreaming"]
-        self.assertEqual(state["pending"], 1)
+            self.assertEqual((state["covered"], state["pending"], state["failed"]), (1, 0, 3))
+            self.dream.retry_failed()
+            state = self.hub.steward_tick()["dreaming"]
+        self.assertEqual((state["covered"], state["pending"], state["failed"]), (4, 0, 0))
         self.assertIsNone(state["current_error"])
         self.assertIsNone(state["error"])
         self.assertEqual(state["last_error"]["code"], "CLI_ERROR")
         runtime = steward.groups(self.hub)["builtin"]["dreaming"]
-        self.assertEqual((runtime["backlog"], runtime["last_success"]), (1, state["last_success"]))
+        self.assertEqual((runtime["backlog"], runtime["last_success"]), (0, state["last_success"]))
         self.assertIsNotNone(runtime["last_success"])
 
     def test_changing_model_invalidates_error_without_losing_history(self):
@@ -68,13 +103,12 @@ class DreamingTests(HubCase):
             raise HubError("CLI_ERROR", "无头模式不受支持")
 
         self.dream.executor = fail
-        with self.assertRaises(HubError):
-            self.dream.backfill()
+        self.assertEqual(self.dream.backfill()["failed"], 1)
         steward.configure_groups(self.hub, models={"L3": {"model": "different"}})
         state = read_state(self.dream.path)
         self.assertIsNone(state["current_error"])
         self.assertEqual(state["last_error"]["message"], "无头模式不受支持")
-        self.assertEqual(state["pending"], 1)
+        self.assertEqual((state["pending"], state["failed"]), (0, 1))
 
     def test_incremental_keywords_and_dismiss(self):
         old = chat("1")
@@ -123,8 +157,9 @@ class DreamingTests(HubCase):
             keys = loads(db.execute("SELECT keywords_json FROM chapters").fetchone()[0])
         self.assertEqual(keys, ["量子传感", "热泵技术", "光谱仪器", "射电望远镜", "星际介质", "潮汐演化"])
         self.sync(chat("too-few"))
-        with self.assertRaisesRegex(HubError, "3–6"):
-            Dreaming(self.hub, lambda _: dict(keywords=["光谱", {"text": "光谱"}, {"name": "热泵"}])).backfill()
+        state = Dreaming(self.hub, lambda _: dict(keywords=["光谱", {"text": "光谱"}, {"name": "热泵"}])).backfill()
+        self.assertEqual(state["failed"], 1)
+        self.assertIn("3–6", state["last_failure"]["message"])
 
     def test_backfill_checks_idle_between_sessions_and_batches_three(self):
         self.sync(*(chat(str(i)) for i in range(5)))
@@ -259,8 +294,9 @@ class DreamingTests(HubCase):
                 raise TimeoutError
             return extract(payload)
 
-        with self.assertRaises(TimeoutError):
-            Dreaming(self.hub, unstable).backfill()
+        state = Dreaming(self.hub, unstable).backfill()
+        self.assertEqual((state["failed"], state["last_failure"]["chapter"]), (1, 2))
         self.assertEqual(self.dream.current(None), [])
+        self.assertEqual(self.dream.retry_failed()["pending"], 1)
         self.assertEqual(self.dream.backfill()["pending"], 0)
         self.assertEqual([p["chapter"] for p in self.calls], [1, 2])

@@ -243,11 +243,13 @@ def _start_desktop(root):
         time.sleep(0.025)
 
 
-def stop_desktop(root):
+def stop_desktop(root, *, expected=None):
     if not _path(root, "desktop.pid").exists():
         return desktop_status(root)
     with _lock(root, ".desktop.lock"):
         record = _record(root)
+        if expected is not None and (record.get("pid"), record.get("birth")) != expected:
+            return desktop_status(root)
         token = record.get("token")
         if not _live(root, record):
             _remove(root, token)

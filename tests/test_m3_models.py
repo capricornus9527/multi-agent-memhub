@@ -2,11 +2,14 @@ from contextlib import closing
 import json
 import os
 import sqlite3
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from memhub import model_catalog, steward
+from memhub.dreaming import Dreaming
 from memhub.models import HubError
 from tests.common import HubCase
+from tests.test_archive_m1 import chat
 
 
 class Runner:
@@ -20,6 +23,113 @@ class Runner:
 
 
 class ModelGroups(HubCase):
+    def test_dream_retries_then_falls_back_and_keeps_processing(self):
+        archive = self.hub.archive
+        archive.authorize("codex", True)
+        archive.sync("codex", rows=[chat("older", updated_at=1720000000),
+                                    chat("newer", updated_at=1730000000)], account_sig="a")
+        steward.configure_groups(self.hub, models={
+            "L2": dict(enabled=True), "L3": dict(enabled=True, platform="antigravity")})
+        light, strong = Runner(remaining=90), Runner(quota_state="quota_unexposed")
+        reply = SimpleNamespace(raw_text='说明\n```json\n{"keywords":["一","二","三"],'
+                                '"decision":{"text":"可用结论","slot":null,"event_time":"格式偏差"}}\n```\n完成')
+        light.adapter = Mock()
+        strong.adapter = Mock()
+        light.adapter.run_turn.side_effect = [HubError("CLI_ERROR", "宿主拒绝请求"),
+                                              SimpleNamespace(raw_text="无 JSON"), reply]
+        strong.adapter.run_turn.return_value = reply
+        with patch("memhub.steward._executor", side_effect=lambda _, route:
+                   light if route["platform"] == "codex" else strong):
+            state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
+        self.assertEqual((state["covered"], state["pending"], state["failed"]), (2, 0, 0))
+        self.assertEqual((light.adapter.run_turn.call_count, strong.adapter.run_turn.call_count), (3, 1))
+        self.assertEqual(Dreaming(self.hub).current(None)[0]["text"], "可用结论")
+
+    def test_dream_retry_and_fallback_respect_account_hard_caps(self):
+        archive = self.hub.archive
+        archive.authorize("codex", True)
+        archive.sync("codex", rows=[chat("blocked")], account_sig="a")
+        steward.configure_groups(self.hub, models={
+            "L2": dict(enabled=True, daily_calls=1),
+            "L3": dict(enabled=True, platform="antigravity", daily_calls=1)})
+        light, strong = Runner(remaining=90), Runner(quota_state="quota_unexposed")
+        light.adapter = Mock()
+        light.adapter.run_turn.side_effect = HubError("CLI_ERROR", "提取失败")
+        strong.adapter = Mock()
+        steward._call(self.hub, "L3", "已耗尽调用", lambda _: True, executor=strong)
+        with (patch("memhub.steward._executor", side_effect=lambda _, route:
+                    light if route["platform"] == "codex" else strong),
+              patch("memhub.steward.time.time", return_value=steward.time.time() + 3600)):
+            state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
+        self.assertEqual((state["failed"], state["pending"]), (1, 0))
+        light.adapter.run_turn.assert_called_once()
+        strong.adapter.run_turn.assert_not_called()
+        models = steward.groups(self.hub)["models"]
+        self.assertEqual([models[level]["runtime_state"] for level in ("L2", "L3")], ["paused_quota"] * 2)
+
+    def test_dream_does_not_fall_back_to_the_same_platform(self):
+        archive = self.hub.archive
+        archive.authorize("codex", True)
+        archive.sync("codex", rows=[chat("same-platform")], account_sig="a")
+        steward.configure_groups(self.hub, models={
+            "L2": dict(enabled=True), "L3": dict(enabled=True, model="different-model")})
+        runner = Runner(remaining=90)
+        runner.adapter = Mock()
+        runner.adapter.run_turn.side_effect = [
+            SimpleNamespace(raw_text='[{"keywords":["一","二","三"]}]'),
+            SimpleNamespace(raw_text='说明 {"outer":{"keywords":["一","二","三"]},} 完成')]
+        with patch("memhub.steward._executor", return_value=runner):
+            state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
+        self.assertEqual((state["covered"], state["failed"]), (0, 1))
+        self.assertEqual([call.kwargs["effort"] for call in runner.adapter.run_turn.call_args_list], ["fast", "fast"])
+
+    def test_dream_retry_rechecks_history_authorization(self):
+        archive = self.hub.archive
+        archive.authorize("codex", True)
+        archive.sync("codex", rows=[chat("revoke")], account_sig="a")
+        steward.configure_groups(self.hub, models={
+            "L2": dict(enabled=True), "L3": dict(enabled=True, platform="antigravity")})
+        runner = Runner(remaining=90)
+        runner.adapter = Mock()
+
+        def revoke(**_):
+            archive.authorize("codex", False)
+            raise HubError("CLI_ERROR", "合成错误")
+
+        runner.adapter.run_turn.side_effect = revoke
+        with patch("memhub.steward._executor", return_value=runner):
+            state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
+        runner.adapter.run_turn.assert_called_once()
+        self.assertEqual((state["covered"], state["pending"], state["failed"]), (0, 0, 0))
+
+    def test_model_error_state_respects_switch(self):
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=True)})
+
+        def fail(_):
+            raise HubError("CLI_ERROR", "运行失败")
+
+        with self.assertRaisesRegex(HubError, "运行失败"):
+            steward._call(self.hub, "L2", "test", fail,
+                          executor=Runner(remaining=90))
+        self.assertEqual(steward.groups(self.hub)["models"]["L2"]["runtime_state"], "error")
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=False)})
+        self.assertEqual(steward.groups(self.hub)["models"]["L2"]["runtime_state"], "disabled")
+
+    def test_quota_timeout_and_invalid_balance_are_distinct(self):
+        steward.configure_groups(self.hub, models={"L2": dict(enabled=True)})
+        runner = Runner()
+        with patch("memhub.steward._executor", return_value=runner), patch.object(
+                runner, "health", side_effect=[HubError("TIMEOUT", "等待宿主响应"),
+                                              {"remaining": "invalid"}, {"remaining": 2}]):
+            reports = [steward.probe_model(self.hub, "L2") for _ in range(3)]
+        timeout, invalid, limited = reports
+        self.assertIn("查询超时（RPC 超时）", timeout["reason"])
+        self.assertNotIn("余额字段", timeout["reason"])
+        self.assertIn("余额字段无效", invalid["reason"])
+        self.assertNotIn("超时", invalid["reason"])
+        self.assertEqual(limited["runtime_state"], "paused_quota")
+        self.assertIn("当前剩余 2%", limited["reason"])
+
     def test_workbuddy_draft_survives_missing_cli_but_cannot_be_enabled(self):
         with patch("memhub.steward._external", return_value=True), patch(
                 "memhub.roundtable.adapters.WorkBuddyCliAdapter.discover_binary", return_value=None):
@@ -41,7 +151,7 @@ class ModelGroups(HubCase):
                 patch(adapter + "._execute", return_value=(0, "--print --output-format", "")) as run:
             steward.configure_groups(self.hub, models={"L3": dict(platform="workbuddy", enabled=False)})
             report = steward.probe_model(self.hub, "L3")
-            self.assertEqual(report["execution_state"], "disabled")
+            self.assertEqual((report["execution_state"], report["runtime_state"]), ("error", "disabled"))
             self.assertIn("--no-session-persistence", report["execution_reason"])
             with self.assertRaisesRegex(HubError, "--strict-mcp-config"):
                 steward.configure_groups(self.hub, models={"L3": dict(enabled=True)})
@@ -120,15 +230,21 @@ class ModelGroups(HubCase):
         steward.configure_groups(self.hub, models=dict(L2=dict(enabled=True), L3=dict(enabled=True)))
         payload = dict(turns=[dict(event_time="2026-01-01T00:00:00Z", role="user", text="内容")])
         extract = '{"keywords":["一","二","三"],"fact":[{"text":"普通"},{"text":"风险","review":true}]}'
-        with patch("memhub.steward.complete", side_effect=[extract, HubError("UNAVAILABLE", "冷却"),
-                                                         '[{"text":"已复核"}]']) as calls:
+        runner = Runner(remaining=90)
+        runner.adapter = Mock()
+        calls = runner.adapter.run_turn
+        calls.side_effect = [SimpleNamespace(raw_text=extract), SimpleNamespace(raw_text='[{"text":"已复核"}]')]
+        with patch("memhub.steward._executor", return_value=runner):
             with self.assertRaises(HubError):
                 steward.dream_executor(self.hub)(payload)
-            result = steward.dream_executor(self.hub)(payload)
+            # 复核与提取同平台，请求仍须等待账号冷却。
+            self.assertEqual(calls.call_count, 1)
+            with patch("memhub.steward.time.time", return_value=steward.time.time() + 3600):
+                result = steward.dream_executor(self.hub)(payload)
             self.assertEqual(result["fact"][1]["text"], "已复核")
-            self.assertEqual(calls.call_count, 3)
-            self.assertIn('["kw1", "kw2", "kw3"]', calls.call_args_list[0].args[1])
-            self.assertNotIn("普通", calls.call_args.args[1])
+            self.assertEqual(calls.call_count, 2)
+            self.assertIn('["kw1", "kw2", "kw3"]', calls.call_args_list[0].kwargs["prompt"])
+            self.assertNotIn("普通", calls.call_args.kwargs["prompt"])
             self.assertFalse((self.root / "data/steward/review_pending.json").exists())
 
     def test_shared_cooldown_and_split_platform(self):

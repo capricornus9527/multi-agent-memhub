@@ -6,13 +6,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import call, patch
 import zipfile
 
 from memhub.config import Runtime
 from memhub.updates import cleanup_versions
 from memhub.version import VERSION
 from tests import host_environment
-from tests.common import FLAGS, PYTHON, ROOT
+from tests.common import FLAGS, PYTHON, ROOT, HubCase
 from tests.test_mcp import frame
 
 
@@ -72,6 +73,88 @@ class ReadPref {
         result = subprocess.run([folder / "ReadPref.exe", folder / WINDOW, "|".join(roots)], cwd=folder,
                                 env=env, capture_output=True, check=True, timeout=30)
         self.assertEqual(result.stdout.decode().splitlines(), ["False"] * 5 + ["True"])
+
+
+class PetUpdateCleanupTests(HubCase):
+    def setUp(self):
+        super().setUp()
+        from dataclasses import replace
+        self.home = self.hub.runtime.install_root
+        self.old = self.home / "versions" / "v1.2.1"
+        self.active = self.home / "versions" / "v1.2.2"
+        for folder in (self.old, self.active):
+            sample(folder, folder.name, b"fixture")
+        self.paths = replace(self.hub.runtime, install_root=self.active)
+        self.pointer = self.home / "active.json"
+        self.pointer.write_text(json.dumps(dict(active=self.active.name, previous=self.old.name)), "utf-8")
+
+    def test_discovers_only_old_install_commands_with_matching_birth(self):
+        from memhub.updates import _old_processes
+        from subprocess import list2cmdline
+
+        def row(pid, exe, script, *args):
+            command = list2cmdline([str(exe), "-B", "-u", "-X", "utf8", str(script), *args])
+            return dict(pid=pid, image=str(exe), command=command, birth="123450")
+
+        exe = self.old / "runtime/python.exe"
+        script = self.old / "hub.py"
+        root = str(self.root)
+        rows = [row(10, exe, script, "--root", root, "pet", "desktop", "run"),
+                row(11, exe.with_name("pythonw.exe"), script, "pet", "daemon", "run"),
+                row(12, exe, script, "mcp"),
+                row(13, self.active / "runtime/python.exe", script, "pet", "desktop", "run"),
+                row(14, self.home / "python.exe", script, "pet", "desktop", "run"),
+                row(15, exe, script, "search", "pet", "desktop", "run"),
+                row(16, exe, self.active / "hub.py", "pet", "daemon", "run"),
+                row(17, exe, script, "pet", "desktop", "status"),
+                row(18, exe, script, "pet", "daemon", "run")]
+        with patch("memhub.updates._process_rows", return_value=rows), \
+                patch("addons.pet.daemon._birth", side_effect=lambda pid: "123489" if pid == 18 else "123456"):
+            matches = _old_processes(self.paths, [self.old])
+        self.assertEqual([(p.kind, p.pid, p.root) for p in matches],
+                         [("desktop", 10, self.root), ("daemon", 11, None), ("mcp", 12, None)])
+
+    def test_restarts_only_when_old_desktop_exited_and_keeps_previous_version(self):
+        from memhub.updates import _OldProcess
+        daemon = _OldProcess(self.old.name, "daemon", 10, "21", self.root)
+        desktop = _OldProcess(self.old.name, "desktop", 11, "22", self.root)
+        for processes, restart in (([daemon], False), ([desktop, daemon], True)):
+            with self.subTest(restart=restart), patch("memhub.updates._old_processes", return_value=processes), \
+                    patch("memhub.updates._stop_old_pet", return_value=True) as stop, \
+                    patch("addons.pet.desktop.manager.start_desktop") as start:
+                result = cleanup_versions(self.paths)
+                self.assertTrue(result["pet_detected"])
+                self.assertEqual(result["pet_restarted"], restart)
+                self.assertEqual(start.call_args_list, [call(self.paths)] if restart else [])
+                self.assertEqual(stop.call_args_list, [call(self.paths, p) for p in ([daemon, desktop] if restart else [daemon])])
+                self.assertEqual(result["removed"], [])
+                self.assertTrue(self.old.is_dir())
+
+    def test_cleanup_distinguishes_pet_mcp_and_both(self):
+        from memhub.updates import _OldProcess
+        pet = _OldProcess(self.old.name, "desktop", 20, "21", self.root)
+        mcp = _OldProcess(self.old.name, "mcp", 30, "31", self.root)
+        for processes, sources in (([pet], ["pet"]), ([mcp], ["mcp"]), ([mcp, pet], ["mcp", "pet"])):
+            with self.subTest(sources=sources), patch("memhub.updates._old_processes", return_value=processes), \
+                    patch("memhub.updates._stop_old_pet", return_value=False) as stop, \
+                    patch("addons.pet.desktop.manager.start_desktop") as start:
+                result = cleanup_versions(self.paths)
+                self.assertEqual(result["busy_sources"], sources)
+                self.assertTrue(result["busy"])
+                self.assertEqual("MCP" in result["message"], "mcp" in sources)
+                self.assertEqual("桌宠" in result["message"], "pet" in sources)
+                self.assertEqual(stop.call_args_list, [call(self.paths, pet)] if pet in processes else [])
+                start.assert_not_called()
+
+    def test_stop_uses_verified_instance_and_leaves_other_profiles_alone(self):
+        from memhub.updates import _OldProcess, _stop_old_pet
+        daemon = _OldProcess(self.old.name, "daemon", 20, "21", self.root)
+        other = daemon._replace(root=self.root.parent / "other")
+        with patch("addons.pet.daemon._birth", side_effect=["21", "21", None]), \
+                patch("addons.pet.daemon.stop_daemon") as stop:
+            self.assertFalse(_stop_old_pet(self.paths, other))
+            self.assertTrue(_stop_old_pet(self.paths, daemon))
+        stop.assert_called_once_with(self.root, expected=(20, "21"))
 
 
 class DesktopTests(unittest.TestCase):

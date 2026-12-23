@@ -2424,16 +2424,18 @@ function renderUpdates(data) {
   renderOldVersionNotice();
   $('toggleMcpUpdates').textContent = data.mcp ? '关闭普通 MCP 周检' : '开启普通 MCP 周检';
   const summary = data.status === 'unknown' && data.last_attempt ? '暂时无法确认新版' + (release ? ' · 上次发现 ' + release.version : '') :
+    release && data.skipped ? '已跳过 ' + release.version :
     release && data.deferred_until ? '已暂缓至 ' + fmtDate(data.deferred_until) :
     release ? '发现稳定版 ' + release.version :
     data.status === 'current' ? '未发现更新的稳定版' : data.last_attempt ? '暂时无法确认新版' : '尚未检查';
   $('updateStatus').textContent = (data.channel === 'stable' ? '稳定版 ' : '预演版 ') + data.current +
     ' · ' + (data.enabled ? '每日检查已开启' : '自动检查已关闭') + ' · ' + summary;
   $('toggleUpdates').textContent = data.enabled ? '关闭每日检查' : '开启每日检查';
-  $('deferUpdates').hidden = !release || !!data.deferred_until || data.defer_count >= 2;
+  $('deferUpdates').hidden = !release || data.skipped || !!data.deferred_until || data.defer_count >= 2;
   $('preflightUpdates').hidden = !release || data.mode !== 'git';
   $('installUpdates').hidden = !release || data.mode !== 'desktop' || !data.desktop_host ||
     data.status !== 'available' || !release.package_sha256 || !release.manifest_sha256;
+  $('installLocalUpdate').hidden = !canInstallLocalUpdate(data);
   const info = $('releaseInfo');
   info.replaceChildren();
   if (data.last_success) info.appendChild(el('small', 'hint', '上次成功检查于 ' + fmtDate(data.last_success, true)));
@@ -2462,7 +2464,7 @@ function renderOldVersionNotice() {
 }
 
 async function loadUpdates(action, version) {
-  if (checkingUpdates || restarting || !state.overview.csrf_token) return;
+  if (checkingUpdates || restarting || activeUpdate || !state.overview.csrf_token) return;
   checkingUpdates = true;
   const controls = [$('checkUpdates'), $('toggleUpdates'), $('toggleMcpUpdates'), $('deferUpdates'),
     $('preflightUpdates'), $('installUpdates')];
@@ -2496,7 +2498,7 @@ async function loadUpdates(action, version) {
       await showPendingUpgradeWelcome();
     }
     if ((data.enabled || data.mode === 'desktop') &&
-        (action === 'enable' || (action === 'status' && updateProbeDue()))) {
+        (action === 'enable' || (action === 'status' && updateProbeDue() && !activeUpdate))) {
       renderUpdates(data);
       data = await api('/api/updates', {action: 'auto'});
       lastUpdateProbe = started;
@@ -2514,7 +2516,57 @@ async function loadUpdates(action, version) {
 
 let upgradeWelcomePending = false, claimingUpgradeWelcome = false, upgradeWelcomeClaimed = false;
 let claimedUpgradeWelcome = null;
-let updateAnnouncement = false, dialogVersion = null, dialogUpdating = false;
+let updateAnnouncement = false, updateDialogData = null, activeUpdate = null, skippingUpdate = false;
+
+function renderUpdateMarkdown(box, markdown) {
+  box.replaceChildren();
+  function appendInline(node, text, allowBold = true) {
+    const tokens = allowBold ? /`([^`\n]+)`|\*\*([^*\n]+)\*\*|__([^_\n]+)__/g : /`([^`\n]+)`/g;
+    let offset = 0;
+    for (let token = tokens.exec(text); token; token = tokens.exec(text)) {
+      node.append(document.createTextNode(text.slice(offset, token.index)));
+      if (token[1]) node.append(el('code', '', token[1]));
+      else {
+        const bold = el('strong');
+        appendInline(bold, token[2] || token[3], false);
+        node.append(bold);
+      }
+      offset = token.index + token[0].length;
+    }
+    node.append(document.createTextNode(text.slice(offset)));
+  }
+  let paragraph = [], list = null;
+  function flushParagraph() {
+    if (!paragraph.length) return;
+    const node = el('p');
+    appendInline(node, paragraph.join(' '));
+    box.append(node);
+    paragraph = [];
+  }
+  for (const line of markdown.split(/\r?\n/)) {
+    const heading = line.match(/^(#{1,3})[ \t]+(.+)/);
+    const bullet = line.match(/^\s*(?:[-+*]|(\d{1,9})[.)])[ \t]+(.+)/);
+    if (heading || bullet || !line.trim()) flushParagraph();
+    if (!bullet) list = null;
+    if (heading) {
+      const node = el('h' + (heading[1].length + 2));
+      appendInline(node, heading[2].trim());
+      box.append(node);
+    } else if (bullet) {
+      const tag = bullet[1] ? 'ol' : 'ul';
+      if (!list || list.tag !== tag) {
+        const node = el(tag);
+        if (bullet[1]) node.start = Number(bullet[1]);
+        box.append(node);
+        list = {node, tag};
+      }
+      const item = el('li');
+      appendInline(item, bullet[2]);
+      list.node.append(item);
+    } else if (line.trim()) paragraph.push(line.trim());
+  }
+  flushParagraph();
+}
 
 async function showPendingUpgradeWelcome() {
   if (state.page !== 'projects') return;
@@ -2524,7 +2576,9 @@ async function showPendingUpgradeWelcome() {
       const seen = await api('/api/updates', {action:'welcome_seen'});
       upgradeWelcomePending = false;
       upgradeWelcomeClaimed = true;
-      claimedUpgradeWelcome = seen.welcomed;
+      if (seen.welcomed) claimedUpgradeWelcome = {
+        version:seen.welcomed, notes:seen.welcome_notes || seen.current_notes
+      };
     } catch (err) {
       $('updateStatus').textContent = '无法确认版本 · ' + err.message;
     } finally {
@@ -2532,20 +2586,27 @@ async function showPendingUpgradeWelcome() {
     }
   }
   if (state.page === 'projects' && claimedUpgradeWelcome) {
-    renderUpgradeWelcome(claimedUpgradeWelcome);
+    renderUpgradeWelcome(claimedUpgradeWelcome.version, claimedUpgradeWelcome.notes);
     claimedUpgradeWelcome = null;
   }
 }
 
-function renderUpgradeWelcome(version) {
+function renderUpgradeWelcome(version, notes) {
   const box = $('upgradeWelcome');
-  const more = btn('查看更新亮点', () => {
-    const text = '固定五个入口，新增对话档案、关于我和加密换机备份。记忆管家可分别设置内置任务和模型，圆桌支持先转发任意网页席位。';
-    box.append(el('p', '', text));
-    more.disabled = true;
-  }, 'btn ghost sm');
-  box.replaceChildren(el('strong', '', '已升级至 ' + version), more,
-    btn('关闭', () => { box.hidden = true; }, 'btn ghost sm'));
+  box.replaceChildren(el('strong', '', '已升级至 ' + version));
+  if (typeof notes === 'string' && notes.trim()) {
+    const content = el('div', 'update-notes update-welcome-notes');
+    content.id = 'upgradeWelcomeNotes';
+    content.hidden = true;
+    const more = btn('查看更新亮点', () => {
+      if (content.hidden && !content.children.length) renderUpdateMarkdown(content, notes);
+      content.hidden = !content.hidden;
+      more.setAttribute('aria-expanded', String(!content.hidden));
+    });
+    more.setAttribute('aria-controls', content.id);
+    more.setAttribute('aria-expanded', 'false');
+    box.append(more, btn('关闭', () => { box.hidden = true; }), content);
+  } else box.append(btn('关闭', () => { box.hidden = true; }));
   box.hidden = false;
 }
 
@@ -2560,79 +2621,198 @@ async function announceUpdate(data) {
       if (updateReport && updateReport.release && updateReport.release.version === data.release.version) {
         updateReport.notify = false;
       }
-      openUpdateDialog(data);
+      if (!$('modal').open && !$('projectsDialog').open && !$('updateDialog').open &&
+          document.visibilityState === 'visible') openUpdateDialog(data);
     }
   } catch (err) { showToast(err.message); }
   finally { updateAnnouncement = false; }
 }
 
-function openUpdateDialog(data) {
+function canInstallLocalUpdate(data) {
+  return Boolean(data && data.desktop_host && data.mode === 'desktop');
+}
+
+function canInstallOnlineUpdate(data) {
+  return Boolean(canInstallLocalUpdate(data) && data.status === 'available' && data.release &&
+    data.release.package_sha256 && data.release.manifest_sha256);
+}
+
+function setUpdateControls() {
+  const busy = Boolean(activeUpdate || skippingUpdate);
+  for (const id of ['updateLater', 'updateClose', 'updateCancel', 'updateChooseLocal', 'updateLocalSubmit',
+    'updateLocalPath', 'updateLocalSha']) {
+    $(id).disabled = busy;
+  }
+  $('updateNow').disabled = busy || !canInstallOnlineUpdate(updateDialogData);
+}
+
+function openUpdateDialog(data, local = false) {
   const release = data && data.release;
-  if (!release || dialogUpdating) return;
-  dialogVersion = release.version;
-  $('updateDialogTitle').textContent = '发现新版本 ' + dialogVersion;
-  const box = $('updateHighlights');
-  box.replaceChildren(el('p', '', release.summary), el('p', 'hint', '兼容版本 · ' + release.source_versions),
-    el('p', 'hint', release.risk), el('p', 'hint', '更新后，重新连接 MCP 的客户端需重启才能使用新版。'));
-  const url = 'https://github.com/capricornus9527/multi-agent-memhub/releases/tag/' + release.version;
-  if (/^v\d{1,9}\.\d{1,9}\.\d{1,9}$/.test(release.version) && release.url === url) {
-    box.append(btn('复制发布说明地址', () => copyText(url, '已复制，请在浏览器打开'), 'btn ghost sm'));
+  if (activeUpdate || skippingUpdate || (local ? !canInstallLocalUpdate(data) : !release)) return;
+  updateDialogData = data;
+  $('updateDialogTitle').textContent = local ? '本地包升级' : '发现新版本';
+  $('updateVersionBlock').hidden = local;
+  $('updateHighlights').hidden = local;
+  if (!local) {
+    $('updateTargetVersion').textContent = release.version;
+    $('updateCurrentVersion').textContent = '当前版本 ' + data.current + '，新版本已可用。';
+    renderUpdateMarkdown($('updateHighlights'), release.body || release.summary || '暂无发布说明');
+    $('updateHighlights').scrollTop = 0;
   }
-  const canInstall = data.desktop_host && data.mode === 'desktop' && data.status === 'available' &&
-    release.package_sha256 && release.manifest_sha256;
-  $('updateNow').disabled = !canInstall;
-  $('updateNow').textContent = '立即更新并重启';
-  $('updateLater').hidden = !!data.deferred_until || data.defer_count >= 2;
-  $('updateProgress').hidden = true;
-  if (!canInstall) {
-    $('updateProgress').textContent = '请从桌面管理台检查新版及发布校验值。';
+  $('updateNowLabel').textContent = '立即更新';
+  $('updateNow').hidden = local;
+  $('updateLater').hidden = local || Boolean(data.skipped);
+  $('updateLocalForm').hidden = !local;
+  $('updateLocalPath').value = $('updateLocalSha').value = '';
+  renderUpdateProgress({});
+  if (!local && data.stage === 'failed' && (!data.release_url || data.release_url === release.release_url)) {
+    renderUpdateProgress(data);
+  } else if (!local && !canInstallOnlineUpdate(data)) {
     $('updateProgress').hidden = false;
+    $('updatePhase').textContent = '请从桌面管理台检查新版及发布校验值。';
+    showUpdateFallback(data);
   }
+  setUpdateControls();
   if (!$('updateDialog').open) $('updateDialog').showModal();
+  if (local) $('updateLocalPath').focus();
+}
+
+function showUpdateFallback(snapshot) {
+  const release = updateDialogData.release || {};
+  const url = [snapshot.asset_url, release.asset_url, snapshot.release_url, release.release_url, release.url]
+    .find(value => typeof value === 'string' && /^https:\/\/[^\s]+$/i.test(value));
+  const browser = $('updateBrowserDownload'), local = $('updateChooseLocal');
+  browser.hidden = !url;
+  browser.onclick = url ? async () => {
+    const copied = await copyText(url, '已复制下载地址，请在浏览器打开');
+    const status = $('updateDownloadStatus'), address = $('updateDownloadAddress');
+    status.textContent = copied ? '已复制下载地址，请在浏览器打开。' : '请复制下方地址，在浏览器打开。';
+    status.hidden = false;
+    address.hidden = copied;
+    if (!copied) {
+      address.value = url;
+      address.select();
+    }
+  } : null;
+  local.hidden = !canInstallLocalUpdate(updateDialogData) || !$('updateLocalForm').hidden;
+  $('updateFallback').hidden = browser.hidden && local.hidden;
+}
+
+function renderUpdateProgress(snapshot) {
+  const {stage, percent, downloaded_bytes:downloaded, total_bytes:total, speed_bps:speed, error_detail:error} = snapshot;
+  const phases = {downloading:'正在下载更新…', verifying:'正在校验更新包…',
+    extracting:'正在解压更新包…', switching:'校验通过，正在安全重启…', failed:'更新失败'};
+  $('updateProgress').hidden = !stage;
+  if (!stage) $('updatePhase').textContent = '';
+  else if ($('updatePhase').textContent !== phases[stage]) $('updatePhase').textContent = phases[stage];
+  const hasPercent = Number.isFinite(percent);
+  const metrics = $('updateTransfer'), bar = $('updateProgressBar');
+  metrics.hidden = !stage || (stage === 'failed' && !downloaded);
+  if (hasPercent) bar.value = Math.min(100, Math.max(0, percent));
+  else bar.removeAttribute('value');
+  const mb = bytes => (bytes / (1024 ** 2)).toFixed(2) + ' MB';
+  const rate = speed >= 1024 ** 2 ? (speed / (1024 ** 2)).toFixed(1) + ' MB/s' :
+    (Math.max(0, speed || 0) / 1024).toFixed(1) + ' KB/s';
+  $('updateMetrics').textContent = [
+    hasPercent ? percent + '%' : '',
+    '已下载 ' + mb(downloaded || 0) + ' / ' + (Number.isFinite(total) ? mb(total) : '总量未知'),
+    stage === 'downloading' ? rate : ''
+  ].filter(Boolean).join(' · ');
+  $('updateFailure').hidden = !error;
+  if ($('updateFailure').textContent !== (error || '')) $('updateFailure').textContent = error || '';
+  $('updateFallback').hidden = true;
+  $('updateDownloadStatus').hidden = $('updateDownloadAddress').hidden = true;
+  if (stage === 'failed') {
+    $('updateNowLabel').textContent = '重试更新';
+    showUpdateFallback(snapshot);
+  }
 }
 
 $('updateEntry').onclick = () => {
   if (updateReport && updateReport.cockpit) openUpdateDialog(updateReport);
   else $('stableNotice').onclick();
 };
-$('updateClose').onclick = () => { if (!dialogUpdating) $('updateDialog').close(); };
-$('updateDialog').oncancel = event => { if (dialogUpdating) event.preventDefault(); };
+$('updateClose').onclick = $('updateCancel').onclick = () => {
+  if (!activeUpdate && !skippingUpdate) $('updateDialog').close();
+};
+$('updateDialog').oncancel = event => { if (activeUpdate || skippingUpdate) event.preventDefault(); };
 $('updateLater').onclick = async () => {
-  if (!dialogVersion || dialogUpdating) return;
+  if (!updateDialogData || !updateDialogData.release || activeUpdate || skippingUpdate) return;
+  skippingUpdate = true;
+  setUpdateControls();
   try {
-    renderUpdates(await v3Post('/api/updates', 'defer', {version:dialogVersion}));
+    renderUpdates(await v3Post('/api/updates', 'skip', {version:updateDialogData.release.version}));
     $('updateDialog').close();
   } catch (err) {
     $('updateProgress').hidden = false;
-    $('updateProgress').textContent = err.message;
+    $('updateFailure').hidden = false;
+    $('updateFailure').textContent = err.message;
+  } finally {
+    skippingUpdate = false;
+    setUpdateControls();
   }
 };
-$('updateNow').onclick = async () => {
-  if (dialogUpdating || !dialogVersion) return;
-  dialogUpdating = true;
-  const progress = $('updateProgress'), controls = [$('updateNow'), $('updateLater'), $('updateClose')];
-  const phases = {download:'正在下载更新…', verify:'正在校验 SHA-256 和兼容性…', restart:'校验通过，正在安全重启…'};
-  controls.forEach(button => { button.disabled = true; });
-  progress.hidden = false;
-  progress.textContent = phases.download;
+
+async function installFromUpdateDialog(action, options) {
+  if (activeUpdate) return;
+  const operation = activeUpdate = {polling:false};
+  let snapshot = {stage:action === 'install' ? 'downloading' : 'verifying'};
+  setUpdateControls();
+  renderUpdateProgress(snapshot);
+  function fail(detail) {
+    window.clearInterval(timer);
+    activeUpdate = null;
+    restarting = false;
+    renderUpdateProgress(Object.assign({}, snapshot, {stage:'failed', error_detail:detail}));
+    setUpdateControls();
+  }
   const timer = window.setInterval(async () => {
+    if (operation.polling) return;
+    operation.polling = true;
     try {
       const data = await api('/api/updates');
-      if (dialogUpdating && phases[data.update_phase]) progress.textContent = phases[data.update_phase];
-    } catch (_) { /* 下载请求负责上报错误。 */ }
-  }, 350);
+      if (activeUpdate !== operation || !data.stage) return;
+      if (data.stage === 'failed') {
+        if (restarting) {
+          snapshot = data;
+          fail(data.error_detail || '无法重启管理台，请重试。');
+        }
+        return;
+      }
+      if (restarting && data.stage !== 'switching') return;
+      snapshot = data;
+      renderUpdateProgress(snapshot);
+    } catch (_) { /* 下载请求负责上报错误，重启期间服务可能短暂中断。 */ }
+    finally { operation.polling = false; }
+  }, 500);
   try {
-    const report = await v3Post('/api/updates', 'install', {version:dialogVersion});
+    const report = await v3Post('/api/updates', action, options);
     restarting = report.restarting;
-    progress.textContent = phases.restart;
+    if (!restarting) throw new Error('更新未能启动，请重试。');
+    renderUpdateProgress(Object.assign({}, snapshot, {stage:'switching', percent:100,
+      downloaded_bytes:snapshot.total_bytes || snapshot.downloaded_bytes, speed_bps:0, error_detail:null}));
   } catch (err) {
-    progress.textContent = err.message;
-    $('updateNow').textContent = '重试更新';
-  } finally {
-    window.clearInterval(timer);
-    dialogUpdating = restarting;
-    controls.forEach(button => { button.disabled = restarting; });
+    fail(err.message);
   }
+}
+
+$('updateNow').onclick = () => {
+  if (canInstallOnlineUpdate(updateDialogData)) {
+    return installFromUpdateDialog('install', {version:updateDialogData.release.version});
+  }
+};
+$('installLocalUpdate').onclick = () => openUpdateDialog(updateReport, true);
+$('updateChooseLocal').onclick = () => {
+  $('updateLocalForm').hidden = false;
+  $('updateChooseLocal').hidden = true;
+  $('updateFallback').hidden = $('updateBrowserDownload').hidden;
+  $('updateLocalPath').focus();
+};
+$('updateLocalForm').onsubmit = event => {
+  event.preventDefault();
+  const path = $('updateLocalPath').value.trim(), sha256 = $('updateLocalSha').value.trim();
+  if (!path || !canInstallLocalUpdate(updateDialogData)) return;
+  return installFromUpdateDialog('install_local', sha256 ? {path, sha256} : {path});
 };
 
 $('checkUpdates').onclick = () => confirmAction('检查稳定版',
@@ -4534,8 +4714,8 @@ let patrolReason = '', stewardBusy = false;
 function stewardError(err) {
   const box = $('stewardError');
   const suggestion = err.suggestion || (err.code === 'CLI_REVERIFY_REQUIRED' || err.code === 'CLI_ERROR'
-    ? '请在对应模型卡片点击「重新核验 CLI」。' : '请检查当前设置或刷新页面后重试。');
-  box.textContent = err.message + ' ' + suggestion;
+    ? '请在模型卡片点击「重新检测 CLI」。' : '请检查设置或刷新后重试。');
+  box.textContent = stewardDiagnostic(err.message) + ' ' + stewardDiagnostic(suggestion);
   box.hidden = false;
 }
 
@@ -4566,9 +4746,10 @@ async function stewardAction(action, options, onError) {
     const policy = data.policy, configured = data.status !== 'disabled' && !!data.host;
     if (response) patrolReason = response.reason || (response.logs || []).map(log => log.reason).filter(Boolean).join(' · ')
       || (response.status === 'unchanged' ? '没有变化。' : '');
-    note.textContent = patrolReason +
-      ' 上次巡检 ' + fmtDate(data.last_run, true) + ' · 每次最多 20 条 · 本机后台或手动触发';
+    note.textContent = [stewardDiagnostic(patrolReason), '上次整理 ' + fmtDate(data.last_run, true),
+      '每次最多 20 条'].filter(Boolean).join(' · ');
     const box = $('stewardSettings'), form = el('div','row wrap gap-xs'), scopes = el('div','row wrap gap-xs');
+    scopes.appendChild(el('strong', '', '整理项目'));
     const hosts = data.hosts.map(h => [h.id, h.name]);
     const host = v3Select(hosts, data.host, el('select','select-sm'));
     host.disabled = configured;
@@ -4597,11 +4778,11 @@ async function stewardAction(action, options, onError) {
       label.appendChild(input);
       form.appendChild(label);
     }
-    field('enabled','管理台空闲巡检');
+    field('enabled','空闲自动整理');
     field('interval_hours','巡检间隔（1–168 小时）',1,168);
     field('cooldown_minutes','对话冷却（分钟）',0,1440);
     field('min_remaining','剩余额度下限（%）',1,100);
-    field('auto_upgrade','L3 · 自动精核（每周期最多一次）');
+    field('auto_upgrade','自动复核（每周期最多 1 次）');
     const buttons = el('div','row wrap gap-xs');
     buttons.appendChild(stewardButton(configured ? '保存巡检设置' : '启用管家', function () {
       const changes = {};
@@ -4613,14 +4794,14 @@ async function stewardAction(action, options, onError) {
     }, 'btn primary sm'));
     if (configured) buttons.append(stewardButton('立即巡检', () => stewardAction('patrol')),
       stewardButton('停用管家', () => stewardAction('disable', {host:data.host})));
-    box.replaceChildren(v3Label('巡检授权宿主', host), scopes,
-      el('small','hint','作用域决定要巡检的记忆。L1 在本机核验证据与到期项。'), form, buttons);
+    box.replaceChildren(v3Label('授权宿主', host), scopes,
+      el('small','hint','仅检查所选项目；到期检查在本地完成，不消耗额度。'), form, buttons);
     scopes.setAttribute('role', 'group');
-    scopes.setAttribute('aria-label', '巡检作用域');
+    scopes.setAttribute('aria-label', '整理项目');
     const recent = $('stewardRecent'), cards = $('stewardCards');
     recent.replaceChildren();
     cards.replaceChildren();
-    const actions = {merge:'归并重复事实', draft:'L0 导航草稿', expiry:'到期归档', review:'标复查', level:'调整约束', git:'更新 HEAD', rule:'规则建议', correct:'更正', conflict:'冲突裁决'};
+    const actions = {merge:'归并重复事实', draft:'项目概览草稿', expiry:'到期归档', review:'标复查', level:'调整约束', git:'更新 Git 版本', rule:'规则建议', correct:'更正', conflict:'冲突裁决'};
     function control(title, op, item) {
       const params = {entry_id:item.id};
       if (op === 'accept') params.proposal_rev = item.proposal_rev;
@@ -4628,7 +4809,8 @@ async function stewardAction(action, options, onError) {
     }
     data.recent.forEach(function (item) {
       const row = el('div','row wrap gap-xs');
-      row.appendChild(el(item.level === 'L3' ? 'mark' : 'span','',fmtDate(item.time,true) + ' · ' + item.level + ' ' + actions[item.action] + ' · ' + item.title));
+      row.appendChild(el(item.level === 'L3' ? 'mark' : 'span','',
+        [fmtDate(item.time,true), actions[item.action], stewardDiagnostic(item.title)].filter(Boolean).join(' · ')));
       if (item.body) row.appendChild(el('pre','',item.body));
       row.appendChild(item.undone ? el('small','hint','已撤回') : control('一键撤回','undo',item));
       recent.appendChild(row);
@@ -4636,15 +4818,16 @@ async function stewardAction(action, options, onError) {
     Object.keys(data.checks).forEach(function (mid) {
       const check = data.checks[mid];
       if (check.due || check.evidence.length || check.git_changed) recent.appendChild(el('small','hint',
-        (check.title || mid) + (check.due ? ' · 到期复查' : '') + (check.git_changed ? ' · HEAD 已变化' : '') + ' ' + check.evidence.join(' / ')));
+        stewardDiagnostic(check.title || mid) + (check.due ? ' · 到期复查' : '') +
+        (check.git_changed ? ' · Git 版本已变化' : '') + ' ' + check.evidence.map(stewardDiagnostic).join(' / ')));
     });
     data.proposals.forEach(function (item) {
       const row = el('div','stack'), choice = item.choice;
-      row.appendChild(el('strong','',item.title + ' · ' + actions[choice.action] + (item.reviewed ? ' · 已精核' : '')));
+      row.appendChild(el('strong','',stewardDiagnostic(item.title) + ' · ' + actions[choice.action] + (item.reviewed ? ' · 已复核' : '')));
       row.appendChild(el('small','hint',item.scope + ' · 当前约束 ' + item.constraint_level + ' · ' + item.excerpt));
       row.appendChild(el('pre','',choice.body || choice.constraint_level || choice.target || ''));
       const tools = el('div','row wrap gap-xs');
-      tools.append(control('一键采纳','accept',item), control('一键忽略','ignore',item), control('用强模型精核','refine',item));
+      tools.append(control('一键采纳','accept',item), control('一键忽略','ignore',item), control('用复核模型复核','refine',item));
       row.appendChild(tools);
       cards.appendChild(row);
     });
@@ -5033,20 +5216,27 @@ $('archiveImport').onclick = () => confirmAction('导入 ChatGPT 导出包', '�
 
 /* ==================== 记忆管家、平台与备份 ==================== */
 function stewardDiagnostic(text) {
-  return typeof text === 'string' ? text.replace(
-    /\b(?:HubError|RuntimeError|OSError|ValueError|TimeoutError|PermissionError|FileNotFoundError|CalledProcessError|TimeoutExpired|TypeError|KeyError)\b/g,
-    '操作未完成，请重新核验'
-  ) : '';
+  return typeof text === 'string' ? text
+    .replace(/\b(?:HubError|RuntimeError|OSError|ValueError|TimeoutError|PermissionError|FileNotFoundError|CalledProcessError|TimeoutExpired|TypeError|KeyError)\b/g, '操作未完成')
+    .replace(/重新核验 CLI/g, '重新检测 CLI')
+    .replace(/无效\s*JSON/g, '无法识别的结果')
+    .replace(/(?:项目 )?(?:L0 )?导航草稿/g, '项目概览草稿')
+    .replace(/(?:\bL2\b\s*模型|\bL2\b)/g, '日常模型')
+    .replace(/(?:\bL3\b\s*模型|\bL3\b)/g, '复核模型')
+    .replace(/\bDreaming\b/g, '深度回顾')
+    .replace(/\bHEAD\b/g, 'Git 版本') : '';
 }
 
 function stewardStatus(item) {
-  const states = {ok:'正常', disabled:'已停用', cooldown:'冷却中', quota_error:'额度查询故障',
+  const states = {ok:item.last_success ? '正常' : '尚无运行记录', error:'上次出错',
+    disabled:'已关闭', cooldown:'等待冷却', quota_error:'额度检测异常',
     paused_quota:'额度不足，已暂停', paused:'已暂停'};
-  const status = item.runtime_state === 'ok' && !item.last_success ? '尚无运行记录' :
-    states[item.runtime_state] || item.runtime_state || '尚未运行';
-  return el('p', 'hint', ['运行 ' + status,
+  const runtime = item.enabled === false ? 'disabled' :
+    item.runtime_state === 'disabled' ? 'error' : item.runtime_state;
+  return el('p', 'hint', [states[runtime] || '尚未运行',
     item.last_success ? '上次成功 ' + fmtDate(item.last_success, true) : '',
-    item.backlog ? '积压 ' + item.backlog + ' 项' : '', stewardDiagnostic(item.reason)].filter(Boolean).join(' · '));
+    item.backlog ? '待处理 ' + item.backlog + ' 项' : '',
+    item.reason === '开关已关闭' ? '' : stewardDiagnostic(item.reason)].filter(Boolean).join(' · '));
 }
 
 function v3Check(checked) {
@@ -5082,6 +5272,8 @@ function discoverStewardModels(platform, appDataDir, refresh) {
 function renderModels(data, destination) {
   destination.replaceChildren();
   for (const [level, item] of Object.entries(data)) {
+    const title = level === 'L2' ? '日常模型' : '复核模型';
+    const subtitle = level === 'L2' ? '深度回顾与常规整理' : '重要建议二次把关';
     const platform = v3Select(v3Platforms, item.platform);
     const models = v3Select([['', '跟随平台默认'], ...(item.model ? [[item.model, item.model]] : [])], item.model);
     const custom = el('input'), note = el('p', 'hint');
@@ -5116,10 +5308,10 @@ function renderModels(data, destination) {
         const options = [['', '跟随平台默认'], ...Array.from(evidence, ([id, tags]) => [id, id + ' · ' + tags.join(' / ')])];
         if (selected && !evidence.has(selected)) options.push([selected, selected + ' · 当前设置']);
         v3Select(options, selected, models);
-        note.textContent = (report.errors || []).join(' · ');
+        note.textContent = (report.errors || []).map(stewardDiagnostic).join(' · ');
       } catch (err) {
         if (request === revision) {
-          note.textContent = err.message + ' ' + (err.suggestion || '请刷新模型或重新核验 CLI。');
+          note.textContent = stewardDiagnostic(err.message + ' ' + (err.suggestion || '请刷新模型或重新检测 CLI。'));
         }
       } finally {
         if (request === revision) models.disabled = refreshModels.disabled = false;
@@ -5132,8 +5324,8 @@ function renderModels(data, destination) {
       return discover('');
     };
     models.onchange = () => { custom.value = ''; };
-    const quota = {ok:'额度探针可用', quota_error:'额度查询故障，请检查宿主连接',
-      quota_unexposed:'平台未提供余额接口，按本地上限运行'};
+    const quota = {ok:'额度检测正常', quota_error:'额度检测异常',
+      quota_unexposed:'按本地用量上限运行'};
     const status = el('div', 'stack-sm');
     function showStatus(result) {
       status.replaceChildren(stewardStatus(result), el('p', 'hint', quota[result.quota_state] || '额度尚未核验'));
@@ -5146,9 +5338,9 @@ function renderModels(data, destination) {
       $('stewardError').hidden = true;
       try {
         const report = await v3Post('/api/steward', 'probe_model', {level, platform:platformAtStart, refresh});
-        if (platformAtStart === platform.value) showStatus(report);
+        if (platformAtStart === platform.value) showStatus(Object.assign({enabled:item.enabled}, report));
       } catch (err) {
-        if (platformAtStart === platform.value) status.replaceChildren(el('p', 'hint', err.message));
+        if (platformAtStart === platform.value) status.replaceChildren(el('p', 'hint', stewardDiagnostic(err.message)));
         throw err;
       } finally {
         checking = false;
@@ -5157,17 +5349,16 @@ function renderModels(data, destination) {
     const refreshModels = btn('刷新模型', function () {
       if (!this.disabled && !stewardBusy) return discover(models.value, true);
     });
-    const card = v3Card(level + (level === 'L2' ? ' · 日常整理' : ' · 重要复核'),
-      v3Label('启用', enabled), status,
+    const card = v3Card(title, el('p', 'hint', subtitle), v3Label('启用', enabled), status,
       v3Label('平台', platform), v3Label('模型', models), v3Label('自定义模型 ID', custom), note,
       v3Label('每日调用上限', daily), v3Label('每次字符上限', maxChars), v3Label('每日字符上限', chars),
-      stewardButton('保存 ' + level, () => stewardAction('configure_groups', {models:{[level]:{
+      stewardButton('保存设置', () => stewardAction('configure_groups', {models:{[level]:{
         platform:platform.value, model:platform.value === 'dsh' ? 'default' : custom.value.trim() || models.value,
         enabled:enabled.checked,
         daily_calls:Number(daily.value), max_chars:Number(maxChars.value), daily_chars:Number(chars.value)
-      }}}, err => status.replaceChildren(el('p', 'hint', err.message))), 'btn primary sm'),
+      }}}, err => status.replaceChildren(el('p', 'hint', stewardDiagnostic(err.message)))), 'btn primary sm'),
       refreshModels, stewardButton('核验额度', () => checkCli(false)),
-      stewardButton('重新核验 CLI', () => checkCli(true)));
+      stewardButton('重新检测 CLI', () => checkCli(true)));
     destination.append(card);
     if (state.page === 'steward') discover(item.model);
   }
@@ -5185,22 +5376,31 @@ $('newPatrolPrompt').onclick = () => patrolPrompt();
 function renderStewardGroups(data) {
   const builtin = $('builtinCards'), tasks = $('patrolCards');
   builtin.replaceChildren();
-  for (const [key, label] of [['timeline', '近期对话时间线'], ['dreaming', 'Dreaming 整合与深度回顾'],
-    ['live_brief_sync', '活跃简报同步']]) {
+  for (const [key, label, subtitle] of [['timeline', '对话时间线', '同步各端历史对话'],
+    ['dreaming', '深度回顾', '空闲分批提炼历史记忆'],
+    ['live_brief_sync', '简报同步', '同步项目背景到各工具']]) {
     const item = data.builtin[key];
     const active = v3Check(item.enabled);
-    const card = v3Card(label, v3Label('开启', active));
+    const card = v3Card(label, el('p', 'hint', subtitle), v3Label('开启', active));
     if (key === 'dreaming') {
       const progress = item.progress || {};
+      const failed = progress.failed || 0;
       const error = item.current_error || progress.current_error || {};
+      const failure = failed > 0 && progress.last_failure;
       const reason = [error.message, progress.error, item.reason].map(stewardDiagnostic).find(Boolean);
+      const lastFailure = stewardDiagnostic(failure && failure.message);
       card.append(stewardStatus(Object.assign({}, item, {backlog:0, reason:''})));
-      card.append(el('p', 'hint', [progress.paused ? '深度回顾已暂停' : '深度回顾',
+      card.append(el('p', 'hint', [progress.paused ? '已暂停' : '',
         '已覆盖 ' + (progress.covered || 0),
-        '待处理 ' + (typeof progress.pending === 'number' ? progress.pending : item.backlog || 0)].join(' · ')),
-      stewardButton(progress.paused ? '继续深度回顾' : '暂停深度回顾', () =>
-        stewardAction(progress.paused ? 'dreaming_resume' : 'dreaming_pause'), 'btn ghost sm'));
+        '待处理 ' + (typeof progress.pending === 'number' ? progress.pending : item.backlog || 0),
+        failed > 0 ? '异常 ' + failed : ''].filter(Boolean).join(' · ')));
+      const actions = el('div', 'row wrap gap-xs');
+      actions.append(stewardButton(progress.paused ? '继续深度回顾' : '暂停深度回顾', () =>
+        stewardAction(progress.paused ? 'dreaming_resume' : 'dreaming_pause')));
+      if (failed > 0) actions.append(stewardButton('重试异常项', () => stewardAction('dreaming_retry_failed')));
+      card.append(actions);
       if (reason) card.append(el('p', 'hint', [reason, stewardDiagnostic(error.suggestion)].filter(Boolean).join(' ')));
+      if (lastFailure && lastFailure !== reason) card.append(el('p', 'hint', lastFailure));
     } else card.append(stewardStatus(item));
     if (key === 'live_brief_sync') {
       const tier = v3Select([['compact', '精简'], ['standard', '标准'], ['rich', '充裕']], item.tier);
@@ -5224,11 +5424,11 @@ function renderStewardGroups(data) {
   }
   renderModels(data.models, $('modelCards'));
   tasks.replaceChildren();
-  if (!data.custom_patrols.length) tasks.append(el('p', 'hint', '暂无自定义任务'));
+  if (!data.custom_patrols.length) tasks.append(el('p', 'hint', '暂无自定义巡查'));
   for (const item of data.custom_patrols) {
     const task_id = item.task_id;
     const enabled = v3Check(item.enabled), interval = v3Number(item.interval_minutes, 1, 43200);
-    const platform = v3Select([['', '继承 L2'], ...v3Platforms], item.platform || '');
+    const platform = v3Select([['', '跟随日常模型'], ...v3Platforms], item.platform || '');
     const model = el('input'), output = el('div', 'stack-sm');
     model.value = item.model || '';
     const usesDsh = () => (platform.value || (data.models.L2 || {}).platform) === 'dsh';

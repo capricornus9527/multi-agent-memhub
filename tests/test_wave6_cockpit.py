@@ -21,7 +21,7 @@ def cockpit_script(scenario):
     return run_dialog_script("""
         function node() {
           return {children: [], value: '', dataset: {}, setAttribute() {}, removeAttribute() {}, addEventListener() {},
-            scrollIntoView() {}, showModal() { this.open = true; }, close() { this.open = false; },
+            scrollIntoView() {}, focus() {}, showModal() { this.open = true; }, close() { this.open = false; },
             appendChild(child) { this.children.push(child); return child; },
             contains(target) { return this === target || this.children.some(child => child.contains(target)); },
             matches(selector) { return selector.split(', ').includes(this.tag); },

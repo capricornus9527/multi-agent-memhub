@@ -62,6 +62,8 @@ _STATUS = {
     "RECOVERY_REQUIRED": 409,
     "RULE_CONFLICT": 409, "CLI_REVERIFY_REQUIRED": 409,
     "UNAVAILABLE": 503, "CLI_ERROR": 502, "CANCELLED": 499, "TIMEOUT": 504,
+    "UPDATE_CONNECTION": 503, "UPDATE_TIMEOUT": 504, "UPDATE_HTTP": 502,
+    "UPDATE_CHECKSUM": 422, "UPDATE_EXTRACT": 422, "UPDATE_SWITCH": 503,
 }
 
 
@@ -1436,7 +1438,15 @@ def _write(server, route, key, body):
         refresh = body.get("refresh", False)
         if type(refresh) is not bool:
             invalid("refresh 须为布尔值")
-        return server.hub.probe_platform(body["platform_id"], refresh=refresh)
+        hub = server.hub
+        report = hub.probe_platform(body["platform_id"], refresh=refresh)
+        if report["cli"]["status"] == "available":
+            from . import history_sources, steward
+            platform = report["id"]
+            if refresh and platform in history_sources.CLI_CACHE_PLATFORMS:
+                history_sources.executable(hub.runtime, platform, refresh=True)
+            steward.clear_platform_quota_errors(hub, platform)
+        return report
     if route == "archive_backup":
         return _backup_write(server.hub, body)
     if route == "steward":
@@ -1446,10 +1456,14 @@ def _write(server, route, key, body):
             invalid("请确认管家操作")
         params = {k: v for k, v in body.items() if k not in ("action", "confirm")}
         hub = server.hub
-        if action in ("dreaming_pause", "dreaming_resume") and not params:
+        if action in ("dreaming_pause", "dreaming_resume", "dreaming_retry_failed") and not params:
             from .dreaming import Dreaming
             _confirmed(hub, body)
             dream = Dreaming(hub)
+            if action == "dreaming_retry_failed":
+                result = dream.retry_failed()
+                steward.dreaming_result(hub)
+                return result
             return dream.pause() if action == "dreaming_pause" else dream.resume()
         if action in ("title_lock", "title_undo"):
             from .title_patrol import TitlePatrol
@@ -1574,12 +1588,18 @@ def _write(server, route, key, body):
     if route == "updates":
         action = body.get("action")
         fields = {"action"}
-        if action in ("enable", "mcp_enable", "check", "defer", "install"):
+        if action in ("enable", "mcp_enable", "check", "defer", "skip", "install", "install_local"):
             if body.get("confirm") is not True:
                 invalid("请先确认版本检查操作")
             fields.add("confirm")
-            if action in ("defer", "install"):
+            if action in ("defer", "skip", "install"):
                 fields.add("version")
+            if action == "install_local":
+                fields.add("path")
+                if "sha256" in body:
+                    if not isinstance(body["sha256"], str):
+                        invalid("发布页 SHA-256 须为字符串")
+                    fields.add("sha256")
         elif action in ("shown", "preflight"):
             fields.add("version")
         elif action not in ("disable", "mcp_disable", "auto", "welcome_seen"):
@@ -1709,7 +1729,10 @@ class _Server(ThreadingHTTPServer):
         self.hub = hub
         self.desktop_host = desktop_host
         self.update_pending = False
+        self.update_progress = {}
         self.cleanup_message = ""
+        self.cleanup_busy_sources = []
+        self.startup_update_cleanup = False
         self.desktop_dir = desktop_dir
         self.catalog_http_opener = catalog_http_opener
         self.directory_picker = launcher.pick_directory if directory_picker is None else directory_picker
@@ -1764,39 +1787,67 @@ class _Server(ThreadingHTTPServer):
     def updates(self, action="status", **options):
         from . import updates
         paths = self.hub.runtime
-        if action == "install":
+        if action in ("install", "install_local"):
             if not self.desktop_host:
                 raise HubError("FORBIDDEN", "请通过 MemoBridge.exe 打开管理台后再更新")
             with self.condition:
                 if self.update_pending:
                     raise HubError("CONFLICT", "正在下载或重启，请稍候")
                 self.update_pending = True
+                self.update_progress = updates.progress_state()
+                self.update_progress["stage"] = "downloading" if action == "install" else "verifying"
             try:
-                def progress(phase):
-                    self.update_phase = phase
+                def progress(snapshot):
+                    with self.condition:
+                        self.update_progress.update(snapshot)
 
-                progress("download")
-                staged = updates.stage_update(paths, options["version"], progress=progress)
-                progress("restart")
+                if action == "install":
+                    staged = updates.stage_update(paths, options["version"], progress=progress)
+                else:
+                    staged = updates.stage_local_update(paths, options["path"],
+                                                        sha256_digest=options.get("sha256"), progress=progress)
+                progress(dict(stage="switching", speed_bps=0, error_detail=None))
                 # 只有桌面窗口能接收此行，在 Web 子进程的 Job Object 外启动更新器。
-                print(compact(staged), flush=True)
+                try:
+                    print(compact(staged), flush=True)
+                except OSError as exc:
+                    raise HubError("UPDATE_SWITCH", "无法通知桌面更新器切换版本，请重新打开管理台后重试。") from exc
+            except HubError as exc:
+                with self.condition:
+                    self.update_progress.update(stage="failed", speed_bps=0, error_detail=exc.message, error_code=exc.code)
+                    self.update_pending = False
+                raise
             except Exception:
                 with self.condition:
+                    self.update_progress.update(stage="failed", speed_bps=0, error_detail="更新处理失败，请重新打开管理台后重试。")
                     self.update_pending = False
-                    self.update_phase = None
                 raise
             return dict(restarting=True)
         report = updates.run(paths, action, **options)
         if action == "preflight":
             return report
-        if action == "auto" and report["mode"] == "desktop" and not self.update_pending:
+        if (action == "auto" and report["mode"] == "desktop" and not self.update_pending
+                and not self.startup_update_cleanup):
             # 关闭联网检查时仍维护本机目录。占用提示保留到下次巡检，普通 GET 不触发清理。
             try:
-                self.cleanup_message = updates.cleanup_versions(paths)["message"]
+                self._cleanup_versions()
             except (OSError, HubError):
                 self.cleanup_message = "旧版本目录暂未清理，将在下次空闲时重试。"
-        return dict(report, desktop_host=self.desktop_host, cleanup_message=self.cleanup_message,
-                    update_phase=getattr(self, "update_phase", None))
+        with self.condition:
+            progress = dict(updates.progress_state(), **self.update_progress)
+        if not progress["stage"] and report.get("release"):
+            progress.update({key: report["release"][key] for key in ("asset_url", "release_url")})
+        phase = {"downloading": "download", "verifying": "verify", "extracting": "verify", "switching": "restart"}
+        return dict(report, **progress, desktop_host=self.desktop_host, cleanup_message=self.cleanup_message,
+                    cleanup_busy_sources=self.cleanup_busy_sources, update_phase=phase.get(progress["stage"]))
+
+    def _cleanup_versions(self):
+        from .updates import cleanup_versions
+        result = cleanup_versions(self.hub.runtime)
+        if not result.get("deferred"):
+            self.cleanup_message = result["message"]
+            self.cleanup_busy_sources = result.get("busy_sources", [])
+        return result
 
     def serve_forever(self, poll_interval=0.1):
         with self.condition:
@@ -1830,8 +1881,13 @@ class _Server(ThreadingHTTPServer):
 
     def _watch_host(self, stream):
         with suppress(OSError):
-            while stream.read(1):
-                pass
+            while signal := stream.read(1):
+                if signal == b"F":
+                    with self.condition:
+                        if self.update_progress.get("stage") == "switching":
+                            self.update_progress.update(stage="failed", error_code="UPDATE_SWITCH",
+                                                        error_detail="桌面更新器未能启动，无法切换版本。请重试。")
+                            self.update_pending = False
         with self.condition:
             if self.stopping:
                 return
@@ -2282,7 +2338,8 @@ class _Handler(BaseHTTPRequestHandler):
         if status == 500:
             code, message = "INTERNAL_ERROR", "管理台处理请求失败"
         headers = {"Allow": self.allow} if status == 405 else None
-        error = dict(code=code, message=message, retryable=status == 503)
+        error = dict(code=code, message=message, retryable=status == 503 or code in
+                     ("UPDATE_TIMEOUT", "UPDATE_CONNECTION"))
         try:
             self._json({"ok": False, "error": error}, status, headers)
             if self.close_connection and self.command in ("POST", "DELETE"):
@@ -2335,11 +2392,27 @@ def _start_pet_desktop(root):
         start_desktop(root)
 
 
-def _autostart(server, root):
+def _autostart(server, root, enabled=True):
     try:
-        _start_pet_desktop(root)
+        if server.startup_update_cleanup:
+            # 新窗口可先通过健康检查。独立更新器释放锁并提交指针后，再移交桌宠。
+            deadline = monotonic() + 70
+            saw_pet = False
+            while not server.stop_event.is_set():
+                result = server._cleanup_versions()
+                saw_pet |= result.get("pet_detected", False)
+                if not result["deferred"] and not result.get("retry_pet"):
+                    if not result["active"] or saw_pet or "unknown" in result.get("busy_sources", []):
+                        return
+                    break
+                if monotonic() >= deadline or server.stop_event.wait(0.5):
+                    return
+        if enabled:
+            _start_pet_desktop(root)
     except Exception:
         server.pet_start_error = "浮窗未能自动启动，请在办公区核对设置或手动重试。"
+    finally:
+        server.startup_update_cleanup = False
 
 
 def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
@@ -2360,9 +2433,13 @@ def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
             result = open_window(server.url, app_mode=app_mode)
             if isinstance(result, dict) and result.get("opened") is False:
                 raise HubError("IO_ERROR", "无法打开浏览器，请检查默认浏览器设置")
+        from .config import desktop_root
+        server.startup_update_cleanup = desktop_root(hub.runtime.install_root) is not None
+        enabled = False
         if autostart_pet:
             with suppress(Exception):
                 from addons.pet.protocol import is_enabled, permission
-                if is_enabled(hub.root) and permission(hub.root, "background"):
-                    threading.Thread(target=_autostart, args=(server, hub.root), daemon=True).start()
+                enabled = is_enabled(hub.root) and permission(hub.root, "background")
+        if enabled or server.startup_update_cleanup:
+            threading.Thread(target=_autostart, args=(server, hub.root, enabled), daemon=True).start()
         server.serve_forever()

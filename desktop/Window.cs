@@ -337,6 +337,11 @@ internal sealed class HubWindow : DpiForm
                     ExitWindow();
                 }
                 catch (Exception error) {
+                    try {
+                        var control = server.StandardInput.BaseStream;
+                        control.WriteByte((byte)'F');
+                        control.Flush();
+                    } catch (IOException) { } catch (InvalidOperationException) { }
                     legacyNotice.Text = "更新未启动，当前版本可继续使用。请重新打开管理台后重试。\n" + error.Message;
                     legacyNotice.Show();
                     RestoreWindow();

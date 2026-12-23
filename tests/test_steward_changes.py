@@ -12,6 +12,47 @@ from tests.common import ENTRY, FLAGS, PYTHON, HubCase, environment
 
 
 class StewardChanges(HubCase):
+    def test_save_state_retries_windows_sharing_violations_with_same_temp(self):
+        from memhub import coordination
+
+        path = self.root / "groups.json"
+        coordination.save_state(path, {"previous": True})
+        replace = coordination.os.replace
+        transient = [PermissionError(13, "access denied", str(path), 5),
+                     PermissionError(13, "sharing violation", str(path), 32)]
+        attempts = []
+
+        def replace_when_available(temp, target):
+            attempts.append(temp)
+            self.assertEqual(coordination.read_state(path), {"previous": True})
+            if transient:
+                raise transient.pop(0)
+            replace(temp, target)
+
+        with patch.object(coordination.os, "replace", side_effect=replace_when_available):
+            coordination.save_state(path, {"updated": True})
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(set(attempts)), 1)
+        self.assertEqual(coordination.read_state(path), {"updated": True})
+        self.assertFalse(list(self.root.glob(".*.tmp")))
+
+    def test_save_state_exhausts_backoff_and_preserves_old_state(self):
+        from memhub import coordination
+
+        path = self.root / "groups.json"
+        coordination.save_state(path, {"previous": True})
+        for error, count in ((PermissionError(13, "sharing violation", str(path), 32), 6),
+                             (PermissionError(13, "other OS error"), 1)):
+            with self.subTest(error=error), patch.object(coordination.os, "replace", side_effect=error) as replace, \
+                    patch.object(coordination.time, "sleep") as pause:
+                with self.assertRaises(PermissionError) as raised:
+                    coordination.save_state(path, {"updated": True})
+                self.assertIs(raised.exception, error)
+                self.assertEqual(replace.call_count, count)
+                self.assertEqual(pause.call_count, count - 1)
+                self.assertEqual(coordination.read_state(path), {"previous": True})
+                self.assertFalse(list(self.root.glob(".*.tmp")))
+
     def run_as(self, action, *, host="codex", **options):
         from memhub.steward import run
 
@@ -334,7 +375,7 @@ class PatrolTests(HubCase):
             db.execute("CREATE TABLE thread_turns(status TEXT, started_at INTEGER, completed_at INTEGER)")
             db.execute("INSERT INTO thread_turns VALUES('completed', 100, 400)")
         with (patch.object(runner.adapter, "discover_binary", return_value="mock"),
-              patch("addons.pet.collectors._rpc_limits", return_value=dict(rateLimits=dict(primary=dict(usedPercent=10)))),
+              patch("memhub.model_catalog.codex_quota", return_value=dict(remaining=90)),
               patch("memhub.steward.now", return_value="1970-01-01T00:16:40Z")):
             self.assertIsNone(runner.health().get("idle_minutes"))
             with patch("memhub.history_sources.default_profile", return_value=self.root):
@@ -459,11 +500,16 @@ class PatrolTests(HubCase):
         from memhub.steward import _Codex
         runner = _Codex(self.hub, dict(light_model="lite", strong_model="strong"))
         windows = dict(primary=dict(usedPercent=10), secondary=dict(usedPercent=95))
-        with patch.object(runner.adapter, "discover_binary", return_value="mock"), patch(
-                "addons.pet.collectors._rpc_limits", return_value=dict(rateLimits=windows)):
+        with (patch.object(runner.adapter, "discover_binary", return_value="mock"),
+              patch("memhub.history_sources.default_profile", return_value=self.root),
+              patch("memhub.history_sources.open_source") as source):
+            source.return_value.__enter__.return_value.rate_limits.return_value = dict(rateLimits=windows)
             self.assertEqual(runner.health()["remaining"], 5)
             windows["rateLimitReachedType"] = "blocked"
-            self.assertIsNone(runner.health()["remaining"])
+            self.assertTrue(runner.health()["limited"])
+            windows.pop("rateLimitReachedType")
+            windows["secondary"]["usedPercent"] = "95"
+            self.assertIn("余额字段无效", runner.health()["reason"])
         self.hub.record("项目", "fact", "临时数据", "不发出")
         self.fake.headless = False
         self.assertIn("无头执行器", self.op()["reason"])
