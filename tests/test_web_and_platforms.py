@@ -210,11 +210,11 @@ class UpdateCliTests(IsolatedCLI):
         state = self.root / "updates" / "state.json"
         state.parent.mkdir()
         data = dict(current=VERSION, channel=CHANNEL, enabled=False, consent=2, status="available",
-                    release=dict(version="v1.2.3", source_versions=VERSION, summary="变更", risk="检查"))
+                    release=dict(version="v9.9.9", source_versions=VERSION, summary="变更", risk="检查"))
         state.write_text(json.dumps(data), "utf-8")
         before = state.stat().st_mtime_ns
         report = self.run_cli("updates", "preflight")
-        self.assertEqual((report["version"], report["mode"]), ("v1.2.3", "git"))
+        self.assertEqual((report["version"], report["mode"]), ("v9.9.9", "git"))
         self.assertTrue(report["guidance"])
         self.assertEqual(state.stat().st_mtime_ns, before)
 
@@ -802,7 +802,7 @@ class UpdatePanelTests(WebCase):
     def test_preflight_is_local_and_download_needs_desktop_host(self):
         self.start()
         path = "/api/updates"
-        version = "v1.2.3"
+        version = "v9.9.9"
         install = self.hub.runtime.install_root
         install.mkdir()
         subprocess.run(["git", "init", "--initial-branch=main"], cwd=install, env=environment(self.root),
@@ -823,7 +823,7 @@ class UpdatePanelTests(WebCase):
         from io import StringIO
         self.start(desktop_host=True)
         path = "/api/updates"
-        body = dict(action="install", version="v1.2.3", confirm=True)
+        body = dict(action="install", version="v9.9.9", confirm=True)
         staged = dict(stage=str(self.root / "暂存"), version=body["version"], digest="a" * 64)
         entered, release = threading.Event(), threading.Event()
 

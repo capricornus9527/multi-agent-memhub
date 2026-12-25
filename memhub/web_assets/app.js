@@ -121,6 +121,7 @@ const PAGE_META = {
   projects: { title: '项目进展', sub: '查看活跃项目和近期对话' },
   profile: { title: '个人记忆', sub: '' },
   steward: { title: '记忆管家', sub: '' },
+  external: { title: '外部助手', sub: '管理 Dot、网页 ChatGPT 等受限外部助手的开关、授权范围与接入提示词' },
   platforms: { title: '平台与 MCP', sub: '' },
   tools: { title: '工具与设置', sub: '' },
   command: { title: '工具与设置', sub: '' },
@@ -275,13 +276,14 @@ function builtinPrompts() {
         '请分三步带我认识忆桥，每轮等我回答，允许跳过。\n' +
         '① 先用两句话讲清本机记忆库怎样让不同 AI 接续工作。用约 5 分钟轻访谈，每轮只聊一两件事：身份与方向（profile.identity）、常用 AI 分工（profile.ai_stack）、1~3 个核心项目（profile.projects）、沟通口味（user_card，300 字内）与高权重共识（hard_redlines，pinned=true）。\n' +
         '若我已指定并允许读取资料，先列出有出处的画像、项目绑定和常用口令候选，逐项采纳或跳过，不扫描无关目录。' +
-        '首次建档和会话提炼只交草稿，标明来源、本人陈述或待核实、适用条件和去向。通用偏好归 global，项目细节留在各自项目。由我在「核对私有草稿」逐项纠正、确认或跳过。不要调用 memory_record 或 memory_supersede 代存。未接入说明原因，不声称已写入。凭据不入库。\n' +
+        '首次建档和会话提炼只交草稿，标明来源、本人陈述或待核实、适用条件和去向。通用偏好归 global，项目细节留在各自项目。由我在「平台与 MCP → 高级诊断与规则运维 → 核对私有草稿」逐项纠正、确认或跳过。不要调用 memory_record 或 memory_supersede 代存。未接入说明原因，不声称已写入。凭据不入库。\n' +
         '② 展示精简规则草案：“接手先按工作区查记忆；获准且有可靠新依据才按范围静默更新，纠正误解时保留事实；临时例外不升级，助手建议不当承诺。涉及不可逆风险先问。”询问我是否写入当前平台全局规则。只有得到明确同意后才可动手，保留已有设置，无权限就给手动步骤。拒绝或跳过也继续。\n' +
-        '③ 用 1 分钟给我全景地图。刚下载时以下四块默认都是空的，今天不必全配。每块只讲第一步：\n' +
+        '③ 用 1 分钟给我全景地图。刚下载时以下几块默认都是空的，今天不必全配。每块只讲第一步：\n' +
         '· 项目进展 → 管理项目 → 扫描与整理，先选一个本地项目父目录，也可手动添加。\n' +
+        '· 外部助手 → 按需开启 Dot 或网页 ChatGPT，勾选授权范围并复制配置与使用提示词。\n' +
         '· 工具与设置 → 手工工具 → 多 AI 圆桌，先确认参会席位。空白页可复制圆桌配对向导。\n' +
         '· 工具与设置 → 发给 AI · 快捷口令，先选项目和打包用途，核对预览后点「一键复制发给 AI」。\n' +
-        '· 平台与 MCP → 复制跨平台习惯迁移向导，发给新平台的 AI。'
+        '· 平台与 MCP → 高级诊断与规则运维 → 复制跨平台习惯迁移向导，发给新平台的 AI。'
     },
     {
       id: 'stranger_reader_review',
@@ -330,7 +332,7 @@ function builtinPrompts() {
         '今天是 {日期}。下面是我刚在网页端 AI 围绕「{项目}」聊出的一些要点或回复，请你作为本机把关人帮我处理（目录：{目录}）：\n' +
         '1. 先结合本机项目文档与忆桥已有记忆做交叉核实与去重，不要盲信网页端未核实的推论；\n' +
         '2. 筛掉单次聊天的临时讨论和废话，只提炼真正有长期价值的决策、避坑、进度或个人习惯；\n' +
-        '3. 只交草稿，逐条列明出处、适用条件、去向和待核实内容。禁止代写文档或记忆。由我在本机「核对私有草稿」纠正、跳过或确认保存。\n\n' +
+        '3. 只交草稿，逐条列明出处、适用条件、去向和待核实内容。禁止代写文档或记忆。由我在本机「平台与 MCP → 高级诊断与规则运维 → 核对私有草稿」纠正、跳过或确认保存。\n\n' +
         '【以下粘贴网页 AI 的要点或回复】\n'
     },
     {
@@ -605,7 +607,7 @@ function navigate(page, personalTab) {
     switchPersonal(state.personal);
   } else if (page === 'steward') {
     stewardAction();
-  } else if (page === 'platforms') {
+  } else if (page === 'platforms' || page === 'external') {
     refreshPlatforms();
   } else if (page === 'tools') {
     switchTool(state.tool);
@@ -719,7 +721,7 @@ async function refreshAll() {
       switchSettingsTab(state.stab);
       await Promise.all([loadBackupStatus(), loadUpdates('status')]);
     }
-    if (state.page === 'platforms') await refreshPlatforms();
+    if (state.page === 'platforms' || state.page === 'external') await refreshPlatforms();
     if (state.page === 'steward') await stewardAction();
   } catch (err) {
     if (id !== state.refreshId) return;
@@ -3128,6 +3130,11 @@ const rootLabels = {
 };
 const cliLabels = {unchecked:'待核验', available:'可执行', unavailable:'未找到或能力不足',
   failed:'核验失败', isolated:'隔离模式', unsupported:'暂无核验方式'};
+function cliSummary(cli) {
+  const info = cli || {};
+  const base = 'CLI · ' + (cliLabels[info.status] || info.status || '未知');
+  return info.reason ? base + '（' + info.reason + '）' : base;
+}
 const connectionLabels = {configured:'忆桥已配置，待验证连接', old_path:'忆桥配置指向旧版本',
   other_root:'忆桥配置指向其他库', unrecognized:'同名服务待核对', disabled:'忆桥已停用',
   conflict:'忆桥配置冲突', missing:'未找到忆桥配置'};
@@ -3135,9 +3142,135 @@ const connectionLabels = {configured:'忆桥已配置，待验证连接', old_pa
 let platformsRequest, platformsReload = false, platformSnapshot;
 let platformCardsStamp, platformMatrixStamp;
 const platformViews = new Map();
+const externalAgentViews = new Map();
+
+const externalStatusText = {
+  disabled:'已停用', unconfigured:'请选择授权项目', denied:'请核对项目授权和读取权限',
+  stale:'有新记忆可读', healthy:'本机授权和记忆状态已核对', error:'接入异常，请核对助手端设置'
+};
+
+function showExternalPrompt(agent, data) {
+  const text = [data.prompt, data.tunnel_yaml].filter(Boolean).join('\n\n');
+  $('externalPromptTitle').textContent = agent.display_name + ' 接入提示词';
+  $('externalPromptText').textContent = text;
+  $('copyExternalPrompt').onclick = () => copyText(text, '已复制接入提示词');
+  $('externalPromptDialog').showModal();
+}
+
+function renderExternalAgent(agent, scopes) {
+  const enabled = v3Check(agent.enabled), account = el('input', 'input');
+  account.type = 'text';
+  account.value = agent.account_label;
+  const permissions = [['read', '仅只读'], ['propose', '读取 + 提案']];
+  if (!agent.capabilities.read) permissions.unshift(['', '未授权读取']);
+  const permission = v3Select(permissions, !agent.capabilities.read ? '' : agent.capabilities.propose ? 'propose' : 'read');
+  if (!agent.capabilities.read) permission.children[0].disabled = true;
+  const scopeGroup = el('div', 'row wrap gap-xs');
+  scopeGroup.setAttribute('role', 'group');
+  scopeGroup.setAttribute('aria-label', '授权项目');
+  scopeGroup.append(el('strong', '', '授权项目'));
+  const boxes = scopes.map(scope => {
+    const input = v3Check(agent.allowed_scopes.includes(scope));
+    scopeGroup.append(v3Label(scope, input));
+    return [scope, input];
+  });
+  const status = el('p', 'hint');
+  status.setAttribute('role', 'status');
+  const buttons = el('div', 'row wrap gap-xs');
+  const form = el('fieldset', 'stack-sm');
+  form.append(v3Label('启用', enabled), v3Label('账号归属', account),
+    el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），标签填简称即可。'),
+    scopeGroup, v3Label('权限', permission), status, buttons);
+  const card = v3Card(agent.display_name, form);
+  const view = {card, status, dirty:false, busy:false};
+  let savedEnabled = agent.enabled;
+  form.oninput = event => {
+    if (!event || event.target !== enabled || enabled.checked) view.dirty = true;
+  };
+
+  function applyConfiguration(data) {
+    Object.assign(platformSnapshot, {external_agents:data.external_agents, external_status:data.external_status});
+    savedEnabled = data.external_agents[agent.agent_id].enabled;
+  }
+
+  enabled.onchange = async () => {
+    if (enabled.checked || !savedEnabled || view.busy) return;
+    view.busy = form.disabled = true;
+    try {
+      const data = await api('/api/platforms/external', {action:'configure', confirm:true, agent_id:agent.agent_id, enabled:false});
+      applyConfiguration(data);
+      await refreshPlatforms({afterWrite:true, quiet:true});
+    } catch (err) {
+      enabled.checked = savedEnabled;
+      showToast(err.message);
+    } finally {
+      view.busy = form.disabled = false;
+      renderPlatformOverview();
+    }
+  };
+
+  function control(label, action, cls) {
+    return btn(label, async function () {
+      if (view.busy) return;
+      view.busy = form.disabled = true;
+      try {
+        const body = {action, confirm:true, agent_id:agent.agent_id};
+        if (action === 'configure') Object.assign(body, {
+          enabled:enabled.checked, account_label:account.value,
+          allowed_scopes:boxes.filter(([, input]) => input.checked).map(([scope]) => scope),
+          capabilities:permission.value ? {read:true, propose:permission.value === 'propose'} : agent.capabilities
+        });
+        const data = await api('/api/platforms/external', body);
+        if (action === 'prompt') showExternalPrompt(agent, data);
+        if (action === 'check') Object.assign(platformSnapshot.external_status, data);
+        if (action === 'configure') {
+          applyConfiguration(data);
+          view.dirty = false;
+          showToast('已保存外部助手配置');
+          await refreshPlatforms({afterWrite:true, quiet:true});
+        }
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        view.busy = form.disabled = false;
+        renderPlatformOverview();
+      }
+    }, cls);
+  }
+  buttons.append(control('保存配置', 'configure', 'btn primary sm'), control('刷新状态', 'check'),
+    control('查看/复制接入提示词', 'prompt'));
+  return view;
+}
+
+function renderExternalAgents(data) {
+  const box = $('externalAgents');
+  const scopes = data.external_available_scopes || [];
+  const cards = Object.values(data.external_agents || {}).map(agent => {
+    const stamp = JSON.stringify([agent.display_name, agent.enabled, agent.account_label,
+      agent.allowed_scopes, agent.capabilities, scopes]);
+    let view = externalAgentViews.get(agent.agent_id);
+    if (!view || (stamp !== view.stamp && !view.dirty && !view.busy)) {
+      view = renderExternalAgent(agent, scopes);
+      view.stamp = stamp;
+      externalAgentViews.set(agent.agent_id, view);
+    }
+    const report = (data.external_status || {})[agent.agent_id];
+    const text = externalStatusText[report && report.last_status] || '待刷新';
+    if (view.status.textContent !== text) view.status.textContent = text;
+    return view.card;
+  });
+  if (cards.length !== box.children.length || cards.some((card, index) => card !== box.children[index])) {
+    box.replaceChildren(...cards);
+  }
+}
 
 function renderPlatformOverview() {
-  if (!platformSnapshot || state.page !== 'platforms') return;
+  if (!platformSnapshot) return;
+  if (state.page === 'external') {
+    renderExternalAgents(platformSnapshot);
+    return;
+  }
+  if (state.page !== 'platforms') return;
   const cards = $('platformCards'), matrix = $('mcpMatrix');
   const focused = document.activeElement;
   const editing = focused && focused.matches('input, select, textarea, [contenteditable]');
@@ -3153,6 +3286,20 @@ function renderPlatformOverview() {
   }
 }
 
+function setPlatformStatus(text, isError) {
+  for (const id of ['platformRefreshStatus', 'externalRefreshStatus']) {
+    const node = $(id);
+    if (!node) continue;
+    if (isError) {
+      node.textContent = text;
+      node.dataset.refreshError = 'true';
+    } else if (text === '' || node.dataset.refreshError) {
+      node.textContent = '';
+      delete node.dataset.refreshError;
+    }
+  }
+}
+
 function refreshPlatforms({afterWrite = false, quiet = false} = {}) {
   if (platformsRequest) {
     platformsReload = platformsReload || afterWrite;
@@ -3164,15 +3311,14 @@ function refreshPlatforms({afterWrite = false, quiet = false} = {}) {
       try {
         platformSnapshot = await api('/api/platforms/overview');
         renderRelayHosts(platformSnapshot.relay_directions || []);
-        if (!quiet || $('platformRefreshStatus').dataset.refreshError) {
-          $('platformRefreshStatus').textContent = '';
-          delete $('platformRefreshStatus').dataset.refreshError;
+        if (!quiet || $('platformRefreshStatus').dataset.refreshError
+            || ($('externalRefreshStatus') && $('externalRefreshStatus').dataset.refreshError)) {
+          setPlatformStatus('', false);
         }
         renderPlatformOverview();
       } catch (err) {
         if (!quiet || !platformSnapshot) {
-          $('platformRefreshStatus').textContent = '读取平台状态失败。' + err.message;
-          $('platformRefreshStatus').dataset.refreshError = 'true';
+          setPlatformStatus('读取外部助手与平台状态失败。' + err.message, true);
         }
       }
     } while (platformsReload);
@@ -3185,7 +3331,7 @@ for (const id of ['platformCards', 'mcpMatrix']) {
 }
 let platformFocusTimer;
 function refreshVisiblePlatforms() {
-  if (state.page === 'platforms' && !document.hidden) refreshPlatforms({quiet:true});
+  if ((state.page === 'platforms' || state.page === 'external') && !document.hidden) refreshPlatforms({quiet:true});
 }
 window.addEventListener('focus', () => {
   clearTimeout(platformFocusTimer);
@@ -3237,12 +3383,12 @@ function renderPlatformCard(platform) {
   }), 'btn ghost sm'));
   if (root) actions.append(btn('解除登记', () => confirmAction('解除登记', root,
     () => changePlatformRoot(platform, 'remove')), 'btn ghost sm'));
-  const capability = el('p', 'hint', 'CLI · ' + cliLabels[platform.cli.status]);
+  const capability = el('p', 'hint', cliSummary(platform.cli));
   if (platform.builtin_host) actions.append(btn('核验 CLI 与配置', async () => {
     capability.textContent = '正在核验 CLI 与 MCP 配置…';
     try {
       const result = await api('/api/platforms/probe', {platform_id:platform.id, refresh:true});
-      capability.textContent = 'CLI · ' + cliLabels[result.cli.status];
+      capability.textContent = cliSummary(result.cli);
       await refreshPlatforms({afterWrite:true});
     } catch (err) { capability.textContent = err.message; }
   }, 'btn ghost sm'));
@@ -4733,18 +4879,77 @@ function stewardButton(title, submit, cls) {
   }, cls);
 }
 
+const externalOperationLabels = {create:'新增', revise:'修订', withdraw:'撤回'};
+
+function externalSource(item) {
+  return el('span', 'tag blue', '来自 ' + item.source.display_name);
+}
+
+function renderExternalProposal(item) {
+  const payload = item.payload, target = item.target;
+  const card = v3Card(item.title);
+  const info = el('div', 'row wrap gap-xs');
+  info.append(externalSource(item), el('small', 'hint', externalOperationLabels[item.operation] + ' · ' + item.scope));
+  if (item.state === 'conflict') info.append(el('span', 'tag amber', '冲突'));
+  card.append(info);
+  const changes = [];
+  if (item.operation === 'revise' && 'title' in payload) changes.push('原标题 ' + target.current_title);
+  if ('tags' in payload) changes.push('标签 ' + (payload.tags.join('、') || '清空'));
+  if ('importance' in payload) changes.push('权重 ' + payload.importance);
+  if ('evidence' in payload) changes.push('证据 ' + (payload.evidence.map(row => row.ref).join('、') || '清空'));
+  if (payload.slot) changes.push('槽位 ' + payload.slot);
+  if (payload.reason) changes.push('理由 ' + payload.reason);
+  if (changes.length) card.append(el('pre', '', changes.join('\n')));
+  if (item.operation === 'revise' && 'body' in payload && target.current_body) {
+    const before = el('details');
+    before.append(el('summary', '', '原正文'), el('pre', '', target.current_body));
+    card.append(before);
+  }
+  if ('body' in payload) card.append(el('pre', '', payload.body || '清空正文'));
+  else if (item.operation === 'withdraw' && target.current_body) card.append(el('pre', '', target.current_body));
+  if (item.state === 'conflict' && item.conflict_reason) card.append(el('p', 'hint', item.conflict_reason));
+  if (item.review_note) card.append(el('strong', '', 'L3 复核建议'), el('pre', '', item.review_note));
+  const actions = el('div', 'row wrap gap-xs'), params = {proposal_id:item.id};
+  const accept = stewardButton('一键采纳', () => stewardAction('external_accept', {proposal_id:item.id, proposal_rev:item.proposal_rev}));
+  accept.disabled = item.state === 'conflict';
+  actions.append(accept, stewardButton('一键忽略', () => stewardAction('external_ignore', params)),
+    stewardButton('用复核模型精核', () => stewardAction('external_refine', params)));
+  card.append(actions);
+  return card;
+}
+
+function filterStewardProposals() {
+  const source = $('stewardProposalSource').value;
+  const rules = $('ruleProposals'), local = $('stewardCards'), external = $('externalProposals');
+  rules.hidden = source === 'external' || !rules.children.length || rules.dataset.empty === 'true';
+  local.hidden = source === 'external' || !local.children.length;
+  external.hidden = source === 'local' || !external.children.length;
+  $('stewardNoProposals').hidden = !(rules.hidden && local.hidden && external.hidden);
+}
+
+$('stewardProposalSource').onchange = filterStewardProposals;
+
 async function stewardAction(action, options, onError) {
   if (stewardBusy) return false;
   stewardBusy = $('stewardControls').disabled = true;
   const note = $('stewardNote');
   $('stewardError').hidden = true;
   try {
-    const response = action && await api('/api/steward', Object.assign({action:action, confirm:true}, options));
+    const external = action && action.startsWith('external_');
+    let response, conflict;
+    if (action) {
+      try {
+        response = await api('/api/steward', Object.assign({action:action, confirm:true}, options));
+      } catch (err) {
+        if (!external || err.code !== 'VERSION_CONFLICT') throw err;
+        conflict = err;
+      }
+    }
     const data = await api('/api/steward');
     renderStewardNotices(data);
     if (data.builtin && data.models) renderStewardGroups(data);
     const policy = data.policy, configured = data.status !== 'disabled' && !!data.host;
-    if (response) patrolReason = response.reason || (response.logs || []).map(log => log.reason).filter(Boolean).join(' · ')
+    if (response && !external) patrolReason = response.reason || (response.logs || []).map(log => log.reason).filter(Boolean).join(' · ')
       || (response.status === 'unchanged' ? '没有变化。' : '');
     note.textContent = [stewardDiagnostic(patrolReason), '上次整理 ' + fmtDate(data.last_run, true),
       '每次最多 20 条'].filter(Boolean).join(' · ');
@@ -4807,14 +5012,21 @@ async function stewardAction(action, options, onError) {
       if (op === 'accept') params.proposal_rev = item.proposal_rev;
       return stewardButton(title, () => stewardAction(op, params));
     }
-    data.recent.forEach(function (item) {
+    const recentRows = data.recent.map(function (item) {
       const row = el('div','row wrap gap-xs');
       row.appendChild(el(item.level === 'L3' ? 'mark' : 'span','',
         [fmtDate(item.time,true), actions[item.action], stewardDiagnostic(item.title)].filter(Boolean).join(' · ')));
       if (item.body) row.appendChild(el('pre','',item.body));
       row.appendChild(item.undone ? el('small','hint','已撤回') : control('一键撤回','undo',item));
-      recent.appendChild(row);
+      return [item.time, row];
     });
+    for (const item of data.external_recent || []) {
+      const row = el('div', 'row wrap gap-xs');
+      row.append(externalSource(item), el('span', '', [fmtDate(item.time, true), externalOperationLabels[item.operation], item.title].join(' · ')),
+        item.undone ? el('small', 'hint', '已撤回') : stewardButton('一键撤回', () => stewardAction('external_undo', {entry_id:item.id})));
+      recentRows.push([item.time, row]);
+    }
+    recentRows.sort(([a], [b]) => b.localeCompare(a)).forEach(([, row]) => recent.append(row));
     Object.keys(data.checks).forEach(function (mid) {
       const check = data.checks[mid];
       if (check.due || check.evidence.length || check.git_changed) recent.appendChild(el('small','hint',
@@ -4832,9 +5044,15 @@ async function stewardAction(action, options, onError) {
       cards.appendChild(row);
     });
     if (!recent.children.length) recent.appendChild(el('small','hint','暂无整理记录'));
-    if (!cards.children.length) cards.appendChild(el('small','hint','暂无提案'));
-    if (response && patrolReason && response.status !== 'unchanged') stewardError({message:patrolReason});
-    if (['undo','accept','patrol'].includes(action)) await refreshAll();
+    $('externalProposals').replaceChildren(...(data.external_proposals || []).map(renderExternalProposal));
+    filterStewardProposals();
+    if (conflict) {
+      if (onError) onError(conflict);
+      stewardError(conflict);
+      return false;
+    }
+    if (response && !external && patrolReason && response.status !== 'unchanged') stewardError({message:patrolReason});
+    if (['undo','accept','patrol','external_accept','external_undo'].includes(action)) await refreshAll();
     return true;
   } catch (err) {
     if (onError) onError(err);
@@ -4939,7 +5157,8 @@ let stewardNoticesRevision = 0;
 function renderStewardNotices(data) {
   stewardNoticesRevision++;
   const notices = $('projectNotices');
-  const pending = data.proposals.length + (data.rule_proposals || []).length + (data.patrol_proposals || []).length;
+  const pending = data.proposals.length + (data.rule_proposals || []).length + (data.patrol_proposals || []).length
+    + (data.external_proposals || []).length;
   const issues = (state.overview.conflicts || 0) + (state.overview.open_sync_conflicts || 0);
   const recent = data.recent.filter(row => !row.undone && Date.now() - Date.parse(row.time) < 86400000).length;
   notices.replaceChildren();
@@ -5365,10 +5584,15 @@ function renderModels(data, destination) {
 }
 
 function patrolPrompt(task) {
-  const verb = task ? '修改现有任务 ' + task.task_id : '新建一项任务';
-  return copyText('请通过忆桥 patrol_upsert_task ' + verb +
-    '。先和我确认任务名称、提示词、频率及使用的模型，使用工具注册后读回复核。' +
-    (task ? '\n当前提示词：\n' + task.prompt : ''), '已复制任务提示词');
+  const verb = task ? '修改现有巡查任务 ' + task.task_id : '新建一项自定义巡查任务';
+  return copyText(
+    '【使用方式：发给已接入本机忆桥 MCP 的 AI 助手】\n' +
+    '请调用忆桥工具 patrol_upsert_task ' + verb + '（仅支持标题/标签摘要或只读提醒，不会修改任何文件）。\n' +
+    '动手前先向我逐项确认：1) 任务名称；2) 巡查范围与提示词；3) 执行周期（分钟）；4) 使用的平台与模型（可跟随日常模型）。\n' +
+    '得到我确认后再调用 patrol_upsert_task 注册，并把返回结果复核给我。' +
+    (task ? '\n\n当前提示词：\n' + task.prompt : ''),
+    '已复制任务提示词'
+  );
 }
 
 $('newPatrolPrompt').onclick = () => patrolPrompt();
@@ -5404,10 +5628,15 @@ function renderStewardGroups(data) {
     } else card.append(stewardStatus(item));
     if (key === 'live_brief_sync') {
       const tier = v3Select([['compact', '精简'], ['standard', '标准'], ['rich', '充裕']], item.tier);
-      const hosts = v3Platforms.map(([id, label]) => [id, label, v3Check(item.hosts.includes(id))]);
+      const supported = Array.isArray(item.supported_hosts)
+        ? item.supported_hosts
+        : v3Platforms.map(([id]) => id).filter(id => id !== 'dsh');
+      const hosts = v3Platforms.filter(([id]) => supported.includes(id))
+        .map(([id, label]) => [id, label, v3Check(item.hosts.includes(id))]);
       const choices = el('div', 'row wrap gap-xs');
       for (const [, label, check] of hosts) choices.append(v3Label(label, check));
-      card.append(v3Label('简报档位', tier), choices);
+      card.append(v3Label('简报档位', tier), choices,
+        el('p', 'hint', '仅展示支持通用 Markdown 规则写入的宿主（DSH 等不参与自动简报写入）。'));
       card.append(stewardButton('保存简报设置', () => stewardAction('configure_groups', {builtin:{[key]:{
         enabled:active.checked, tier:tier.value, host_roots_snapshot:item.host_roots_snapshot,
         hosts:hosts.filter(([, , check]) => check.checked).map(([id]) => id)
@@ -5486,7 +5715,8 @@ function renderStewardGroups(data) {
       stewardButton('撤回规则变更', () => confirmAction('撤回规则变更', item.path,
         () => stewardAction('rule_undo', {op_id:item.op_id})), 'btn ghost sm')));
   }
-  if (!proposals.children.length) proposals.append(el('p', 'hint', '暂无待确认提案'));
+  proposals.dataset.empty = String(!proposals.children.length);
+  if (proposals.dataset.empty === 'true') proposals.append(el('p', 'hint', '暂无待确认提案'));
   if (!recent.children.length) recent.append(el('p', 'hint', '暂无规则整理记录'));
 }
 

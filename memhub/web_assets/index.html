@@ -50,6 +50,7 @@
         <div class="nav-group nav-system">
           <span class="nav-caption">系统功能</span>
           <button data-page="steward"><svg aria-hidden="true"><use href="#ic-spark"/></svg><strong>记忆管家</strong></button>
+          <button data-page="external"><svg aria-hidden="true"><use href="#ic-cloud"/></svg><strong>外部助手</strong></button>
           <button data-page="platforms"><svg aria-hidden="true"><use href="#ic-tools"/></svg><strong>平台与 MCP</strong></button>
           <button data-page="tools"><svg aria-hidden="true"><use href="#ic-settings"/></svg><strong>工具与设置</strong></button>
         </div>
@@ -206,14 +207,29 @@
             <div id="patrolCards" class="stack-sm"></div>
           </article>
           <article class="plate stack">
-            <h2>待确认</h2>
+            <div class="row between wrap gap-xs">
+              <h2>待确认</h2>
+              <label>来源 <select id="stewardProposalSource" class="select-sm">
+                <option value="all">全部</option><option value="local">本地管家</option><option value="external">外部助手</option>
+              </select></label>
+            </div>
             <div id="ruleProposals" class="stack-sm"></div>
             <div id="stewardCards" class="stack"></div>
+            <div id="externalProposals" class="stack"></div>
+            <p id="stewardNoProposals" class="hint" hidden>暂无待确认提案</p>
             <h2>近期整理</h2>
             <div id="ruleJournal" class="stack-sm"></div>
             <div id="stewardRecent" class="stack"></div>
           </article>
         </fieldset>
+      </section>
+      <section id="page-external" class="page stack" hidden>
+        <article class="plate stack">
+          <h2>外部助手</h2>
+          <p class="hint">按需开启 Dot、网页 ChatGPT 等受限外部助手，配置授权作用域与接入提示词；外部提交的提案统一汇入「记忆管家 → 待确认」。</p>
+          <div id="externalRefreshStatus" role="status"></div>
+          <div id="externalAgents" class="platform-grid"></div>
+        </article>
       </section>
       <section id="page-platforms" class="page stack" hidden>
         <article class="plate stack">
@@ -905,6 +921,16 @@
     </form>
   </dialog>
 
+  <dialog id="externalPromptDialog" class="modal wide" aria-labelledby="externalPromptTitle">
+    <div class="stack">
+      <h2 id="externalPromptTitle">接入提示词</h2>
+      <pre id="externalPromptText"></pre>
+      <div class="row wrap gap-xs">
+        <button type="button" id="copyExternalPrompt" class="btn primary sm">复制接入提示词</button>
+        <button type="button" data-close class="btn ghost sm">关闭</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

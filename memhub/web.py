@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import select
@@ -22,12 +22,12 @@ from time import monotonic
 from unicodedata import normalize
 from urllib.parse import parse_qsl
 
-from . import launcher, platforms, portable, prompts
+from . import external_agent, launcher, platforms, portable, prompts
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
 from .config import checked_path, data_path, test_host
 from .coordination import read_state, save_state
-from .context_pack import attachment_revision, prepare_outbound, web_brief
+from .context_pack import attachment_revision, prepare_outbound, redact_outbound_text, web_brief
 from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .local_state import project_binding, project_stamp
@@ -60,7 +60,7 @@ _STATUS = {
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
     "MULTIPLE_HEADS": 409, "DEVICE_RETIRED": 409,
     "RECOVERY_REQUIRED": 409,
-    "RULE_CONFLICT": 409, "CLI_REVERIFY_REQUIRED": 409,
+    "RULE_CONFLICT": 409, "CLI_REVERIFY_REQUIRED": 409, "NOT_ENABLED": 404,
     "UNAVAILABLE": 503, "CLI_ERROR": 502, "CANCELLED": 499, "TIMEOUT": 504,
     "UPDATE_CONNECTION": 503, "UPDATE_TIMEOUT": 504, "UPDATE_HTTP": 502,
     "UPDATE_CHECKSUM": 422, "UPDATE_EXTRACT": 422, "UPDATE_SWITCH": 503,
@@ -1270,6 +1270,53 @@ def _confirmed(hub, body):
     return {key: value for key, value in body.items() if key not in ("action", "confirm")}
 
 
+def _external_available_scopes(hub):
+    from .cloud import _aliases
+
+    local = hub.local_state.project_snapshot()
+    with hub.db.read_strict() as conn:
+        names = _project_names(conn, local) - local["archived_scopes"] - _aliases(conn).keys()
+    return ["global", *(name for name in sorted(names) if not is_reserved_scope(name)
+                       and not PureWindowsPath(name).anchor and not redact_outbound_text(name)[1])]
+
+
+def _external_platform_write(hub, body):
+    params = _confirmed(hub, body)
+    action = body.get("action")
+    if action == "configure" and "agent_id" in params and params.keys() <= {
+            "agent_id", "enabled", "allowed_scopes", "account_label", "capabilities"}:
+        agent = external_agent.save_agent(hub, params.pop("agent_id"), params)
+        status = external_agent.coordinator_check(hub, advance_watermark=False, persist=False)
+        agents = external_agent.get_agents(hub)
+        return dict(agent=agents[agent["agent_id"]], external_agents=agents, external_status=status)
+    if action == "prompt" and params.keys() == {"agent_id"}:
+        return external_agent.build_access_prompt(hub, **params)
+    if action == "check" and params.keys() <= {"agent_id"}:
+        return external_agent.coordinator_check(hub, **params, advance_watermark=True, persist=True)
+    invalid("未知外部助手操作或配置字段")
+
+
+def _external_steward_write(server, body):
+    hub = server.hub
+    params = _confirmed(hub, body)
+    action = body["action"]
+    field = "entry_id" if action == "external_undo" else "proposal_id"
+    identifier = params.get(field)
+    if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
+        invalid(f"{field} 必须是有效的外部提案标识")
+    if action == "external_accept" and params.keys() == {"proposal_id", "proposal_rev"}:
+        if type(params["proposal_rev"]) is not int or params["proposal_rev"] < 1:
+            invalid("proposal_rev 必须为正整数")
+        return external_agent.accept_proposal(hub, **params)
+    if action == "external_ignore" and params.keys() == {"proposal_id"}:
+        return external_agent.ignore_proposal(hub, **params)
+    if action == "external_refine" and params.keys() == {"proposal_id"}:
+        return external_agent.refine_proposal(hub, **params, executor=getattr(server, "steward_executor", None))
+    if action == "external_undo" and params.keys() == {"entry_id"}:
+        return external_agent.undo_proposal(hub, **params)
+    invalid("未知外部提案操作或参数")
+
+
 def _archive_write(hub, body):
     from .archive import _SURFACES
     archive = hub.archive
@@ -1419,7 +1466,8 @@ def _steward_view(hub, args):
     if "pending" in dreaming["progress"]:
         dreaming["backlog"] = dreaming["progress"]["pending"]
     data.update(rule_policy=rules_writer.policy(hub), rule_proposals=rules_writer.proposals(hub),
-                rule_journal=rules_writer.journal(hub)[:20], patrol_proposals=patrols.manage(hub, "list")["proposals"])
+                rule_journal=rules_writer.journal(hub)[:20], patrol_proposals=patrols.manage(hub, "list")["proposals"],
+                external_proposals=external_agent.list_proposals(hub), external_recent=external_agent.list_recent(hub)[:20])
     data["hosts"] = [{"id": k, "name": v["name"], "models": k in model_catalog.PLATFORMS}
                      for k, v in platforms._read(hub.root).items()]
     return data
@@ -1432,6 +1480,8 @@ def _write(server, route, key, body):
         return _platform_write(server.hub, route, body)
     if route == "platform_roots":
         return _platform_roots(server.hub, body)
+    if route == "platform_external":
+        return _external_platform_write(server.hub, body)
     if route == "platform_probe":
         if "platform_id" not in body or body.keys() - {"platform_id", "refresh"}:
             invalid("请选择一个平台核验")
@@ -1454,6 +1504,8 @@ def _write(server, route, key, body):
         action = body.get("action")
         if not isinstance(action, str) or body.get("confirm") is not True:
             invalid("请确认管家操作")
+        if action.startswith("external_"):
+            return _external_steward_write(server, body)
         params = {k: v for k, v in body.items() if k not in ("action", "confirm")}
         hub = server.hub
         if action in ("dreaming_pause", "dreaming_resume", "dreaming_retry_failed") and not params:
@@ -1990,6 +2042,7 @@ _ROUTES = {
     "/api/about-me": ("about_me", "GET"),
     "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
     "/api/platforms/overview": ("platform_overview", "GET"),
+    "/api/platforms/external": ("platform_external", "POST"),
     "/api/platforms/roots": ("platform_roots", "POST"),
     "/api/platforms/probe": ("platform_probe", "POST"),
     "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
@@ -2236,7 +2289,9 @@ class _Handler(BaseHTTPRequestHandler):
                 data = hub.mcp_matrix()
             elif route == "platform_overview":
                 data = hub.platform_overview()
-                data["relay_directions"] = _RELAY_DIRECTIONS
+                data.update(relay_directions=_RELAY_DIRECTIONS, external_agents=external_agent.get_agents(hub),
+                            external_status=external_agent.coordinator_check(hub, advance_watermark=False, persist=False),
+                            external_available_scopes=_external_available_scopes(hub))
             elif route == "platform_migrate":
                 if args.keys() != {"source", "target"}:
                     invalid("请选择迁移来源与目标")

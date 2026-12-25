@@ -107,9 +107,16 @@ def codex_quota(hub, binary):
 
     runtime = hub.runtime
     profile = history_sources.default_profile(runtime, "codex")
-    with history_sources.open_source("codex", profile, runtime.user_root, binary=Path(binary),
-            isolated=runtime.isolated, scratch_root=hub.db.directory, account_models=True, timeout=3) as client:
-        snapshot = client.rate_limits()
+    snapshot = None
+    for attempt in range(2):
+        try:
+            with history_sources.open_source("codex", profile, runtime.user_root, binary=Path(binary),
+                    isolated=runtime.isolated, scratch_root=hub.db.directory, account_models=True, timeout=8) as client:
+                snapshot = client.rate_limits()
+            break
+        except HubError as exc:
+            if exc.code != "TIMEOUT" or attempt == 1:
+                raise
     invalid_balance = dict(reason="余额字段无效或格式异常")
     if not isinstance(snapshot, dict):
         return invalid_balance

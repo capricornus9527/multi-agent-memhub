@@ -1,6 +1,6 @@
 """本机规则文件的分级授权、发布与逆向合并。"""
 import codecs
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import difflib
 import hashlib
 import json
@@ -152,6 +152,13 @@ def _publish(hub, root, op):
     after = _apply_hunks(before, op)
     if _sha(after) != op["after_sha256"]:
         invalid("规则差异校验失败")
+    if op["zone"] == "l0" and op.get("confirmed_at"):
+        from .briefing import render_l0_pointer
+
+        text = after.decode("utf-8-sig")
+        start, end = prompts.managed_ranges(text)["l0"]
+        if text[start:end].splitlines() != render_l0_pointer(hub).splitlines():
+            raise HubError("RULE_CONFLICT", "L0 指针已变化，请重新同步后确认")
     backup = data_path(root, "backups", key + ".bak")
     if not backup.exists():
         sync._flush(backup, before)
@@ -180,7 +187,11 @@ def set_policy(hub, policy):
 
 def proposals(hub):
     root = prompts._local_dir(hub.runtime, "rules", "proposals")
-    return [_load(p) for p in sorted(root.glob("*.json"))]
+    items = []
+    for file in sorted(root.glob("*.json")):
+        with suppress(FileNotFoundError):
+            items.append(_load(file))
+    return items
 
 
 def journal(hub):
@@ -192,7 +203,10 @@ def journal(hub):
 def confirm(hub, op_id):
     with _locked(hub) as root:
         path = _record(root, "proposals", op_id)
-        op = _load(path)
+        try:
+            op = _load(path)
+        except FileNotFoundError as exc:
+            raise HubError("NOT_FOUND", "规则提案已处理或不存在") from exc
         result = _publish(hub, root, dict(op, confirmed_at=now()))
         path.unlink()
         return result
@@ -203,10 +217,10 @@ _RISK = re.compile(r"redline|红线|禁止|必须|严禁|不得|授权|允许|�
 
 
 def _risk(change, op):
+    if op["zone"] == "l0":
+        return None
     if change not in ("explicit", "mechanical", "routine"):
         return change
-    if op["zone"] == "l0":
-        return "redline" if op["redline_changed"] else None
     if change == "mechanical" and op["format_only"]:
         return None
     for h in op["hunks"]:
@@ -226,13 +240,23 @@ def _canonical(text):
 
 def reject(hub, op_id):
     with _locked(hub) as root:
-        _record(root, "proposals", op_id).unlink()
+        try:
+            _record(root, "proposals", op_id).unlink()
+        except FileNotFoundError as exc:
+            raise HubError("NOT_FOUND", "规则提案已处理或不存在") from exc
     return dict(status="rejected", op_id=op_id)
 
 
 def policy(hub):
     path = prompts._local_dir(hub.runtime, "rules") / "policy.json"
     return _load(path) if path.exists() else "moderate"
+
+
+def _discard_proposals(previous, keep=None):
+    for file, _ in previous:
+        if file != keep:
+            with suppress(FileNotFoundError):
+                sync._retry(file.unlink)
 
 
 def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
@@ -247,10 +271,6 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
     if zone == "project" and (change != "explicit" or re.search(
             r"动态记忆|活跃简报|近期对话|memory_brief|memory_relay|^<!-- MEMOBRIDGE:", content, re.M)):
         invalid("项目规则仅接受明确的静态规则调整")
-    if zone == "l0":
-        from .briefing import render_l0_pointer
-        if len(content) > 400 or content != render_l0_pointer(hub):
-            invalid("仅可同步本机生成的 L0 指针")
     if prompts.managed_ranges(content) or re.search(r"^##\s+宿主专属", content, re.M):
         invalid("正文不能携带分区标记")
     with _locked(hub) as root:
@@ -260,11 +280,16 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
             live = builtin_config(hub)["live_brief_sync"]
             if not live["enabled"] or host_id not in live["hosts"]:
                 return dict(status="skipped")
+        if zone == "l0":
+            from .briefing import render_l0_pointer
+            if len(content) > 400 or content != render_l0_pointer(hub):
+                invalid("仅可同步本机生成的 L0 指针")
         hosts = [host for host in prompts.get_prompt_roots(hub.runtime)["host_roots"]
                  if prompts.resolve_host_layout(host).rules_file is not None] if host_id == "*" else [host_id]
         if not hosts:
             invalid("没有已绑定宿主")
         ops = []
+        scanned, unchanged = set(), set()
         for host in hosts:
             path = _target(hub, host, workspace_path)
             raw = _read(path)
@@ -287,6 +312,7 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
             if body and (zone != "project" or text.endswith("\n")):
                 body += newline
             after = _encode(raw, text[:i] + body + text[j:])
+            scanned.add(path)
             if after != raw:
                 op = _operation(path, raw, after, change=change, zone=zone, reason=reason,
                                 host_id=host, workspace_path=workspace_path)
@@ -297,23 +323,36 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                 elif change == "mechanical":
                     op["format_only"] = _canonical(text[i:j]) == _canonical(body)
                 ops.append(op)
+            else:
+                unchanged.add(path)
+        previous_by_path = {}
+        for file in sorted(data_path(root, "proposals").glob("*.json")):
+            old = _load(file)
+            path = Path(old["path"])
+            if path in scanned and old["zone"] == zone:
+                previous_by_path.setdefault(path, []).append((file, old))
+        for path in unchanged:
+            _discard_proposals(previous_by_path.get(path, ()))
         if not ops:
             return dict(status="unchanged")
         mode = policy(hub)
         results = []
         for op in ops:
             risk = "strict" if mode != "moderate" else _risk(change, op)
+            previous = previous_by_path.get(Path(op["path"]), ())
+            keep = None
             if risk:
                 op["risk"] = risk
-                for old in proposals(hub):
-                    if all(old[k] == op[k] for k in ("path", "before_sha256", "after_sha256")):
-                        op = old
+                for file, old in previous:
+                    if all(old[k] == op[k] for k in ("before_sha256", "after_sha256", "risk")):
+                        keep, op = file, old
                         break
                 else:
                     _save(_record(root, "proposals", op["op_id"]), op)
                 results.append(dict(status="proposed", **op))
             else:
                 results.append(_publish(hub, root, op))
+            _discard_proposals(previous, keep)
         return dict(status="batch", items=results) if host_id == "*" else results[0]
 
 

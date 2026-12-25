@@ -1,2 +1,2 @@
-VERSION = "v1.2.3"
+VERSION = "v1.3.0"
 CHANNEL = "stable"

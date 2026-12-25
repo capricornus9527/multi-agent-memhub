@@ -1252,7 +1252,7 @@ class Service:
             self._steward_lock.release()
 
     def _steward_tick(self, cancel_event):
-        from . import steward
+        from . import prompts, steward
         from .briefing import render_l0_pointer
         from .dreaming import Dreaming
         from .patrols import manage
@@ -1270,6 +1270,9 @@ class Service:
             for host in live["hosts"]:
                 if cancel_event.is_set():
                     return report
+                if prompts.resolve_host_layout(host).rules_file is None:
+                    report["live_brief_sync"][host] = "skipped_unsupported"
+                    continue
                 try:
                     result = self.rule_propose_or_apply(host_id=host, zone="l0", change="routine",
                         content=render_l0_pointer(self), reason="同步活跃简报导航", automatic=True)

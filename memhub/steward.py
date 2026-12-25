@@ -875,6 +875,10 @@ def _group_path(hub):
     return data_path(hub.root, "data", "steward", "groups.json")
 
 
+def _rules_writable_host(host):
+    return isinstance(host, str) and host in model_catalog.PLATFORMS and prompts.resolve_host_layout(host).rules_file is not None
+
+
 def _settings(hub, *, legacy=None):
     if legacy is None:
         legacy = _load(data_path(hub.root, "data", "steward.json")) or {}
@@ -884,10 +888,13 @@ def _settings(hub, *, legacy=None):
                    live_brief_sync=dict(enabled=False, hosts=[], tier="standard"))
     for key, item in saved.get("builtin", {}).items():
         builtin[key].update(item)
+    builtin["live_brief_sync"]["hosts"] = [
+        host for host in builtin["live_brief_sync"].get("hosts", []) if _rules_writable_host(host)
+    ]
     models = {}
     for level, key in (("L2", "light_model"), ("L3", "strong_model")):
         item = dict(platform="codex", model="", enabled=False,
-                    daily_calls=6, max_chars=40000, daily_chars=240000, app_data_dir="antigravity-cli")
+                    daily_calls=12, max_chars=100000, daily_chars=800000, app_data_dir="antigravity-cli")
         route = saved.get("models", {}).get(level)
         if route is not None:
             item.update(route)
@@ -959,6 +966,9 @@ def configure_groups(hub, *, builtin=None, models=None):
                     if (item["tier"] not in ("compact", "standard", "rich") or not isinstance(item["hosts"], list)
                             or any(h not in model_catalog.PLATFORMS for h in item["hosts"])):
                         invalid("简报宿主或档位无效")
+                    unsupported_hosts = [h for h in item["hosts"] if not _rules_writable_host(h)]
+                    if unsupported_hosts:
+                        invalid(f"宿主 {', '.join(unsupported_hosts)} 不支持通用 Markdown 规则写入，无法启用简报同步")
                     if "host_roots_snapshot" in values or "hosts" in values:
                         roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
                         snapshot = _host_roots_snapshot(saved, roots)
@@ -1050,6 +1060,7 @@ def groups(hub):
                                    reason=model["reason"] if model["enabled"] else "L2 模型开关已关闭")
     roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
     builtin["live_brief_sync"]["host_roots_snapshot"] = _host_roots_snapshot(saved, roots)
+    builtin["live_brief_sync"]["supported_hosts"] = [h for h in model_catalog.PLATFORMS if _rules_writable_host(h)]
     return dict(builtin=builtin, models=models, custom_patrols=manage(hub, "list")["tasks"])
 
 
@@ -1349,7 +1360,7 @@ def _call(hub, level, prompt, send, *, manual=False, executor=None, platform=Non
         quota, state, reason = _health(hub, route, runner, policy, manual)
         enforce_local_cap = quota == "quota_unexposed" or dream_batch is not None
         if enforce_local_cap and len(prompt) > route["max_chars"]:
-            raise HubError("INPUT_TOO_LARGE", "超过单次字符上限")
+            raise HubError("INPUT_TOO_LARGE", f"超过单次字符上限（{len(prompt)} / {route['max_chars']}）")
         ts = time.time()
         recent = [pair for pair in account.get("calls", []) if pair[0] > ts - 86400]
         same_level = account.get("last_level") == level
@@ -1359,8 +1370,12 @@ def _call(hub, level, prompt, send, *, manual=False, executor=None, platform=Non
         if wait:
             state, reason = "cooldown", "同账号执行器冷却中"
         elif state == "ok" and enforce_local_cap:
-            if len(recent) >= route["daily_calls"] or sum(n for _, n in recent) + len(prompt) > route["daily_chars"]:
-                state, reason = "paused_quota", "已达本地 24 小时调用或字符上限"
+            used_calls = len(recent)
+            used_chars = sum(n for _, n in recent)
+            if used_calls >= route["daily_calls"]:
+                state, reason = "paused_quota", f"已达本地 24 小时调用次数上限（{used_calls} / {route['daily_calls']} 次）"
+            elif used_chars + len(prompt) > route["daily_chars"]:
+                state, reason = "paused_quota", f"已达本地 24 小时累计字符上限（{used_chars + len(prompt)} / {route['daily_chars']} 字符）"
         record(quota_state=quota, runtime_state=state, backlog=backlog, reason=reason, account_wait=wait)
         if state != "ok":
             error = HubError("UNAVAILABLE", reason)

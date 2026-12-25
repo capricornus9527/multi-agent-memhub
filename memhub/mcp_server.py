@@ -32,7 +32,57 @@ def rt_tool(name, description, required, properties):
         type="object", properties=properties, required=required, additionalProperties=False))
 
 
-def _tools(agent, *, readonly=False):
+_EXTERNAL_OPERATIONS = {
+    "memory_meta": "external_meta",
+    "memory_brief": "external_brief",
+    "memory_recall": "external_recall",
+    "memory_timeline": "external_timeline",
+    "memory_propose": "submit_proposal",
+}
+
+
+def _external_tools(agent):
+    text = {"type": "string"}
+    name = dict(text, minLength=1, maxLength=256)
+    identifier = dict(text, pattern=r"[0-9a-f]{32}")
+    kind = dict(text, enum=list(KINDS))
+    search = dict(scope=name, query=dict(text, maxLength=512), include_global=dict(type="boolean"),
+                  limit=dict(type="integer", minimum=1, maximum=100))
+    evidence = dict(type="object", required=["kind", "ref"], additionalProperties=False,
+                    properties=dict(kind=dict(text, minLength=1, maxLength=64),
+                                    **{key: dict(text, minLength=1, maxLength=1024)
+                                       for key in ("ref", "digest", "snippet_hash", "revision")},
+                                    **{key: dict(type="integer", minimum=1, maximum=2**31 - 1)
+                                       for key in ("start_line", "end_line")}))
+    propose = dict(scope=name, request_id=name, operation=dict(text, enum=["create", "revise", "withdraw"]),
+                   kind=kind, slot=name, title=dict(text, minLength=1, maxLength=512), body=text, reason=text,
+                   tags=dict(type="array", items=dict(text, minLength=1, maxLength=64), maxItems=32),
+                   importance=dict(type="number", minimum=0, maximum=1),
+                   evidence=dict(type="array", items=evidence, maxItems=32), mid=identifier,
+                   expected_vuid=dict(text, minLength=36, maxLength=36),
+                   expected_meta=dict(text, pattern=r"[0-9a-f]{64}"))
+    specs = (
+        ("meta", "查看获准作用域及可分享记录数。", (), dict(scope=name)),
+        ("brief", "获取获准作用域内的简报。", (), search),
+        ("recall", "检索获准作用域内当前可分享的记忆。", (), dict(search, kind=kind)),
+        ("timeline", "按时间列出可分享的当前版本，或按 mid 查看当前版本。", (),
+         dict(scope=name, mid=identifier, kind=kind, limit=search["limit"])),
+        ("propose", "提交本机人工审批提案。create 提供 kind/title/body 及所需 slot。"
+                    "revise/withdraw 提供 mid 和 expected_vuid。",
+         ("scope", "request_id", "operation"), propose),
+    )
+    return {f"memory_{op}": Tool(name=f"memory_{op}", description=description,
+                               input_schema=dict(type="object", properties=fields, required=list(required),
+                                                 additionalProperties=False),
+                               annotations=ToolAnnotations(read_only_hint=op != "propose"))
+            for op, description, required, fields in specs
+            if agent["enabled"] and agent["capabilities"]["propose" if op == "propose" else "read"]}
+
+
+def _tools(agent, *, readonly=False, propose_only=False, hub=None):
+    if propose_only:
+        from .external_agent import get_agent
+        return _external_tools(get_agent(hub, agent))
     if readonly:
         from .roundtable.adapters import MEMHUB_READONLY_TOOLS
     text = {"type": "string"}
@@ -226,9 +276,17 @@ def _validate(key, value, spec):
             invalid(f"{key} 格式不合法")
 
 
-def _invoke(hub, tools, params, *, agent, watcher, readonly=False):
+def _invoke(hub, tools, params, *, agent, watcher, readonly=False, propose_only=False):
     failed = False
     try:
+        if propose_only:
+            from . import external_agent
+            external_op = _EXTERNAL_OPERATIONS.get(params.name)
+            if external_op is None:
+                raise HubError("UNKNOWN_TOOL", "未注册的工具")
+            config = external_agent.assert_authorized(
+                hub, agent, capability="propose" if params.name == "memory_propose" else "read")
+            tools = _external_tools(config)
         tool = tools.get(params.name)
         if readonly:
             from .roundtable.adapters import MEMHUB_READONLY_TOOLS
@@ -245,6 +303,8 @@ def _invoke(hub, tools, params, *, agent, watcher, readonly=False):
             invalid("缺少参数 " + ", ".join(sorted(missing)))
         for key, value in args.items():
             _validate(key, value, props[key])
+        if propose_only:
+            return _result(getattr(external_agent, external_op)(hub, agent, **args))
         if tool.name in ("work_read", "work_post"):
             return _result(getattr(hub, tool.name)(**args))
         if tool.name in ("recent_chats", "conversation_search", "conversation_chapter"):
@@ -286,12 +346,15 @@ def _invoke(hub, tools, params, *, agent, watcher, readonly=False):
                 result["prompt_drift"] = drift
     except HubError as exc:
         result, failed = exc.as_dict(), True
+        if propose_only:
+            from .context_pack import redact_outbound_text
+            result["error"]["message"] = redact_outbound_text(exc.message)[0]
     except (OSError, sqlite3.Error) as exc:
-        result, failed = HubError("IO_ERROR", str(exc)).as_dict(), True
+        result, failed = HubError("IO_ERROR", "外部记忆操作未完成" if propose_only else str(exc)).as_dict(), True
     return _result(result, failed)
 
 
-async def _serve(hub, tools, agent, watcher, *, readonly=False):
+async def _serve(hub, tools, agent, watcher, *, readonly=False, propose_only=False):
     def activity(name, phase, ok=True):
         try:
             if (hub.root / "data/pet/enabled").is_file():
@@ -303,21 +366,23 @@ async def _serve(hub, tools, agent, watcher, *, readonly=False):
             logging.warning("已跳过本次桌宠活动上报")
 
     def invoke(params):
-        signal = (not readonly and params.name in tools and params.name in {
+        signal = (not readonly and not propose_only and params.name in tools and params.name in {
             "memory_record", "memory_supersede", "memory_handoff", "memory_archive", "roundtable_act"
         })
         if signal:
             activity(params.name, "start")
         result = None
         try:
-            result = _invoke(hub, tools, params, agent=agent, watcher=watcher, readonly=readonly)
+            result = _invoke(hub, tools, params, agent=agent, watcher=watcher, readonly=readonly,
+                             propose_only=propose_only)
             return result
         finally:
             if signal:
                 activity(params.name, "end", result is not None and not result.is_error)
 
     async def on_list_tools(ctx, params):
-        return ListToolsResult(tools=list(tools.values()))
+        current = await asyncio.to_thread(_tools, agent, propose_only=True, hub=hub) if propose_only else tools
+        return ListToolsResult(tools=list(current.values()))
 
     async def on_call_tool(ctx, params):
         return await asyncio.to_thread(invoke, params)
@@ -329,7 +394,7 @@ async def _serve(hub, tools, agent, watcher, *, readonly=False):
         nonlocal startup
         result = await _check_envelope(ctx, call_next)
         # 新协议可能直接请求工具。初始化响应本身不等待磁盘、宿主或更新检查。
-        if (watcher is not None and startup is None
+        if (not propose_only and watcher is not None and startup is None
                 and ctx.method in ("notifications/initialized", "tools/list", "tools/call")):
             from threading import Thread
             startup = Thread(target=_startup, args=(hub,), daemon=True, name="memhub-startup")
@@ -388,8 +453,11 @@ def _startup(hub):
         logging.warning("版本检查暂不可用")
 
 
-def run(hub, agent="user", *, readonly=False):
+def run(hub, agent="user", *, readonly=False, propose_only=False):
     agent = line(agent, "agent")
-    tools = _tools(agent, readonly=readonly)
-    watcher = None if readonly else PromptDriftWatcher()
-    asyncio.run(_serve(hub, tools, agent.lower(), watcher, readonly=readonly))
+    if propose_only:
+        from .external_agent import _enabled
+        _enabled(hub, agent)
+    tools = _tools(agent, readonly=readonly, propose_only=propose_only, hub=hub)
+    watcher = None if readonly or propose_only else PromptDriftWatcher()
+    asyncio.run(_serve(hub, tools, agent.lower(), watcher, readonly=readonly, propose_only=propose_only))

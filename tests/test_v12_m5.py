@@ -525,7 +525,7 @@ class V12WebTests(WebCase):
         html, app, css, rt = (request(self.server.url, target=asset, headers=self.auth)[2].decode("utf-8")
                               for asset in ("/", "/assets/app.js", "/assets/app.css", "/assets/roundtable.js"))
         nav = re.search(r"<nav\b.*?</nav>", html, re.S)[0]
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["projects", "profile", "steward", "platforms", "tools"])
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["projects", "profile", "steward", "external", "platforms", "tools"])
         self.assertNotRegex(html + app + rt, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|<style\b')
         for name in ("--bg", "--plate", "--plate-user", "--plate-deep", "--card"):

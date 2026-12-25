@@ -24,28 +24,33 @@ PORTFOLIO_SLOTS = ("portfolio.overview", "portfolio.metrics", "portfolio.highlig
 _PRIVATE = re.compile(r"(?P<私钥>-----BEGIN (?:[A-Z0-9 -]+ )?PRIVATE KEY-----"
                       r"[\s\S]*?(?:-----END (?:[A-Z0-9 -]+ )?PRIVATE KEY-----|\Z))")
 _CREDENTIAL = r"(?i:Bearer|Basic)[ \t]+[a-zA-Z0-9._~+/\-=]+"
+_PHONE = (r"(?<![a-zA-Z0-9_])(?:\+?86[ .-]?)?(?:[(（]1[3-9]\d[)）]|1[3-9]\d)"
+          r"[ .-]?\d{4}[ .-]?\d{4}(?![a-zA-Z0-9_])")
 _PATH = (r"(?:(?i:file):/{2,}|(?<![a-zA-Z0-9_])[a-zA-Z]:[\\/]+|\\{2,}|"
          r"(?<![:/])//(?=\w)|(?<![a-zA-Z0-9_./])/(?=[\w.~+-]))")
-_COMPONENT = r"""[^\s"'<>|，。；、,;{}\\/]+"""
-_FILENAME_SUFFIX = r"(?:(?: +[\w()（）-]+)+\.[a-zA-Z0-9]{1,12}\b)?"
-_BARE_PATH = _PATH + rf"(?:{_COMPONENT}(?: +{_COMPONENT})*[\\/]+)*(?:{_COMPONENT}{_FILENAME_SUFFIX})?"
+_COMPONENT = r"""[^\s"'`<>|，。；、,;{}\\/]+"""
+# 遇到下一项命令参数、结构化字段或需单独脱敏的值时结束路径。
+_PATH_BOUNDARY = rf"--\w|-[A-Za-z](?=[ \t=]|$)|[\w-]+=|{_PATH}|{_PHONE}"
+_PATH_SEGMENT = rf"{_COMPONENT}(?:[ \t]+(?!{_PATH_BOUNDARY}){_COMPONENT})*"
+_BARE_PATH = _PATH + rf"(?:{_PATH_SEGMENT}[\\/]+)*(?:{_PATH_SEGMENT})?"
 _KEY = (r"(?i:(?:[a-z][a-z0-9]*[_-])*(?:api[_-]?key|secret|token|password|passwd|access[_-]?key|"
         r"private[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|refresh[_-]?token))")
 _TASK_SECRET = re.compile(r"task:" + _KEY + r"-.+")
+_SECRET_VALUE = (r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|''' + _CREDENTIAL + "|" + _BARE_PATH
+                 + r'''|[^\s,;，；"'<>]+)''')
 _SENSITIVE = re.compile(
     # 仅跳过比较式右侧的标识符。前一凭证的 Base64 填充也可能以 == 结尾。
     r"(?P<比较>[!=]=[ \t]*" + _KEY + r"[ \t]*:)"
-    r"|(?P<密钥>(?<![a-zA-Z0-9_])(?:"
+    r"|(?P<密钥>(?<![\w-])--" + _KEY + r"[ \t]+(?![ \t]|--[\w-])" + _SECRET_VALUE +
+    r"|(?<![a-zA-Z0-9_])(?:"
     r"""["']?""" + _KEY +
     r"""["']?\s*(?:=(?![=>])|:)\s*(?!["']?\[已脱敏:私钥\])"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|""" + _CREDENTIAL + "|" + _BARE_PATH +
-    r"""|[^\s,;，；"'<>]+)"""
+    + _SECRET_VALUE +
     r"|" + _CREDENTIAL +
     r"|eyJ[\w-]*\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+"
     r"|(?:sk-|AIza|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|glpat-)[a-zA-Z0-9_-]{8,}))"
     r"|(?P<邮箱>(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})"
-    r"|(?P<手机号>(?<![a-zA-Z0-9_])(?:\+?86[ .-]?)?(?:[(（]1[3-9]\d[)）]|1[3-9]\d)"
-    r"[ .-]?\d{4}[ .-]?\d{4}(?![a-zA-Z0-9_]))"
+    r"|(?P<手机号>" + _PHONE + ")"
     r"""|(?P<本机路径>["']""" + _PATH + r"""[^"'\r\n]*["']|""" + _BARE_PATH + ")"
 )
 

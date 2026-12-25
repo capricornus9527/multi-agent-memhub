@@ -85,6 +85,7 @@ def parser(json_errors=False):
     p.add_argument("--agent", default="user", help="默认操作者")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
+    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交人工审批提案")
     mode.add_argument("--work", action="store_true", help="仅开放受邀 Work 个人席位的领取和回复")
     p = command("work", "本机管理 Work 个人席位的逐会邀请")
     p.add_argument("operation", choices=("invite", "revoke"))
@@ -426,6 +427,13 @@ def dispatch(command, root, *, isolated=False, **params):
                                            or params["operation"] == "conflicts" and params.get("action") == "list"))
     # 首次启动先判定是否需要迁出，以免失败也产生协调文件。取得登记后须复查。
     independent = command in ("catalog", "inbox", "prompts", "config", "launcher", "pet")
+    if command == "mcp" and params.get("propose_only"):
+        if params.get("agent") in (None, "user"):
+            raise HubError("INVALID_ARGUMENT", "--propose-only 需要显式指定外部 --agent")
+        # 保留与迁移的停写互斥，禁止自动升级主库。提案盒仍可独立写入。
+        with access(paths):
+            check_start(paths)
+            return _dispatch(command, paths, params)
     if not readonly and not control(paths).exists():
         check_start(paths, independent=independent, allow_upgrade=True)
     with access(paths, readonly=readonly):
@@ -520,7 +528,7 @@ def _dispatch(command, paths, params):
         return create_shortcut(paths, **params)
     # 目录与收件口即使写入也只打开独立目录库。
     no_init = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox", "work")
-                or command == "mcp" and (params.get("readonly") or params.get("work"))
+                or command == "mcp" and (params.get("readonly") or params.get("work") or params.get("propose_only"))
                 or command == "conflicts" and params["action"] == "list"
                 or command == "sync" and params["check"]
                 or command == "web" and not (params.get("app") or params.get("desktop_host"))
@@ -564,7 +572,8 @@ def _dispatch(command, paths, params):
         from .mcp_server import run, run_participant
         if params.get("work"):
             return run_participant(hub)
-        return run(hub, agent=params["agent"], readonly=no_init)
+        return run(hub, agent=params["agent"], readonly=params.get("readonly", False),
+                   propose_only=params.get("propose_only", False))
     if command == "doctor":
         return doctor(hub)
     if command == "init":

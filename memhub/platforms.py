@@ -12,7 +12,7 @@ import uuid
 
 from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, project_path, runtime, test_host
 from .db import file_lock
-from .models import HubError, invalid, is_uuid4, line
+from .models import HubError, diagnostic_error, invalid, is_uuid4, line
 
 FORMATS = ("mcp_json", "mcp_toml", "cli")
 DEFAULT_SERVER_NAME = "capricornus_memobridge"
@@ -491,9 +491,12 @@ def probe_platform(hub, platform_id, *, refresh=False):
             get_adapter(adapter, hub.runtime, {}).check_execution(refresh=refresh)
             cli = dict(status="available")
         except HubError as exc:
-            cli = dict(status="unavailable" if exc.code == "NOT_CONFIGURED" else "failed")
-        except (OSError, ValueError):
-            cli = dict(status="failed")
+            diag = diagnostic_error(exc)
+            cli = dict(status="unavailable" if exc.code == "NOT_CONFIGURED" else "failed",
+                       code=exc.code, reason=diag["message"])
+        except (OSError, ValueError) as exc:
+            diag = diagnostic_error(exc)
+            cli = dict(status="failed", code=diag.get("code") or "CLI_ERROR", reason=diag["message"])
     hub.platform_probes[host] = cli
     return dict(id=host, cli=cli,
                 health=_host_health(hub.runtime, item, _inspect_host(hub, item, roots),

@@ -87,12 +87,73 @@ class RulesTests(HubCase):
     def test_l0(self):
         from memhub.briefing import render_l0_pointer
         body = render_l0_pointer(self.hub)
-        old = body.replace("活跃项目：", "活跃项目：旧")
+        old = body.replace("全局红线摘要：", "全局红线摘要：旧红线")
         block = f"<!-- MEMOBRIDGE:L0:START -->\r\n{old}\r\n<!-- MEMOBRIDGE:L0:END -->\r\n"
-        self.path.write_bytes(self.before.replace(b"##", block.encode() + b"##"))
+        before = self.before.replace(b"##", block.encode() + b"##")
+        self.path.write_bytes(before)
+        rules.set_policy(self.hub, "strict")
+        strict = self.write(body, zone="l0")
+        self.assertEqual(("proposed", "strict"), (strict["status"], strict["risk"]))
+        self.assertEqual(before, self.path.read_bytes())
+        rules.set_policy(self.hub, "moderate")
         self.assertEqual("applied", self.write(body, zone="l0")["status"])
         self.assertEqual("unchanged", self.write(body, zone="l0")["status"])
         self.assertEqual("l0", rules.journal(self.hub)[0]["zone"])
+        self.assertEqual([], rules.proposals(self.hub))
+
+    def test_new_proposal_replaces_only_the_same_path_and_zone(self):
+        from memhub.briefing import render_l0_pointer
+
+        block = b"<!-- MEMOBRIDGE:L0:START -->\r\nold\r\n<!-- MEMOBRIDGE:L0:END -->\r\n"
+        self.path.write_bytes(self.before.replace(b"##", block + b"##"))
+        rules.set_policy(self.hub, "strict")
+        other_zone = self.write(render_l0_pointer(self.hub), zone="l0")
+        other_host = self.write("禁止自动提交", host="antigravity")
+        old = self.write("禁止自动提交")
+        self.path.write_bytes(self.path.read_bytes() + b"editor\r\n")
+        fresh = self.write("禁止自动提交")
+        self.assertNotEqual(old["op_id"], fresh["op_id"])
+        self.assertEqual(fresh["op_id"], self.write("禁止自动提交")["op_id"])
+        self.assertEqual({fresh["op_id"], other_zone["op_id"], other_host["op_id"]},
+                         {item["op_id"] for item in rules.proposals(self.hub)})
+        for action in (rules.confirm, rules.reject):
+            with self.assertRaises(HubError) as stale:
+                action(self.hub, old["op_id"])
+            self.assertEqual("NOT_FOUND", stale.exception.code)
+        self.assertEqual("applied", rules.confirm(self.hub, fresh["op_id"])["status"])
+
+    def test_l0_reversion_clears_unchanged_targets_and_blocks_stale_confirmation(self):
+        from memhub.briefing import render_l0_pointer
+
+        original = render_l0_pointer(self.hub)
+        block = f"<!-- MEMOBRIDGE:L0:START -->\r\n{original}\r\n<!-- MEMOBRIDGE:L0:END -->\r\n".encode()
+        for path in self.files.values():
+            path.write_bytes(path.read_bytes().replace(b"##", block + b"##"))
+        rules.set_policy(self.hub, "strict")
+        self.hub.create_project("指针临时项目")
+        changed = render_l0_pointer(self.hub)
+        pending = self.write(changed, host="*", zone="l0")["items"]
+        self.hub.archive_project("指针临时项目")
+        self.assertEqual(original, render_l0_pointer(self.hub))
+        codex = next(op for op in pending if op["host_id"] == "codex")
+        with self.assertRaises(HubError) as err:
+            rules.confirm(self.hub, codex["op_id"])
+        self.assertEqual("RULE_CONFLICT", err.exception.code)
+        self.assertIn(block, self.path.read_bytes())
+        self.assertEqual("unchanged", self.write(original, zone="l0")["status"])
+        self.assertNotIn(codex["op_id"], {op["op_id"] for op in rules.proposals(self.hub)})
+
+        self.hub.create_project("指针第二项目")
+        pending = self.write(render_l0_pointer(self.hub), host="*", zone="l0")["items"]
+        self.hub.archive_project("指针第二项目")
+        other = self.files["antigravity"]
+        other.write_bytes(other.read_bytes().replace(original.encode(), b"old pointer"))
+        result = self.write(original, host="*", zone="l0")
+        fresh, = result["items"]
+        self.assertEqual("antigravity", fresh["host_id"])
+        self.assertEqual([fresh["op_id"]], [op["op_id"] for op in rules.proposals(self.hub)])
+        self.assertTrue(all(op["op_id"] != fresh["op_id"] for op in pending))
+        self.assertEqual("applied", rules.confirm(self.hub, fresh["op_id"])["status"])
 
     def test_project(self):
         folder = self.root.parent / "workspace"

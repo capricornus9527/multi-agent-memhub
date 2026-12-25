@@ -678,8 +678,9 @@ class Wave6CockpitTests(WebCase):
         html, js, css = (request(self.server.url, target=u, headers=self.auth)[2].decode("utf-8")
                          for u in ("/", "/assets/app.js", "/assets/app.css"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["projects", "profile", "steward", "platforms", "tools"])
-        for label in ("项目进展", "个人记忆", "记忆管家", "平台与 MCP", "工具与设置"):
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        for label in ("项目进展", "个人记忆", "记忆管家", "外部助手", "平台与 MCP", "工具与设置"):
             self.assertIn(label, nav)
         ids = re.findall(r'\bid="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), "DOM id 不能重复")

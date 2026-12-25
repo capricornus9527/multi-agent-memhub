@@ -78,7 +78,8 @@ def _slot(path, event, deadline):
         lock.__exit__(None, None, None)
 
 
-def _execute(argv, cwd, event, deadline, prompt=None, *, temp_dir=None, env=None, read_stdout=None):
+def _execute(argv, cwd, event, deadline, prompt=None, *, temp_dir=None, env=None, read_stdout=None,
+             allow_timeout=False):
     """Windows 的 communicate 可能阻塞在 stdin 写入，独立监视线程负责终止整棵树。"""
     _check(event, deadline)
     if temp_dir is None:
@@ -89,10 +90,14 @@ def _execute(argv, cwd, event, deadline, prompt=None, *, temp_dir=None, env=None
           tempfile.TemporaryFile(dir=temp_dir) as stderr, WinJobObject() as job):
         proc = job.spawn(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, env=env)
         done = threading.Event()
+        timed_out = False
 
         def watch():
+            nonlocal timed_out
             while not done.wait(.05):
                 if event.is_set() or monotonic() >= deadline:
+                    if not event.is_set() and monotonic() >= deadline:
+                        timed_out = True
                     try:
                         job.terminate()
                     finally:
@@ -112,17 +117,24 @@ def _execute(argv, cwd, event, deadline, prompt=None, *, temp_dir=None, env=None
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
-        _check(event, deadline)
+        if event.is_set():
+            raise HubError("CANCELLED", "CLI 任务已取消")
+        if timed_out and not allow_timeout:
+            raise HubError("TIMEOUT", "CLI 执行超时")
+        if not timed_out:
+            _check(event, deadline)
         stderr.seek(max(0, stderr.seek(0, 2) - 8192))
         tail = stderr.read(8192).decode("utf-8", errors="replace")
         stdout.seek(0)
         output = read_stdout(stdout) if read_stdout else stdout.read(131072).decode("utf-8", errors="replace")
-        return proc.returncode, output, tail
+        return (None if timed_out else proc.returncode), output, tail
 
 
 class _CliAdapter:
     env = None
     before_send = None
+    probe_timeout_s = 20
+    accept_probe_timeout_with_flags = False
 
     def __init__(self, root: Path, *, explicit_bin=None, timeout_s=None):
         self.runtime = runtime(root)
@@ -141,7 +153,8 @@ class _CliAdapter:
         return None if self.runtime.isolated else shutil.which(self.command)
 
     def probe_capabilities(self, binary, *, refresh=False):
-        event, deadline = threading.Event(), monotonic() + 10
+        timeout_s = max(1.0, float(self.probe_timeout_s))
+        event, deadline = threading.Event(), monotonic() + timeout_s
         with _slot(self.lock, event, deadline):
             return self._probe(binary, event, deadline, refresh=refresh)
 
@@ -166,11 +179,22 @@ class _CliAdapter:
         if refresh or key not in self._probes:
             with tempfile.TemporaryDirectory(dir=self.directory, prefix="rt-probe-", ignore_cleanup_errors=True) as folder:
                 argv, env = self._launch(binary)
+                probe_deadline = min(deadline, monotonic() + max(1.0, float(self.probe_timeout_s)))
+                kwargs = dict(env=env)
+                if self.accept_probe_timeout_with_flags:
+                    kwargs["allow_timeout"] = True
                 code, help_text, err_text = _execute([*argv, *self.help_args], Path(folder), event,
-                                                     min(deadline, monotonic() + 10), env=env)
+                                                     probe_deadline, **kwargs)
             flags = set(re.findall(r"--[\w-]+", help_text + "\n" + err_text))
             missing = [flag for flag in self.required if flag not in flags]
-            self._probes[key] = dict(ok=code == 0 and not missing, missing=missing, flags=frozenset(flags))
+            if code is None:
+                if self.accept_probe_timeout_with_flags and self.required and not missing:
+                    ok = True
+                else:
+                    raise HubError("TIMEOUT", "CLI 执行超时")
+            else:
+                ok = code == 0 and not missing
+            self._probes[key] = dict(ok=ok, missing=missing, flags=frozenset(flags))
         return self._probes[key].copy()
 
     def _require_capabilities(self, info):
@@ -523,6 +547,8 @@ class DshCliAdapter(_StdinCliAdapter):
     profile_variable = "DSH_HOME"
     help_args = ("headless", "--help")
     required = ("--permission-mode", "--approval-policy")
+    probe_timeout_s = 12
+    accept_probe_timeout_with_flags = True
     _probes = {}
     _wrapper = Path("resources/runtime/cli/bin/dsh.cmd")
     _module = Path("resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js")
@@ -531,14 +557,16 @@ class DshCliAdapter(_StdinCliAdapter):
         binary = next(self._configured_binaries("DSH_CLI_BIN"), None)
         if binary or self.runtime.isolated:
             return binary
-        for command in ("dsh", "dsh.cmd"):
-            if binary := shutil.which(command):
-                return binary
         roots = []
         if local := os.getenv("LOCALAPPDATA"):
             roots.append(Path(local) / "Programs/DeepSeek Harness")
         roots.extend(_uninstall_locations(lambda name: name == "deepseek harness"))
-        return next((str(root / self._wrapper) for root in roots if (root / self._wrapper).is_file()), None)
+        if desktop := next((str(root / self._wrapper) for root in roots if (root / self._wrapper).is_file()), None):
+            return desktop
+        for command in ("dsh", "dsh.cmd"):
+            if binary := shutil.which(command):
+                return binary
+        return None
 
     def _launch(self, binary):
         path = Path(binary)

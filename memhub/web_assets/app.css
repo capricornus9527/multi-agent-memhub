@@ -297,7 +297,8 @@ svg {
 
 /* 通用容器与排布 */
 .stack { display: flex; flex-direction: column; gap: 16px; }
-#stewardControls { min-width: 0; border: 0; padding: 0; margin: 0; }
+#stewardControls, #externalAgents fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+#externalAgents label { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
 .steward-error {
   position: sticky; top: 0; z-index: 2; background: var(--card);
   border: 1px solid var(--danger); color: var(--danger); padding: 12px 16px; border-radius: 8px;
@@ -307,7 +308,7 @@ svg {
 #builtinCards > .card, #modelCards > .card { gap: 8px; }
 #stewardPanel label { display: inline-flex; align-items: center; gap: 6px; }
 #stewardPanel input[type=number] { width: 6em; padding: 5px; }
-#stewardRecent pre, #stewardCards pre, #ruleProposals pre, #upgradeResult pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; margin: 0; }
+#stewardRecent pre, #stewardCards pre, #ruleProposals pre, #externalProposals pre, #upgradeResult pre, #externalPromptText { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; margin: 0; }
 #stewardRecent mark { background: var(--primary-soft); color: var(--primary); padding: 4px 8px; border-radius: 6px; }
 #stewardCards > div, #stewardRecent > div { padding: 12px; border-left: 2px solid var(--border-strong); background: var(--card); }
 .stack-sm { display: flex; flex-direction: column; gap: 10px; }
