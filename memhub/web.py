@@ -22,7 +22,7 @@ from time import monotonic
 from unicodedata import normalize
 from urllib.parse import parse_qsl
 
-from . import external_agent, launcher, platforms, portable, prompts
+from . import external_agent, launcher, platforms, portable, prompts, tunnel_manager
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
 from .config import checked_path, data_path, test_host
@@ -1280,12 +1280,15 @@ def _external_available_scopes(hub):
                        and not PureWindowsPath(name).anchor and not redact_outbound_text(name)[1])]
 
 
-def _external_platform_write(hub, body):
+def _external_platform_write(server, body):
+    hub = server.hub
     params = _confirmed(hub, body)
     action = body.get("action")
     if action == "configure" and "agent_id" in params and params.keys() <= {
-            "agent_id", "enabled", "allowed_scopes", "account_label", "capabilities"}:
+            "agent_id", "enabled", "allowed_scopes", "account_label", "capabilities", "approval_mode"}:
         agent = external_agent.save_agent(hub, params.pop("agent_id"), params)
+        if agent["agent_id"] == tunnel_manager.AGENT:
+            server.tunnel.refresh()
         status = external_agent.coordinator_check(hub, advance_watermark=False, persist=False)
         agents = external_agent.get_agents(hub)
         return dict(agent=agents[agent["agent_id"]], external_agents=agents, external_status=status)
@@ -1293,7 +1296,27 @@ def _external_platform_write(hub, body):
         return external_agent.build_access_prompt(hub, **params)
     if action == "check" and params.keys() <= {"agent_id"}:
         return external_agent.coordinator_check(hub, **params, advance_watermark=True, persist=True)
+    if action == "dot_wrapper" and params == {"agent_id": "dot"}:
+        return {"path": str(external_agent.write_dot_wrapper(hub))}
     invalid("未知外部助手操作或配置字段")
+
+
+def _tunnel_write(server, body):
+    params = _confirmed(server.hub, body)
+    action = body.get("action")
+    if action == "path" and params.keys() == {"path"}:
+        return server.tunnel.set_path(**params)
+    if action == "save_credentials" and params.keys() == {"tunnel_id", "runtime_key"}:
+        return server.tunnel.save_credentials(**params)
+    if action == "clear_credentials" and not params:
+        return server.tunnel.clear_credentials()
+    if action == "import_credentials" and not params:
+        return server.tunnel.import_credentials()
+    if action == "download" and not params:
+        return server.tunnel.download()
+    if action == "doctor" and not params:
+        return server.tunnel.doctor()
+    invalid("未知隧道操作或配置字段")
 
 
 def _external_steward_write(server, body):
@@ -1305,11 +1328,9 @@ def _external_steward_write(server, body):
     if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
         invalid(f"{field} 必须是有效的外部提案标识")
     if action == "external_accept" and params.keys() == {"proposal_id", "proposal_rev"}:
-        if type(params["proposal_rev"]) is not int or params["proposal_rev"] < 1:
-            invalid("proposal_rev 必须为正整数")
-        return external_agent.accept_proposal(hub, **params)
-    if action == "external_ignore" and params.keys() == {"proposal_id"}:
-        return external_agent.ignore_proposal(hub, **params)
+        return external_agent.resolve_proposal(hub, "accept", **params)
+    if action == "external_ignore" and params.keys() == {"proposal_id", "proposal_rev"}:
+        return external_agent.resolve_proposal(hub, "ignore", **params)
     if action == "external_refine" and params.keys() == {"proposal_id"}:
         return external_agent.refine_proposal(hub, **params, executor=getattr(server, "steward_executor", None))
     if action == "external_undo" and params.keys() == {"entry_id"}:
@@ -1467,7 +1488,9 @@ def _steward_view(hub, args):
         dreaming["backlog"] = dreaming["progress"]["pending"]
     data.update(rule_policy=rules_writer.policy(hub), rule_proposals=rules_writer.proposals(hub),
                 rule_journal=rules_writer.journal(hub)[:20], patrol_proposals=patrols.manage(hub, "list")["proposals"],
-                external_proposals=external_agent.list_proposals(hub), external_recent=external_agent.list_recent(hub)[:20])
+                external_proposals=[dict(item, review_reasons=external_agent.proposal_review_reasons(item))
+                                    for item in external_agent.list_proposals(hub)],
+                external_recent=external_agent.list_recent(hub)[:20])
     data["hosts"] = [{"id": k, "name": v["name"], "models": k in model_catalog.PLATFORMS}
                      for k, v in platforms._read(hub.root).items()]
     return data
@@ -1481,7 +1504,14 @@ def _write(server, route, key, body):
     if route == "platform_roots":
         return _platform_roots(server.hub, body)
     if route == "platform_external":
-        return _external_platform_write(server.hub, body)
+        return _external_platform_write(server, body)
+    if route == "platform_tunnel":
+        return _tunnel_write(server, body)
+    if route == "tray_startup":
+        params = _confirmed(server.hub, body)
+        if body.get("action") != "set" or params.keys() != {"enabled"}:
+            invalid("请指定开机自启状态")
+        return server.tray_startup.set(**params)
     if route == "platform_probe":
         if "platform_id" not in body or body.keys() - {"platform_id", "refresh"}:
             invalid("请选择一个平台核验")
@@ -1769,7 +1799,8 @@ def _deny_host(*args, **kwargs):
 class _Server(ThreadingHTTPServer):
     def __init__(self, hub, port, auto_exit, idle_grace, startup_timeout, md_opener=None,
                  desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                 adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None):
+                 adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None,
+                 tunnel_options=None, tray_startup_options=None):
         # 只有进程内的受信调用方可以提供替身。隔离启动不能回退到系统 API 或自动席位。
         if hub.runtime.isolated:
             md_opener = md_opener or _deny_host
@@ -1777,6 +1808,8 @@ class _Server(ThreadingHTTPServer):
             adapter_factory = adapter_factory or _deny_host
         elif clipboard_relay_factory is None:
             clipboard_relay_factory = ClipboardRelay
+        self.tunnel = tunnel_manager.TunnelManager(hub, **(tunnel_options or {}))
+        self.tray_startup = tunnel_manager.TrayStartup(hub.runtime, **(tray_startup_options or {}))
         super().__init__(("127.0.0.1", port), _Handler)
         self.hub = hub
         self.desktop_host = desktop_host
@@ -1908,6 +1941,7 @@ class _Server(ThreadingHTTPServer):
                 self.steward_thread = threading.Thread(target=self._run_steward, daemon=True, name="MemoBridge-steward")
                 self.steward_thread.start()
             self.condition.notify_all()
+        self.tunnel.start()
         if self.desktop_host and self.auto_exit:
             # Window.cs 的启动命令已消费握手字节，宿主保留写端直到关窗。
             threading.Thread(target=self._watch_host, args=(sys.stdin.buffer,),
@@ -1915,7 +1949,12 @@ class _Server(ThreadingHTTPServer):
         try:
             super().serve_forever(poll_interval)
         finally:
+            self.tunnel.close()
             self.steward_stop.set()
+
+    def shutdown(self):
+        self.tunnel.close()
+        super().shutdown()
 
     def _run_steward(self):
         from . import steward
@@ -1948,6 +1987,7 @@ class _Server(ThreadingHTTPServer):
 
     def _drain(self):
         self.stopping = True
+        self.tunnel.close()
         self.steward_stop.set()
         if self.roundtable is not None:
             self.roundtable.request_stop()
@@ -2043,6 +2083,8 @@ _ROUTES = {
     "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
     "/api/platforms/overview": ("platform_overview", "GET"),
     "/api/platforms/external": ("platform_external", "POST"),
+    "/api/platforms/tunnel": ("platform_tunnel", "GET, POST"),
+    "/api/settings/tray-startup": ("tray_startup", "GET, POST"),
     "/api/platforms/roots": ("platform_roots", "POST"),
     "/api/platforms/probe": ("platform_probe", "POST"),
     "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
@@ -2287,6 +2329,10 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _about_view(hub, args)
             elif route == "platform_matrix":
                 data = hub.mcp_matrix()
+            elif route == "platform_tunnel":
+                data = server.tunnel.status()
+            elif route == "tray_startup":
+                data = server.tray_startup.status()
             elif route == "platform_overview":
                 data = hub.platform_overview()
                 data.update(relay_directions=_RELAY_DIRECTIONS, external_agents=external_agent.get_agents(hub),
@@ -2423,7 +2469,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout=30.0, md_opener=None,
                 desktop_dir=None, catalog_http_opener=None, directory_picker=None,
-                adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None):
+                adapter_factory=None, clipboard_relay_factory=None, desktop_host=False, steward_interval=None,
+                tunnel_options=None, tray_startup_options=None):
     if type(port) is not int or not 0 <= port <= 65535:
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
@@ -2437,7 +2484,8 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
     return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
                    desktop_host=desktop_host, steward_interval=steward_interval,
                    adapter_factory=adapter_factory, clipboard_relay_factory=clipboard_relay_factory,
-                   desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener, directory_picker=directory_picker)
+                   desktop_dir=desktop_dir, catalog_http_opener=catalog_http_opener, directory_picker=directory_picker,
+                   tunnel_options=tunnel_options, tray_startup_options=tray_startup_options)
 
 
 def _start_pet_desktop(root):

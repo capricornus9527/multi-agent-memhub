@@ -39,6 +39,8 @@ internal sealed class HubWindow : DpiForm
     };
     private RegisteredWaitHandle listener, legacyListener, abortListener;
     private bool serverStarted, closing, drained, exitRequested;
+    private bool startHidden;
+    private readonly TaskCompletionSource<bool> opening = new TaskCompletionSource<bool>();
 
     [STAThread]
     static int Main(string[] args)
@@ -46,12 +48,16 @@ internal sealed class HubWindow : DpiForm
         Application.EnableVisualStyles();
         string health = null;
         try {
-            string standard = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "MemHub");
-            string root = standard;
+            string root = null, localAppData = null;
             int port = 0;
-            bool pet = true;
+            bool pet = true, trayOnly = false;
             for (int i = 0; i < args.Length; ++i) {
+                if (i == args.Length - 1 && Array.IndexOf(new[] { "--root", "--local-app-data", "--port", "--health" }, args[i]) >= 0)
+                    throw new ArgumentException("启动选项缺少参数。");
                 if (args[i] == "--root" && ++i < args.Length) root = args[i];
+                else if (args[i] == "--local-app-data" && ++i < args.Length)
+                    localAppData = InstallLayout.Plain(args[i].TrimEnd('\\'));
+                else if (args[i] == "--tray") trayOnly = true;
                 else if (args[i] == "--no-pet") pet = false;
                 else if (args[i] == "--port" && ++i < args.Length) port = int.Parse(args[i]);
                 else if (args[i] == "--health" && ++i < args.Length) {
@@ -61,18 +67,31 @@ internal sealed class HubWindow : DpiForm
                 }
                 else throw new ArgumentException("启动选项无效");
             }
-            root = InstallLayout.Plain(root.TrimEnd('\\'));
+            if (localAppData != null) {
+                if (File.Exists(localAppData))
+                    throw new ArgumentException("本机应用数据路径必须为目录。");
+                Environment.SetEnvironmentVariable("LOCALAPPDATA", localAppData);
+            }
+            string standard = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "MemHub");
+            root = InstallLayout.Plain((root ?? standard).TrimEnd('\\'));
             string executable = InstallLayout.Plain(Assembly.GetExecutingAssembly().Location);
             EventWaitHandle wake;
             using (var ready = health == null ? null : EventWaitHandle.OpenExisting(@"Local\MemoBridge-Ready-" + health))
             using (var abort = health == null ? null : EventWaitHandle.OpenExisting(@"Local\MemoBridge-Abort-" + health))
-            using (var instance = AcquireInstance(root, executable, out wake)) {
+            using (var instance = AcquireInstance(root, executable, out wake, !trayOnly)) {
                 if (instance == null) return health == null ? 0 : 1;
-                string argsRoot = String.Equals(root, standard, StringComparison.OrdinalIgnoreCase) ? "" : "--root \"" + root + "\"";
+                string argsRoot = String.Equals(root, standard, StringComparison.OrdinalIgnoreCase)
+                    ? "" : "--root " + InstallLayout.Args(new[] { root });
+                if (localAppData != null)
+                    argsRoot += (argsRoot.Length == 0 ? "" : " ") + "--local-app-data " + InstallLayout.Args(new[] { localAppData });
                 using (wake)
                 using (var window = new HubWindow(root, argsRoot, executable, port, pet, wake, instance)) {
                     window.ready = ready;
                     window.abort = abort;
+                    window.startHidden = trayOnly && health == null;
+                    // 托盘启动不会触发 Shown，先创建句柄再将启动回调交给消息循环。
+                    window.CreateHandle();
+                    window.BeginInvoke((Action)window.Startup);
                     Application.Run(window);
                     return window.ready == null ? 0 : 1;
                 }
@@ -84,7 +103,8 @@ internal sealed class HubWindow : DpiForm
         }
     }
 
-    internal static EventWaitHandle AcquireInstance(string root, string executable, out EventWaitHandle wake)
+    internal static EventWaitHandle AcquireInstance(string root, string executable, out EventWaitHandle wake,
+                                                    bool wakeExisting = true)
     {
         string rootKey, programKey;
         using (var hash = SHA256.Create()) {
@@ -124,7 +144,7 @@ internal sealed class HubWindow : DpiForm
                 using (instance) {
                     EventWaitHandle active;
                     if (EventWaitHandle.TryOpenExisting(programKey, out active)) {
-                        using (active) active.Set();
+                        using (active) { if (wakeExisting) active.Set(); }
                         return null;
                     }
                 }
@@ -181,9 +201,16 @@ internal sealed class HubWindow : DpiForm
     void RestoreWindow()
     {
         if (closing) return;
+        startHidden = false;
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
+        opening.TrySetResult(true);
+    }
+
+    protected override void SetVisibleCore(bool value)
+    {
+        base.SetVisibleCore(value && !startHidden);
     }
 
     private void StartServer()
@@ -267,9 +294,8 @@ internal sealed class HubWindow : DpiForm
         if (!closing && ready != null) ExitWindow();
     }
 
-    protected override async void OnShown(EventArgs e)
+    private async void Startup()
     {
-        base.OnShown(e);
         listener = ThreadPool.RegisterWaitForSingleObject(wake, delegate {
             try { BeginInvoke((Action)RestoreWindow); } catch (InvalidOperationException) { }
         }, null, Timeout.Infinite, false);
@@ -284,7 +310,6 @@ internal sealed class HubWindow : DpiForm
                 abortListener = ThreadPool.RegisterWaitForSingleObject(abort, delegate {
                     try { BeginInvoke((Action)ExitWindow); } catch (InvalidOperationException) { }
                 }, null, Timeout.Infinite, true);
-            CoreWebView2Environment.GetAvailableBrowserVersionString();
             StartServer();
             var errors = server.StandardError.ReadToEndAsync();
             var url = await server.StandardOutput.ReadLineAsync();
@@ -297,6 +322,9 @@ internal sealed class HubWindow : DpiForm
             var start = new Uri(url);
             if (start.Scheme != "http" || start.Host != "127.0.0.1" || start.Port < 1)
                 throw new InvalidDataException("无法确认本机管理台地址");
+            if (startHidden) await opening.Task;
+            if (closing) return;
+            CoreWebView2Environment.GetAvailableBrowserVersionString();
             var env = await CoreWebView2Environment.CreateAsync(null, profile);
             if (closing) return;
             browser = env;
@@ -391,6 +419,7 @@ internal sealed class HubWindow : DpiForm
         }
         if (closing) return;
         closing = true;
+        opening.TrySetResult(false);
         // 关闭标准输入发送 EOF。用户退出时保留消息循环等待服务完成在途保存。
         if (serverStarted) {
             try { server.StandardInput.Close(); }

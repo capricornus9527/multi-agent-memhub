@@ -54,6 +54,34 @@ def delivered(receipt, result):
         receipt["brief_digest"] = result["brief_digest"]
 
 
+def pending_once(hub, audience, session_id, items, *, persist):
+    if session_id is None:
+        return items[:10]
+    key = _digest([audience, line(session_id, "session_id")])
+    if not items:
+        return []
+    # 提案提醒跨 STDIO 短连接持久化，不随简报缓存淘汰。
+    if persist:
+        path = data_path(hub.root, "data", "steward", "pending_sessions", key + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock = file_lock(path.with_suffix(".lock"))
+    else:
+        lock = hub._session_lock
+    with lock:
+        seen = set((read_state(path) or {}).get("seen", [])) if persist else hub._pending_sessions.setdefault(key, set())
+        result = []
+        for item in items:
+            marker = _digest([item.get("source"), item.get("proposal_id") or item.get("vuid")])
+            if marker not in seen:
+                result.append(item)
+                seen.add(marker)
+                if len(result) == 10:
+                    break
+        if persist and result:
+            save_state(path, {"seen": sorted(seen)})
+    return result
+
+
 def render_l0_pointer(hub):
     from .service import _project_names
     state = hub.local_state.project_snapshot()

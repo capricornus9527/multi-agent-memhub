@@ -46,6 +46,7 @@ class PipePeer:
 
     def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT):
         self.case = case
+        self.agent = agent
         self.log = case.root / f"{name}.stderr"
         args = arguments(case.root)
         if agent is not None:
@@ -99,8 +100,8 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
-        self.case.assertEqual(len(tools), len(TOOLS))
-        self.case.assertCountEqual([t["name"] for t in tools], TOOLS)
+        expected = TOOLS | ({"memory_resolve_proposal"} if self.agent in ("codex", "antigravity") else set())
+        self.case.assertCountEqual([t["name"] for t in tools], expected)
         return {t["name"]: t["inputSchema"] for t in tools}
 
     def rejected(self, request_id, name, params, code="INVALID_ARGUMENT"):

@@ -297,6 +297,11 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                 raise HubError("RULE_CONFLICT", "规则已更新")
             text = raw.decode("utf-8-sig")
             zones = prompts.managed_ranges(text)
+            newline = "\r\n" if "\r\n" in text else "\n"
+            body = newline.join(content.splitlines())
+            if body and (zone != "project" or text.endswith("\n")):
+                body += newline
+            initialize_l0 = automatic and host == "dsh" and zone == "l0" and "l0" not in zones
             if zone == "project" and not zones:
                 if expected_sha256 is None:
                     invalid("无托管边界的项目规则写入须提供 expected_sha256")
@@ -305,12 +310,11 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                     invalid("项目规则不能覆盖宿主专属区")
             elif zone in zones:
                 i, j = zones[zone]
+            elif initialize_l0:
+                i = j = 0
+                body = f"<!-- MEMOBRIDGE:L0:START -->{newline}{body}<!-- MEMOBRIDGE:L0:END -->{newline}{newline}"
             else:
                 invalid("请先修复或建立显式托管边界")
-            newline = "\r\n" if "\r\n" in text else "\n"
-            body = newline.join(content.splitlines())
-            if body and (zone != "project" or text.endswith("\n")):
-                body += newline
             after = _encode(raw, text[:i] + body + text[j:])
             scanned.add(path)
             if after != raw:
@@ -318,7 +322,7 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                                 host_id=host, workspace_path=workspace_path)
                 if zone == "l0":
                     old_summary = text[i:j].partition("。活跃项目：")[0] or "全局红线摘要："
-                    new_summary = body.partition("。活跃项目：")[0]
+                    new_summary = content.partition("。活跃项目：")[0]
                     op["redline_changed"] = old_summary != new_summary
                 elif change == "mechanical":
                     op["format_only"] = _canonical(text[i:j]) == _canonical(body)

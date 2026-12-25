@@ -139,6 +139,17 @@ def overlaps(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
+def local_app_data_path(raw, *, sandbox=None):
+    path = Path(raw)
+    if (any(re.search(r'[<>"|?*\x00-\x1f]', part) for part in path.parts[1:])
+            or sandbox is not None and (path == sandbox or not path.is_relative_to(sandbox))):
+        invalid("本机应用数据目录无效或超出测试夹具")
+    path = checked_path(path)
+    if path.exists() and not path.is_dir():
+        invalid("本机应用数据路径必须为目录")
+    return path
+
+
 def protected_storage(paths):
     # 隔离夹具中模拟资料和 data、views 等目录并列。
     if paths.isolated:
@@ -160,6 +171,7 @@ class Runtime:
     install_root: Path
     user_root: Path
     sandbox: Path | None = None
+    local_app_data: Path | None = None
 
     @property
     def isolated(self):
@@ -171,6 +183,8 @@ class Runtime:
 
     @property
     def control_root(self):
+        if self.local_app_data is not None:
+            return self.local_app_data / "MemHub-Control"
         if self.isolated:
             return self.sandbox / "coordination"
         local = os.environ.get("LOCALAPPDATA")
@@ -187,7 +201,10 @@ class Runtime:
         return path
 
     def arguments(self):
-        return ["--root", str(self.user_root), *(["--isolated"] if self.isolated else [])]
+        args = ["--root", str(self.user_root), *(["--isolated"] if self.isolated else [])]
+        if self.local_app_data is not None:
+            args += ["--local-app-data", str(self.local_app_data)]
+        return args
 
     def ceiling(self, path):
         if not self.isolated:
@@ -195,7 +212,7 @@ class Runtime:
         return self.user_root if Path(path).is_relative_to(self.user_root) else self.sandbox
 
 
-def runtime(root=None, *, isolated=False):
+def runtime(root=None, *, isolated=False, local_app_data=None):
     if isinstance(root, Runtime):
         return root
     if PYTHON.parent == ROOT / "runtime":
@@ -212,14 +229,16 @@ def runtime(root=None, *, isolated=False):
         install = sandbox / "program"
         if overlaps(path, install) or path.exists() and not path.is_dir():
             invalid("数据目录不能位于模拟程序内")
-        return Runtime(install, path, sandbox)
+        local = local_app_data_path(local_app_data, sandbox=sandbox) if local_app_data is not None else None
+        return Runtime(install, path, sandbox, local)
     if "MEMHUB_TEST_ROOT" in os.environ:
         invalid("隔离子进程丢失宿主")
+    local = local_app_data_path(local_app_data) if local_app_data is not None else None
     if root is None:
-        local = os.getenv("LOCALAPPDATA")
-        if not local:
+        default = local or os.getenv("LOCALAPPDATA")
+        if not default:
             invalid("缺少本机应用数据目录，请显式指定 --root")
-        root = checked_path(local) / "MemHub"
+        root = checked_path(default) / "MemHub"
     path = checked_path(root)
     if path == ROOT:
         raise HubError("MIGRATION_REQUIRED", "旧安装仅作迁移来源，请先预检迁出并重新生成启动入口")
@@ -229,7 +248,7 @@ def runtime(root=None, *, isolated=False):
         folder = os.getenv(key)
         if folder and overlaps(path, Path(folder).resolve()):
             invalid("不能在同步目录内存放活库")
-    return Runtime(ROOT, path)
+    return Runtime(ROOT, path, local_app_data=local)
 
 
 def generate(root=None, *, platform_ids=None, all_platforms=False) -> dict:

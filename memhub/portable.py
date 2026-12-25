@@ -105,7 +105,7 @@ def _member_parts(name, layouts):
     extra = layout.extra_host_rules_glob
     if not (rel == Path(layout.rules_file)
             or (extra and rel.parent == Path(extra).parent and rel.match(Path(extra).name))
-            or (rel.is_relative_to(layout.skills_dir)
+            or (layout.skills_dir is not None and rel.is_relative_to(layout.skills_dir)
                 and len(rel.relative_to(layout.skills_dir).parts) >= 2)):
         invalid("冷备文件超出宿主白名单")
     return parts
@@ -135,11 +135,12 @@ def _sources(base, layout, skipped):
             if path.match(pattern.name):
                 yield path
     stack = []
-    for path in children(base / layout.skills_dir):
-        if is_reparse_or_link(path):
-            skip(path, "linked_skill_dir")
-        elif path.is_dir():
-            stack.append(path)
+    if layout.skills_dir is not None:
+        for path in children(base / layout.skills_dir):
+            if is_reparse_or_link(path):
+                skip(path, "linked_skill_dir")
+            elif path.is_dir():
+                stack.append(path)
     while stack:
         for path in children(stack.pop()):
             if is_reparse_or_link(path):

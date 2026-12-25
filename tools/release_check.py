@@ -49,7 +49,7 @@ FILES = frozenset({
         coordination db evidence external_agent history history_sources importer inbox installation launcher lineage local_state
         markdown mcp_server migration migration_db migration_files migration_snippets models platforms
         model_catalog patrols platform_sync rules_writer
-        portable prompt_drift prompts receipts retention scope search service steward sync updates version web"""),
+        portable prompt_drift prompts receipts retention scope search service steward sync tunnel_manager updates version web"""),
     *_py("memhub/roundtable", "__init__ adapters clipboard_relay engine participant protocol store web_api win_job"),
     *("memhub/web_assets/" + name for name in ("app.css", "app.js", "icon.ico", "index.html",
         "roundtable.css", "roundtable.js", "rt_avatars.json", "rt_avatars/CREDITS.md")),

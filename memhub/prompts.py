@@ -31,6 +31,7 @@ class HostLayout:
 HOST_LAYOUTS = MappingProxyType({
     "antigravity": HostLayout("antigravity", "AGENTS.md", "rules/*.md", "skills"),
     "codex": HostLayout("codex", "AGENTS.md", None, "skills"),
+    "dsh": HostLayout("dsh", "AGENTS.md", None, None),
     "workbuddy": HostLayout("workbuddy", "rules/global-memobridge.md", None, "skills"),
 })
 HOST_ID_PATTERN = r"[a-z0-9][a-z0-9_-]{0,47}"
@@ -50,8 +51,6 @@ def validate_host_id(host_id):
 
 def resolve_host_layout(host_id, *, layouts=HOST_LAYOUTS):
     validate_host_id(host_id)
-    if host_id == "dsh":
-        return HostLayout(host_id, None, None, None)
     if host_id not in layouts:
         return HostLayout(host_id, "AGENTS.md", None, "skills")
     layout = layouts[host_id]
@@ -469,6 +468,8 @@ class _HostScan:
                     if result:
                         rel = path.relative_to(self.base).as_posix()
                         assets[f"host_rules/{self.host}/{rel}"] = dict(result, status="present", warnings=[])
+        if self.layout.skills_dir is None:
+            return assets
         for path in self.children(self.base / self.layout.skills_dir):
             try:
                 asset_id = normalize_override_asset_id(f"skills/{path.name}")
@@ -579,12 +580,12 @@ class GovernanceBaseline:
             if (config["host_roots"] != expected_roots
                     or config["host_only_overrides"] != expected_overrides):
                 return []
-            hosts = sorted(host for host in config["host_roots"]
-                           if resolve_host_layout(host, layouts=self.layouts).rules_file is not None)
+            layouts = {host: resolve_host_layout(host, layouts=self.layouts) for host in config["host_roots"]}
             data = self.read_readonly()
             assets = data["assets"]
             advanced, new_files, old_files = [], {}, []
             for key, item in updates.items():
+                hosts = _asset_hosts(key, layouts)
                 previous = assets.get(key)
                 if (len(hosts) < 2 or hosts != sorted(item["hosts"]) or item["status"] != "aligned"
                         or item["scope"] != "shared" or key in config["host_only_overrides"]
@@ -687,11 +688,17 @@ def _affected(item):
             and (item["status"] not in ("aligned", "linked") or bool(item["warnings"])))
 
 
+def _asset_hosts(key, layouts):
+    return sorted(host for host, layout in layouts.items() if layout.rules_file is not None
+                  and (not key.startswith("skills/") or layout.skills_dir is not None))
+
+
 def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
                      char_warn_threshold=GLOBAL_RULES_CHAR_WARN_THRESHOLD, _aux_paths=None):
     config = get_prompt_roots(root, layouts=layouts)
     roots = config["host_roots"]
-    hosts = sorted(host for host in roots if resolve_host_layout(host, layouts=layouts).rules_file is not None)
+    host_layouts = {host: resolve_host_layout(host, layouts=layouts) for host in roots}
+    hosts = _asset_hosts("global_rules", host_layouts)
     assets, excluded, unavailable = {}, [], []
     report = dict(**config, assets=assets, excluded=excluded, unavailable_hosts=unavailable, drift_fp=None)
     if not hosts:
@@ -702,7 +709,7 @@ def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
     for host in hosts:
         try:
             directory = resolve_host_root_dir(roots[host], hub_root=root)
-            scan = _HostScan(directory, resolve_host_layout(host, layouts=layouts), excluded, cache)
+            scan = _HostScan(directory, host_layouts[host], excluded, cache)
             inventory[host] = scan.scan(char_warn_threshold, _aux_paths)
         except (OSError, HubError):
             unavailable.append(host)
@@ -711,17 +718,20 @@ def evaluate_prompts(root, *, layouts=HOST_LAYOUTS, cache=None,
     keys = set(baseline).union(*inventory.values())
     fingerprint = []
     for key in sorted(keys):
+        eligible = _asset_hosts(key, host_layouts)
+        if not eligible:
+            continue
         present = {h: items[key] for h, items in inventory.items() if key in items}
         previous = baseline.get(key)
         shared = (previous is not None or len(present) >= 2) and key not in config["host_only_overrides"]
         entries = {h: present.get(h, dict(status="host_unavailable" if h in unavailable else "missing"))
-                   for h in hosts}
+                   for h in eligible}
         warnings = sorted({w for entry in present.values() for w in entry["warnings"]})
         verdict = _classify(entries, previous, shared, store)
         item = dict(asset_id=key, scope="shared" if shared else "host_only", hosts=entries,
                     baseline=previous, warnings=warnings, **verdict)
         assets[key] = item
-        if len(hosts) >= 2 and _affected(item):
+        if len(eligible) >= 2 and _affected(item):
             fingerprint.append((key, item["status"], tuple(warnings)))
     if fingerprint:
         report["drift_fp"] = _sha(compact(fingerprint))[:16]

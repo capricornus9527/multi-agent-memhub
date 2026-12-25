@@ -1,5 +1,13 @@
 # 从 MemHub 到忆桥
 
+## v1.3.1 · 2026-12-25
+
+- **免打扰分级自动入库与聊天顺口提醒**：外部助手默认启用 `auto_low_risk`（常规新增、非核心修订与普通撤回归档自动落库并记入「近期整理」支持一键撤回；仅核心/红线/`pinned`、近似重复与版本/槽位冲突进待确认，普通冲突重提后自动消卡且保护核心占槽卡不误消）；聊天首轮按 `session_id` 去重提醒高风险冲突，本地可信宿主（`antigravity` / `codex`）新增强制 `proposal_rev` 校验的 `memory_resolve_proposal` 口头代办裁决。
+- **网页 ChatGPT 官方隧道全自动托管**：新增 `memhub/tunnel_manager.py`，支持从官方 `openai/tunnel-client` Releases 一键下载并强制核验 `SHA256SUMS.txt` 与防路径穿越解压、Windows DPAPI 本机加密存凭据（排除在云盘快照与换机备份外，支持兼容迁移旧版凭据）、仅向官方校验版或用户确认并核验摘要的本机客户端注入密钥，并随「外部助手 → 网页 ChatGPT」开关与忆桥后台通过 Windows Job Object 无黑框自动启停与指数退避保活，区分展示 `doctor` 预检与控制面实际连通状态。
+- **开机静默启动到托盘与自定义 `LOCALAPPDATA` 兼容**：`desktop/Window.cs` 与 `Updater.cs` 同步支持 `--tray` 静默托盘启动与 `--local-app-data` 透传，「工具与设置」提供当前用户开机静默进托盘开关；`cli.py` 与 `tools/mb_agent_bridge.py` 补齐 `--local-app-data` 透传，安装版 Dot 一键包装器从 `active.json` 动态解析活动版本，跨版本升级不失效。
+- **DSH `AGENTS.md` 自动简报同步恢复**：将 DSH 宿主布局适配为 `HostLayout("dsh", "AGENTS.md", None, None)`，兼容无 `skills/` 目录且首次接管保留原文、BOM 与 CRLF，恢复 DSH 在「简报同步」中的勾选与后台自动写入。
+- **兼容性**：主库保持 Schema v5，支持从 `v1.1.0` / `v1.2.x` / `v1.3.0` 应用内原地一键升级与无损回退。
+
 ## v1.3.0 · 2026-12-25
 
 - **受限外部记忆 MCP（`--propose-only`）与独立审批盒**：新增 `memhub/external_agent.py` 与 `mcp --propose-only` 模式，严格只暴露 5 个受限工具（`memory_meta` / `memory_brief` / `memory_recall` / `memory_timeline` / `memory_propose`），跳过主库初始化、后台同步与热度写入；仅投影 `visibility='shareable'` 与显式授权作用域并统一脱敏（补齐含空格目录路径与空白分隔命令行凭据脱敏）；外部提案落盘至独立 `external_proposals.json`（与 `steward.json` 物理隔离），具备幂等账本、并发冲突检测、人工一键采纳/忽略、手动 L3 精核及带 `_unverified`/`_retractions` 保护的崩溃恢复与安全撤回。

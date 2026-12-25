@@ -23,7 +23,8 @@ READ_TOOLS = {"memory_meta", "memory_brief", "memory_recall", "memory_timeline"}
 
 class ExternalAgentTests(HubCase):
     def enable(self, scopes=(PROJECT,), **patches):
-        return external.save_agent(self.hub, AGENT, dict(enabled=True, allowed_scopes=list(scopes), **patches))
+        config = dict(enabled=True, allowed_scopes=list(scopes), approval_mode="manual_all")
+        return external.save_agent(self.hub, AGENT, config | patches)
 
     def code(self, code, function, *args, **kwargs):
         with self.assertRaises(HubError) as ctx:
@@ -178,13 +179,13 @@ class ExternalAgentTests(HubCase):
         self.assertEqual(external.submit_proposal(self.hub, AGENT, **dict(reversed(list(args.items())))), queued)
         self.code("ID_REUSE", self.submit, "初次", body="不同载荷")
         ignored = self.submit("忽略", slot="另一个槽位")
-        terminal = external.ignore_proposal(self.hub, ignored["proposal_id"])
+        terminal = external.ignore_proposal(self.hub, ignored["proposal_id"], proposal_rev=1)
         self.assertEqual(self.submit("忽略", slot="另一个槽位"), terminal)
         self.assertEqual(self.snapshot(), before)
         card, = external.list_proposals(self.hub)
         self.assertEqual(set(card), {"id", "type", "time", "scope", "operation", "title", "source", "request_id",
                                      "payload", "payload_digest", "target", "checks", "state", "conflict_reason",
-                                     "proposal_rev", "reviewed", "review_note"})
+                                     "proposal_rev", "reviewed", "review_note", "review_codes", "credentials_redacted"})
         self.assertEqual(card["type"], "external_proposal_v1")
         canonical = json.dumps(card["payload"], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         self.assertEqual(queued["payload_digest"], sha256(canonical.encode("utf-8")).hexdigest())
@@ -215,7 +216,8 @@ class ExternalAgentTests(HubCase):
         private = self.version("私有", visibility="private")
         for target in (other, private, dict(mid="0" * 32, vuid=row["vuid"])):
             self.code("FORBIDDEN", self.propose_change, "不可见", target, title="改")
-        self.code("STALE_VERSION", self.propose_change, "旧版", dict(row, vuid=other["vuid"]), title="改")
+        stale = self.propose_change("旧版", dict(row, vuid=other["vuid"]), title="改")
+        self.assertEqual((stale["status"], stale["code"]), ("queued", "VERSION_CONFLICT"))
         one = self.propose_change("竞争一", row, title="第一份修订", tags=["改"])
         two = self.propose_change("竞争二", row, title="第二份修订")
         barrier = Barrier(2)
@@ -332,15 +334,15 @@ class ExternalAgentTests(HubCase):
 
         with patch.object(external, "save_state", side_effect=OSError("合成状态文件保存中断")):
             with self.assertRaises(OSError):
-                external.accept_proposal(self.hub, key)
+                external.accept_proposal(self.hub, key, proposal_rev=1)
         set_unverified("accept", 1)
-        self.code("RECEIPT_UNVERIFIED", external.accept_proposal, self.hub, key)
-        self.code("RECEIPT_UNVERIFIED", external.ignore_proposal, self.hub, key)
+        self.code("RECEIPT_UNVERIFIED", external.accept_proposal, self.hub, key, proposal_rev=1)
+        self.code("RECEIPT_UNVERIFIED", external.ignore_proposal, self.hub, key, proposal_rev=1)
         self.assertEqual([key], [item["id"] for item in external.list_proposals(self.hub)])
         self.assertEqual([], external.list_recent(self.hub))
 
         set_unverified("accept", 0)
-        self.assertEqual("accepted", external.accept_proposal(self.hub, key)["status"])
+        self.assertEqual("accepted", external.accept_proposal(self.hub, key, proposal_rev=1)["status"])
         with patch.object(external, "save_state", side_effect=OSError("合成状态文件保存中断")):
             with self.assertRaises(OSError):
                 external.undo_proposal(self.hub, key)
@@ -360,17 +362,18 @@ class ExternalAgentTests(HubCase):
 
         for action, operation, expected in (("accept", external.accept_proposal, 2),
                                              ("undo", external.undo_proposal, 4)):
+            args = {"proposal_rev": 1} if action == "accept" else {}
             with self.subTest(action=action):
                 with patch.object(self.hub, "_publish_retractions", side_effect=OSError("合成副库断点")):
                     with self.assertRaises(OSError):
-                        operation(self.hub, key)
+                        operation(self.hub, key, **args)
                 prior = expected - 2
                 self.assertEqual(prior, tombstones())
                 with patch.object(external, "save_state", side_effect=OSError("合成状态文件保存中断")):
                     with self.assertRaises(OSError):
-                        operation(self.hub, key)
+                        operation(self.hub, key, **args)
                 self.assertEqual(expected, tombstones())
-                result = operation(self.hub, key)
+                result = operation(self.hub, key, **args)
                 self.assertEqual(expected, tombstones())
                 self.assertEqual("accepted" if action == "accept" else True,
                                  result.get("status") if action == "accept" else result["undone"])

@@ -33,12 +33,16 @@ def parser(json_errors=False):
     cli = Parser(description="本地共享记忆中枢")
     cli.add_argument("--root", type=Path, help="用户数据绝对目录，默认使用本机应用数据目录下的 MemHub")
     cli.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
+    cli.add_argument("--local-app-data", metavar="PATH", help="指定本机应用数据绝对目录")
     cli.add_argument("--json", action="store_true")
     commands = cli.add_subparsers(dest="command", required=True)
 
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if name in ("mcp", "web"):
+            p.add_argument("--local-app-data", metavar="PATH", default=argparse.SUPPRESS,
+                           help="指定本机应用数据绝对目录")
         if name in ("meta", "record", "supersede", "handoff", "recall", "timeline", "sync",
                     "brief", "search", "note"):
             p.add_argument("--workspace-path", help="用于解析作用域的工作区绝对目录")
@@ -85,7 +89,7 @@ def parser(json_errors=False):
     p.add_argument("--agent", default="user", help="默认操作者")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
-    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交人工审批提案")
+    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交分级审批提案")
     mode.add_argument("--work", action="store_true", help="仅开放受邀 Work 个人席位的领取和回复")
     p = command("work", "本机管理 Work 个人席位的逐会邀请")
     p.add_argument("operation", choices=("invite", "revoke"))
@@ -379,11 +383,11 @@ def doctor(hub):
                 pragmas=pragmas, readonly_fts_rows=idx)
 
 
-def dispatch(command, root, *, isolated=False, **params):
+def dispatch(command, root, *, isolated=False, local_app_data=None, **params):
     from .coordination import access, control
     from .installation import check_start, preflight, upgrade_installed
 
-    paths = runtime(root, isolated=isolated)
+    paths = runtime(root, isolated=isolated, local_app_data=local_app_data)
     if command == "preflight":
         root = paths.user_root
         parent = next(p for p in (root, *root.parents) if p.exists())

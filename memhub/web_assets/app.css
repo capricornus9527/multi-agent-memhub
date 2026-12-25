@@ -299,6 +299,12 @@ svg {
 .stack { display: flex; flex-direction: column; gap: 16px; }
 #stewardControls, #externalAgents fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 #externalAgents label { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+#externalAgents .tunnel-controls { border-top: 1px solid var(--border); padding-top: 8px; }
+.tunnel-controls legend { font-weight: 600; padding-right: 6px; }
+.tunnel-account, .external-review-reason { font-weight: 600; }
+.tunnel-account { background: var(--warn-soft); border-radius: var(--radius-sm); padding: 6px 8px; }
+.external-local-path { overflow-wrap: anywhere; }
+#externalAgents input, #externalAgents select { min-width: 0; max-width: 100%; }
 .steward-error {
   position: sticky; top: 0; z-index: 2; background: var(--card);
   border: 1px solid var(--danger); color: var(--danger); padding: 12px 16px; border-radius: 8px;

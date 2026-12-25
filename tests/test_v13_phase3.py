@@ -116,8 +116,9 @@ class ExternalWebTests(WebCase):
                     if action == "accept":
                         params["proposal_rev"] = 1
                     self.assertEqual("INVALID_ARGUMENT", self.review(action, status=400, **params)["code"])
-        for revision in ({}, {"proposal_rev": None}, {"proposal_rev": True}, {"proposal_rev": 0}):
-            self.assertEqual("INVALID_ARGUMENT", self.review("accept", proposal_id="a" * 32, status=400, **revision)["code"])
+        for action in ("accept", "ignore"):
+            for revision in ({}, {"proposal_rev": None}, {"proposal_rev": True}, {"proposal_rev": 0}):
+                self.assertEqual("INVALID_ARGUMENT", self.review(action, proposal_id="a" * 32, status=400, **revision)["code"])
 
     def test_read_only_service_refuses_external_posts(self):
         self.hub = Service(self.root, initialize=False)
@@ -128,7 +129,10 @@ class ExternalWebTests(WebCase):
 
     def test_external_review_routes_revision_conflict_and_protected_undo(self):
         self.start()
-        self.platform("configure", enabled=True, allowed_scopes=["global"])
+        self.assertEqual(self.platform("configure", enabled=True, allowed_scopes=["global"])["agent"]["approval_mode"],
+                         "auto_low_risk")
+        self.platform("configure", status=400, approval_mode="automatic")
+        self.assertEqual(self.platform("configure", approval_mode="manual_all")["agent"]["approval_mode"], "manual_all")
         row = self.hub.record("global", "fact", "原始标题", "原始正文", sync=False)
 
         def propose(request, target, operation="revise", **fields):
@@ -160,13 +164,14 @@ class ExternalWebTests(WebCase):
         self.assertEqual(("需核对来源", 2), (reviewed["review_note"], reviewed["proposal_rev"]))
         self.assertEqual("原始正文", self.current(row["mid"])["body"])
         self.assertEqual("VERSION_CONFLICT", self.review("accept", proposal_id=proposal, proposal_rev=1, status=409)["code"])
+        self.assertEqual("VERSION_CONFLICT", self.review("ignore", proposal_id=proposal, proposal_rev=1, status=409)["code"])
         applied = self.review("accept", proposal_id=proposal, proposal_rev=2)
         self.assertEqual("accepted", applied["status"])
         data = self.api(STEWARD)
         self.assertEqual((competitor, "conflict"), (data["external_proposals"][0]["id"], data["external_proposals"][0]["state"]))
         self.assertEqual(proposal, data["external_recent"][0]["id"])
         self.assertEqual("VERSION_CONFLICT", self.review("accept", proposal_id=competitor, proposal_rev=2, status=409)["code"])
-        self.assertEqual("ignored", self.review("ignore", proposal_id=competitor)["status"])
+        self.assertEqual("ignored", self.review("ignore", proposal_id=competitor, proposal_rev=2)["status"])
 
         withdrawn = propose("withdraw", self.current(row["mid"]), "withdraw")
         self.assertEqual("accepted", self.review("accept", proposal_id=withdrawn, proposal_rev=1)["status"])
@@ -302,7 +307,7 @@ class ExternalUITests(TestCase):
         self.assertEqual([
             [STEWARD, dict(action="external_accept", confirm=True, proposal_id="ext", proposal_rev=4)],
             [STEWARD, dict(action="external_refine", confirm=True, proposal_id="ext")],
-            [STEWARD, dict(action="external_ignore", confirm=True, proposal_id="ext")],
+            [STEWARD, dict(action="external_ignore", confirm=True, proposal_id="ext", proposal_rev=4)],
             [STEWARD, dict(action="external_undo", confirm=True, entry_id="recent")],
         ], result["posts"])
 

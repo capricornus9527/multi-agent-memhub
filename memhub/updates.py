@@ -640,7 +640,7 @@ class _DownloadHTTPS(request.HTTPSHandler):
         return self.do_open(self.connection, req, context=self._context)
 
 
-def _open_asset(http, url, headers, loopback, watch):
+def _open_asset(http, url, headers, loopback, watch, download_prefix=_DOWNLOAD):
     # 每次重试从发布页地址出发，重新取得可能已过期的 CDN 重定向地址。
     for _ in range(5):
         try:
@@ -651,7 +651,7 @@ def _open_asset(http, url, headers, loopback, watch):
             allowed = parsed.scheme == "http" and parsed.netloc == loopback
         else:
             allowed = (parsed.scheme == "https" and (parsed.netloc in _ASSET_HOSTS or
-                       parsed.netloc == "github.com" and url.startswith(_DOWNLOAD)))
+                       parsed.netloc == "github.com" and url.startswith(download_prefix)))
         if not allowed or "\\" in url or parsed.fragment:
             raise _TransferError("UPDATE_HTTP", "更新下载重定向到不允许的地址。")
         try:
@@ -701,17 +701,17 @@ def _download_span(response, offset, etag, total):
     raise _TransferError("UPDATE_HTTP", "续传响应的 ETag、Content-Range 或 Content-Length 不一致。")
 
 
-def _download(url, destination, receipt, expected, loopback, progress):
+def _download(url, destination, receipt, expected, loopback, progress, *, download_prefix=_DOWNLOAD):
     started = monotonic()
     with _DownloadDeadline(started + _DOWNLOAD_LIMIT) as watch:
         handlers = [_NoRedirect(), _DownloadHTTP(watch), _DownloadHTTPS(watch)]
         if loopback:
             handlers.append(request.ProxyHandler({}))
         http = request.build_opener(*handlers)
-        _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started)
+        _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started, download_prefix)
 
 
-def _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started):
+def _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started, download_prefix=_DOWNLOAD):
     deadline = watch.deadline
     downloaded = transferred = 0
     speed = 0.0
@@ -750,7 +750,7 @@ def _transfer(http, url, destination, receipt, expected, loopback, progress, wat
                 headers["If-Range"] = etag
         try:
             if not downloaded or downloaded != total:
-                with _open_asset(http, url, headers, loopback, watch) as response:
+                with _open_asset(http, url, headers, loopback, watch, download_prefix) as response:
                     watch.remaining()
                     try:
                         end, whole, validator = _download_span(response, downloaded, etag, total)

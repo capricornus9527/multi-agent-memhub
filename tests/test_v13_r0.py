@@ -1,7 +1,6 @@
 """V1.3 R0 四项确定性修复与调优回归测试。"""
 import os
 from pathlib import Path
-import threading
 import unittest
 from unittest.mock import patch
 
@@ -119,28 +118,22 @@ class R0StewardAndPlatformsTests(HubCase):
             self.assertIn("超时", result["cli"]["reason"])
             self.assertNotIn("secret", result["cli"]["reason"])
 
-    def test_dsh_excluded_from_live_brief_sync_and_legacy_config_safe(self):
+    def test_dsh_supports_live_brief_sync_and_legacy_config(self):
         groups = steward.groups(self.hub)
-        self.assertNotIn("dsh", groups["builtin"]["live_brief_sync"]["supported_hosts"])
+        self.assertIn("dsh", groups["builtin"]["live_brief_sync"]["supported_hosts"])
         self.assertIn("codex", groups["builtin"]["live_brief_sync"]["supported_hosts"])
 
         dsh_dir = self.root.parent / "dsh-root"
         dsh_dir.mkdir()
         prompts.set_host_root(self.hub.runtime, "dsh", str(dsh_dir))
         snapshot = steward.groups(self.hub)["builtin"]["live_brief_sync"]["host_roots_snapshot"]
-        with self.assertRaises(HubError) as err:
-            steward.configure_groups(self.hub, builtin={"live_brief_sync": {
-                "enabled": True, "hosts": ["dsh"], "tier": "standard", "host_roots_snapshot": snapshot}})
-        self.assertEqual(err.exception.code, "INVALID_ARGUMENT")
-        self.assertIn("dsh", err.exception.message)
+        steward.configure_groups(self.hub, builtin={"live_brief_sync": {
+            "enabled": True, "hosts": ["dsh"], "tier": "standard", "host_roots_snapshot": snapshot}})
 
-        # 兼容旧配置中残留的 dsh，读回自动过滤且后台 tick 不报错
         path = steward._group_path(self.hub)
         path.parent.mkdir(parents=True, exist_ok=True)
         save_state(path, {"builtin": {"live_brief_sync": {"enabled": True, "hosts": ["dsh"], "tier": "standard"}}})
-        self.assertEqual(steward.builtin_config(self.hub)["live_brief_sync"]["hosts"], [])
-        report = self.hub.steward_tick(cancel_event=threading.Event())
-        self.assertEqual(report["live_brief_sync"], {})
+        self.assertEqual(steward.builtin_config(self.hub)["live_brief_sync"]["hosts"], ["dsh"])
 
     def test_codex_quota_retries_once_with_8s_timeout(self):
         attempts = []

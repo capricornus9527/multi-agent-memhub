@@ -401,6 +401,18 @@ def _in_scope(card, rows):
     return card["mid"] in rows and (choice["action"] != "merge" or choice["target"] in rows)
 
 
+def pending_attention(hub, scopes):
+    state = _load(data_path(hub.root, "data", "steward.json")) or {}
+    cards = state.get("patrol", {}).get("proposals", ())
+    if not state.get("enabled") or not cards:
+        return []
+    rows = _rows(hub, state)
+    archived = hub.local_state.project_snapshot()["archived_scopes"]
+    return [dict(source="steward", proposal_id=card["id"], reason="本地记忆变更待确认")
+            for card in cards if not card.get("out_of_scope") and _in_scope(card, rows)
+            and rows[card["mid"]]["scope"] in scopes - archived and not rows[card["mid"]]["archived_at"]]
+
+
 def _plain(row):
     return (row["kind"] == "fact" and row["constraint_level"] == "none" and not row["pinned"]
             and row["state"] == "active" and not row["slot"])

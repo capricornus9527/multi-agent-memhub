@@ -179,11 +179,14 @@ using System.Threading;
 class Fixture {
     static int Main(string[] args) {
         if (args.Length == 1 && args[0] == "--hold") { Console.ReadLine(); return 0; }
-        if (args.Length == 0 || args[0] != "--health") return 0;
+        int health = Array.IndexOf(args, "--health");
+        if (health < 0) return 0;
         if (AppDomain.CurrentDomain.BaseDirectory.Contains(@"versions\v1.2.0\")) return 3;
         string snapshot = Environment.GetEnvironmentVariable("TEST_HEALTH_POINTER");
         if (snapshot != null) System.IO.File.Copy("active.json", snapshot);
-        using (var ready = EventWaitHandle.OpenExisting(@"Local\MemoBridge-Ready-" + args[1])) {
+        string received = Environment.GetEnvironmentVariable("TEST_HEALTH_ARGS");
+        if (received != null) System.IO.File.WriteAllLines(received, args);
+        using (var ready = EventWaitHandle.OpenExisting(@"Local\MemoBridge-Ready-" + args[health + 1])) {
             ready.Set();
             Thread.Sleep(800);
         }
@@ -262,6 +265,27 @@ class Fixture {
         self.assertEqual(pending["previous"], "v1.0.0")
         self.assertEqual(json.loads(self.active.read_bytes()), dict(active=stage.name, previous="v1.0.0"))
         self.assertFalse(stage.exists())
+
+    def test_restart_forwards_custom_local_app_data_and_tray(self):
+        from tools.build_desktop import compile_exe
+
+        self.home.mkdir()
+        compile_exe(self.home, "MemoBridgeUpdater.exe", "Updater.cs")
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window)
+        self.active.write_text('{"active":"v1.0.0","previous":null}')
+        stage = self.home / "staging" / ("d" * 32) / "versions" / "v1.1.0"
+        digest = sample(stage, stage.name, self.window)
+        received = self.base / "received.txt"
+        self.env["TEST_HEALTH_ARGS"] = str(received)
+        args = ["--root", str(self.base / "资料 根"), "--local-app-data", str(self.base / "自定义 应用数据"),
+                "--tray", "--no-pet"]
+        self.execute(self.home / "MemoBridgeUpdater.exe", "--quiet", "--stage", stage,
+                     "--version", stage.name, "--digest", digest, *args)
+        launched = received.read_text("utf-8").splitlines()
+        self.assertEqual(launched[:-2], args)
+        self.assertEqual(launched[-2], "--health")
+        self.assertRegex(launched[-1], r"^[0-9a-f]{32}$")
+        self.assertEqual(json.loads(self.active.read_bytes()), dict(active=stage.name, previous="v1.0.0"))
 
     def test_interrupted_health_check_rolls_back_only_after_update_lock_released(self):
         with zipfile.ZipFile(self.package) as z:

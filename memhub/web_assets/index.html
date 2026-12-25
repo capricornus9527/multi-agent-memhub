@@ -576,6 +576,10 @@
             <option value="exit">退出管理台并停止后台运行</option>
           </select>
         </article>
+        <article class="plate stack-sm">
+          <label class="row gap-xs"><input type="checkbox" id="trayStartup" disabled> 开机静默启动到托盘</label>
+          <p id="trayStartupStatus" class="hint" role="status">正在读取当前用户的启动项…</p>
+        </article>
         <div class="seg-group" id="settingsTabs" role="tablist" aria-label="设置分类">
           <button data-stab="cloud" aria-pressed="true">☁️ 云盘同步与备份</button>
           <button data-stab="advanced" aria-pressed="false">📄 高级维护与合并</button>

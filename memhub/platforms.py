@@ -41,7 +41,7 @@ PLATFORM_CAPABILITIES = MappingProxyType({
     "workbuddy": dict(format="json", files=("mcp.json",),
                       rules=("rules/global-memobridge.md", "rules/*.md"), skills="skills"),
     "dsh": dict(format="yaml_patch", files=("profiles/desktop/cordis.patch.yml",),
-                rules=(), skills=None),
+                rules=("AGENTS.md",), skills=None),
 })
 # 仅用于还原旧版差量，不参与新建平台的默认值或内置列表。
 _RETIRED_DEFAULTS = {

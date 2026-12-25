@@ -190,6 +190,7 @@ class Service:
         self._device_id = None
         self._writable = initialize
         self._sessions = OrderedDict()
+        self._pending_sessions = {}
         self._session_lock = threading.Lock()
         self._steward_lock = threading.Lock()
         self.platform_probes = {}
@@ -1308,6 +1309,21 @@ class Service:
                 options["tier"] = live["tier"]
         return build_brief(self, scope, **options)
 
+    def _pending_changes(self, scope):
+        from . import external_agent, patrols, rules_writer, steward
+
+        scopes = {"global", scope}
+        result = external_agent.pending_attention(self, scopes)
+        result.extend(steward.pending_attention(self, scopes))
+        result.extend(dict(source="patrol", proposal_id=item["entry_id"], reason="本地巡查提醒待确认")
+                      for item in patrols.manage(self, "list")["proposals"]
+                      if item.get("entry_id") and item.get("scope") in scopes | {None})
+        bindings = self.local_state.project_snapshot()["path_to_scope"]
+        result.extend(dict(source="rules", proposal_id=item["op_id"], reason="规则变更待确认")
+                      for item in rules_writer.proposals(self)
+                      if not item["workspace_path"] or bindings.get(project_path_key(item["workspace_path"])) == scope)
+        return result
+
     def meta(self, *, scope=None, workspace_path=None, detail="full", _agent=None,
              mode="normal", tier="compact", session_id=None, query="", actor_instance=None):
         if detail not in ("compact", "full"):
@@ -1315,17 +1331,24 @@ class Service:
         state = self.local_state.project_snapshot()
         clock = now()
         if detail == "compact":
+            from .briefing import pending_once
+
             with self.db.read_strict() as conn:
                 overview = self._compact_meta(conn, state, scope, workspace_path,
                                               _agent if mode != "independent" else None, clock)
-            if not self._writable and mode == "normal" and session_id is None:
-                return overview
-            brief = self.brief(scope, workspace_path=workspace_path, mode=mode, tier=tier,
-                               session_id=session_id, query=query, actor_instance=actor_instance, _agent=_agent)
-            versions = {item["vuid"] for item in brief["items"]}
-            for field in ("active_handoffs", "constraints", "pending_changes"):
-                overview[field] = [r for r in overview[field] if r["vuid"] in versions]
-            return dict(overview, brief=brief)
+            if self._writable or mode != "normal" or session_id is not None:
+                brief = self.brief(scope, workspace_path=workspace_path, mode=mode, tier=tier,
+                                   session_id=session_id, query=query, actor_instance=actor_instance, _agent=_agent)
+                versions = {item["vuid"] for item in brief["items"]}
+                for field in ("active_handoffs", "constraints", "pending_changes"):
+                    overview[field] = [r for r in overview[field] if r["vuid"] in versions]
+                overview["brief"] = brief
+            pending = overview["pending_changes"]
+            if mode != "independent":
+                pending = self._pending_changes(overview["resolved_scope"]) + pending
+            overview["pending_changes"] = pending_once(self, f"local-meta/{_agent or 'local'}", session_id, pending,
+                                                       persist=self._writable)
+            return overview
         with self.db.read_strict() as conn:
             if mode != "normal" or session_id is not None or query:
                 invalid("唤醒参数须配合 detail=compact")

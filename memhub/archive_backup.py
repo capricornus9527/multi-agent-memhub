@@ -411,7 +411,8 @@ def _objects(hub, skipped):
                     continue
                 yield "conversation", "", raw
     for name, path in _file_sources(hub, state):
-        if (path.name.lower() in {"auth.json", "credentials.json", "cookies", "login data", "local_state.json"}
+        if (path.name.lower() in {"auth.json", "credentials.json", "cookies", "login data", "local_state.json",
+                                  "web_chatgpt_tunnel_cred.dpapi.json"}
                 or path.name.lower().startswith(".env") or path.suffix.lower() in
                 {".key", ".pem", ".pfx", ".p12", ".dpapi", ".sqlite3", ".db", ".pyc"}):
             skipped.append("sensitive_file")

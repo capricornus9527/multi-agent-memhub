@@ -309,7 +309,7 @@ class PlatformDiscoveryTests(HubCase):
             with patch("memhub.platforms.test_host", return_value=home):
                 self.assertTrue(registry._isolated(type("Runtime", (), {"isolated": False})()))
 
-    def test_dsh_has_one_yaml_read_path_and_no_generic_rules(self):
+    def test_dsh_yaml_read_path_and_markdown_layout(self):
         from memhub import platforms as registry, rules_writer
         from memhub.models import HubError
 
@@ -321,12 +321,13 @@ class PlatformDiscoveryTests(HubCase):
         rules.write_text("# DSH 私有文件\n", encoding="utf-8")
         prompts.set_host_root(self.root, "dsh", root)
         status = self.hub.platform_overview()
-        self.assertFalse(status["platforms"]["dsh"]["rules_writable"])
+        self.assertTrue(status["platforms"]["dsh"]["rules_writable"])
         self.assertEqual(status["matrix"]["rows"][0]["states"]["dsh"], "enabled")
         self.assertEqual(next(h for h in registry.host_health(self.hub)["hosts"] if h["id"] == "dsh")["status"],
                          "configured")
-        self.assertIsNone(prompts.resolve_host_layout("dsh").rules_file)
-        with self.assertRaisesRegex(HubError, "不支持通用规则写入"):
+        self.assertEqual(prompts.resolve_host_layout("dsh").rules_file, "AGENTS.md")
+        self.assertIsNone(prompts.resolve_host_layout("dsh").skills_dir)
+        with self.assertRaisesRegex(HubError, "托管边界"):
             rules_writer.propose_or_apply(self.hub, host_id="dsh", change="explicit",
                                          content="自定义写入", reason="测试")
         self.assertEqual(rules.read_text(encoding="utf-8"), "# DSH 私有文件\n")
@@ -336,8 +337,11 @@ class PlatformDiscoveryTests(HubCase):
             (directory / "AGENTS.md").write_text("# 共享规则\n\n- 保留现有改动\n", encoding="utf-8")
             prompts.set_host_root(self.root, host, directory)
         report = prompts.check_prompts(self.root, export=False)
+        self.assertEqual(report["assets"]["global_rules"]["status"], "conflict")
+        rules.write_text("# 共享规则\n\n- 保留现有改动\n", encoding="utf-8")
+        report = prompts.check_prompts(self.root, export=False)
         self.assertEqual(report["advanced"], ["global_rules"])
-        self.assertEqual(set(report["assets"]["global_rules"]["hosts"]), {"codex", "antigravity"})
+        self.assertEqual(set(report["assets"]["global_rules"]["hosts"]), {"codex", "antigravity", "dsh"})
 
 
 class PlatformSyncTests(HubCase):

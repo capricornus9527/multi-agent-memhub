@@ -769,8 +769,10 @@ class PlatformOverviewTests(WebCase):
             if host == "dsh":
                 (target / "AGENTS.md").write_text("本项目路径只供 DSH 使用\n", encoding="utf-8")
                 diff = self.api("/api/config-diff")
-                self.assertEqual(diff["portable"]["file_count"], 0)
-                self.assertEqual(diff["assets"], [])
+                self.assertEqual(diff["portable"]["file_count"], 1)
+                asset, = diff["assets"]
+                self.assertEqual(asset["asset_id"], "global_rules")
+                self.assertIn("sha256", asset["hosts"]["dsh"])
                 self.assertEqual(self.api("/api/config-diff/slim")["unavailable"], [])
             self.api(path, args | dict(action="remove", expected_path=str(target)))
         self.assertFalse(self.hub.archive.grants())

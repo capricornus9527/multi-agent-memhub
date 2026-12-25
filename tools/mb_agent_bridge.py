@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import subprocess
 import sys
 from threading import Thread
@@ -180,10 +181,10 @@ def _exchange(child, tool, arguments):
     return payload, not result.get("isError", False)
 
 
-def _call(command, tool, arguments, timeout):
+def _call(command, tool, arguments, timeout, *, env=None):
     with (_WindowsJob() if os.name == "nt" else nullcontext()) as job:
         spawn = job.spawn if job else subprocess.Popen
-        child = spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = spawn(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         replies = Queue()
 
         def worker():
@@ -227,6 +228,7 @@ def _parser():
     server.add_argument("--mcp-exe", metavar="PATH", help="安装版 MemoBridgeMcp.exe 路径，默认从 PATH 查找")
     server.add_argument("--python-entry", metavar="PATH", help="使用当前 Python 运行指定的 hub.py")
     parser.add_argument("--root", metavar="PATH", help="忆桥用户数据目录")
+    parser.add_argument("--local-app-data", metavar="PATH", help="传给 MCP 的本机应用数据绝对目录")
     parser.add_argument("--timeout", type=float, default=15, help="单次连接总超时秒数")
     commands = parser.add_subparsers(dest="operation", required=True)
     commands.add_parser("list-tools")
@@ -241,6 +243,8 @@ def _parser():
         command = commands.add_parser(name)
         scope = command.add_mutually_exclusive_group()
         scope.add_argument("--scope")
+        if name in ("meta", "brief"):
+            command.add_argument("--session-id")
         if name == "timeline":
             scope.add_argument("--mid")
         if name in ("brief", "recall"):
@@ -267,7 +271,7 @@ def _request(options):
             raise BridgeError("INVALID_ARGUMENT", "参数必须是 JSON 对象")
         return options.tool if operation == "call" else "memory_propose", payload
     return f"memory_{operation}", {key: value for key, value in vars(options).items() if value is not None
-                                  and key in ("scope", "mid", "query", "include_global", "kind", "limit")}
+                                  and key in ("scope", "mid", "query", "include_global", "kind", "limit", "session_id")}
 
 
 def main():
@@ -282,10 +286,18 @@ def main():
         command.append("mcp")
     command += ["--agent", "dot", "--propose-only"]
     try:
+        env = None
+        if options.local_app_data is not None:
+            path = Path(options.local_app_data)
+            if (not path.is_absolute() or len(path.drive) != 2 or not path.name or ".." in path.parts
+                    or any(re.search(r'[<>"|?*:\x00-\x1f]', part) for part in path.parts[1:])):
+                raise BridgeError("INVALID_ARGUMENT", "--local-app-data 需要无上级跳转的本机绝对目录")
+            command += ["--local-app-data", str(path)]
+            env = dict(os.environ, LOCALAPPDATA=str(path))
         if not math.isfinite(options.timeout) or options.timeout <= 0:
             raise BridgeError("INVALID_ARGUMENT", "timeout 必须为有限正数")
         tool, arguments = _request(options)
-        payload, ok = _call(command, tool, arguments, options.timeout)
+        payload, ok = _call(command, tool, arguments, options.timeout, env=env)
     except BridgeError as exc:
         payload, ok = exc.payload, False
     except OSError:

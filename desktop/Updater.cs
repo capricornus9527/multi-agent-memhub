@@ -22,6 +22,8 @@ internal static class Updater
                     case "--digest": digest = args[++i]; break;
                     case "--wait": pid = int.Parse(args[++i]); break;
                     case "--root": launch.Add("--root"); launch.Add(Layout.Plain(args[++i])); break;
+                    case "--local-app-data": launch.Add("--local-app-data"); launch.Add(Layout.Plain(args[++i])); break;
+                    case "--tray": launch.Add("--tray"); break;
                     case "--no-pet": launch.Add("--no-pet"); break;
                     case "--quiet": break;
                     default: throw new ArgumentException("更新参数无效。");

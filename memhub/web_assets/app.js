@@ -609,12 +609,14 @@ function navigate(page, personalTab) {
     stewardAction();
   } else if (page === 'platforms' || page === 'external') {
     refreshPlatforms();
+    if (page === 'external') refreshTunnel();
   } else if (page === 'tools') {
     switchTool(state.tool);
   } else if (page === 'settings') {
     switchSettingsTab(state.stab);
     loadBackupStatus();
     loadUpdates('status');
+    loadTrayStartup();
   }
 }
 
@@ -3164,6 +3166,8 @@ function renderExternalAgent(agent, scopes) {
   const permissions = [['read', '仅只读'], ['propose', '读取 + 提案']];
   if (!agent.capabilities.read) permissions.unshift(['', '未授权读取']);
   const permission = v3Select(permissions, !agent.capabilities.read ? '' : agent.capabilities.propose ? 'propose' : 'read');
+  const approval = v3Select([['auto_low_risk', '低风险自动入库（高风险拦截，推荐）'],
+    ['manual_all', '全部待确认']], agent.approval_mode || 'auto_low_risk');
   if (!agent.capabilities.read) permission.children[0].disabled = true;
   const scopeGroup = el('div', 'row wrap gap-xs');
   scopeGroup.setAttribute('role', 'group');
@@ -3180,7 +3184,7 @@ function renderExternalAgent(agent, scopes) {
   const form = el('fieldset', 'stack-sm');
   form.append(v3Label('启用', enabled), v3Label('账号归属', account),
     el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），标签填简称即可。'),
-    scopeGroup, v3Label('权限', permission), status, buttons);
+    scopeGroup, v3Label('权限', permission), status, buttons, v3Label('入库策略', approval));
   const card = v3Card(agent.display_name, form);
   const view = {card, status, dirty:false, busy:false};
   let savedEnabled = agent.enabled;
@@ -3194,16 +3198,20 @@ function renderExternalAgent(agent, scopes) {
   }
 
   enabled.onchange = async () => {
-    if (enabled.checked || !savedEnabled || view.busy) return;
+    if ((enabled.checked && agent.agent_id !== 'web_chatgpt_memory') || enabled.checked === savedEnabled || view.busy) return;
     view.busy = form.disabled = true;
+    const affectsTunnel = agent.agent_id === 'web_chatgpt_memory';
+    if (affectsTunnel) beginTunnelWrite();
     try {
-      const data = await api('/api/platforms/external', {action:'configure', confirm:true, agent_id:agent.agent_id, enabled:false});
+      const data = await api('/api/platforms/external',
+        {action:'configure', confirm:true, agent_id:agent.agent_id, enabled:enabled.checked});
       applyConfiguration(data);
       await refreshPlatforms({afterWrite:true, quiet:true});
     } catch (err) {
       enabled.checked = savedEnabled;
       showToast(err.message);
     } finally {
+      if (affectsTunnel) endTunnelWrite();
       view.busy = form.disabled = false;
       renderPlatformOverview();
     }
@@ -3213,6 +3221,8 @@ function renderExternalAgent(agent, scopes) {
     return btn(label, async function () {
       if (view.busy) return;
       view.busy = form.disabled = true;
+      const affectsTunnel = action === 'configure' && agent.agent_id === 'web_chatgpt_memory';
+      if (affectsTunnel) beginTunnelWrite();
       try {
         const body = {action, confirm:true, agent_id:agent.agent_id};
         if (action === 'configure') Object.assign(body, {
@@ -3220,6 +3230,9 @@ function renderExternalAgent(agent, scopes) {
           allowed_scopes:boxes.filter(([, input]) => input.checked).map(([scope]) => scope),
           capabilities:permission.value ? {read:true, propose:permission.value === 'propose'} : agent.capabilities
         });
+        if (action === 'configure' && (agent.approval_mode || approval.value !== 'auto_low_risk')) {
+          body.approval_mode = approval.value;
+        }
         const data = await api('/api/platforms/external', body);
         if (action === 'prompt') showExternalPrompt(agent, data);
         if (action === 'check') Object.assign(platformSnapshot.external_status, data);
@@ -3232,6 +3245,7 @@ function renderExternalAgent(agent, scopes) {
       } catch (err) {
         showToast(err.message);
       } finally {
+        if (affectsTunnel) endTunnelWrite();
         view.busy = form.disabled = false;
         renderPlatformOverview();
       }
@@ -3239,7 +3253,140 @@ function renderExternalAgent(agent, scopes) {
   }
   buttons.append(control('保存配置', 'configure', 'btn primary sm'), control('刷新状态', 'check'),
     control('查看/复制接入提示词', 'prompt'));
+  if (agent.agent_id === 'dot') {
+    const path = el('p', 'hint external-local-path');
+    path.setAttribute('role', 'status');
+    buttons.append(btn('生成本机一键入口（dot-memobridge.cmd）', async function () {
+      this.disabled = true;
+      try {
+        const result = await api('/api/platforms/external', {action:'dot_wrapper', confirm:true, agent_id:'dot'});
+        path.textContent = '已生成 ' + result.path;
+      } catch (err) { path.textContent = err.message; }
+      finally { this.disabled = false; }
+    }));
+    form.append(path);
+  }
+  if (agent.agent_id === 'web_chatgpt_memory') {
+    tunnelPanel = tunnelPanel || buildTunnelPanel();
+    card.append(tunnelPanel.root);
+  }
   return view;
+}
+
+const tunnelEndpoint = '/api/platforms/tunnel';
+const tunnelStatusLabels = {unconfigured:'待配置', stopped:'已停止', starting:'正在启动',
+  running:'已连接', reconnecting:'正在重连', error:'需要检查'};
+let tunnelPanel, tunnelSnapshot, tunnelBusy, tunnelRequest;
+let tunnelGeneration = 0, tunnelWrites = 0;
+
+function beginTunnelWrite() {
+  tunnelWrites++;
+  return ++tunnelGeneration;
+}
+
+function endTunnelWrite(reload = true) {
+  tunnelWrites--;
+  if (reload) refreshTunnel();
+}
+
+function renderTunnelStatus() {
+  if (!tunnelPanel || !tunnelSnapshot) return;
+  const state = tunnelSnapshot;
+  const time = state.last_checked_at ? '最近检查 ' + fmtDate(state.last_checked_at, true) : '';
+  const summary = [tunnelStatusLabels[state.status] || '待检查', state.error, time].filter(Boolean).join(' · ');
+  if (tunnelPanel.status.textContent !== summary) tunnelPanel.status.textContent = summary;
+  tunnelPanel.client.textContent = state.client_path || '尚未找到客户端';
+  tunnelPanel.credential.textContent = state.has_credentials ? '已保存加密凭据'
+    : state.legacy_credentials ? '发现旧版凭据，可导入当前资料根' : '尚未保存凭据';
+  tunnelPanel.importLegacy.disabled = !!state.has_credentials || !state.legacy_credentials;
+  const paths = state.detected_clients || [];
+  if (JSON.stringify(paths) !== tunnelPanel.detectedStamp) {
+    tunnelPanel.detectedStamp = JSON.stringify(paths);
+    tunnelPanel.detected.replaceChildren(...paths.map(path =>
+      btn('确认采用 ' + path, () => tunnelPanel.confirmClient(path))));
+    tunnelPanel.detected.hidden = !paths.length;
+  }
+  tunnelPanel.download.disabled = state.download.state === 'downloading';
+  tunnelPanel.download.textContent = tunnelPanel.download.disabled ? '正在下载与校验…' : '一键下载官方 tunnel-client';
+  tunnelPanel.transfer.textContent = state.download.error || (state.download.state === 'ready' ? '官方下载与校验完成' : '');
+  tunnelPanel.doctor.disabled = !(state.has_credentials && state.client_path);
+  tunnelPanel.clear.disabled = !state.has_credentials;
+}
+
+async function refreshTunnel() {
+  if (state.page !== 'external' || document.hidden || tunnelWrites || tunnelRequest === tunnelGeneration) return;
+  const generation = tunnelRequest = tunnelGeneration;
+  try {
+    const data = await api(tunnelEndpoint);
+    if (generation === tunnelGeneration && !tunnelWrites) {
+      tunnelSnapshot = data;
+      renderTunnelStatus();
+    }
+  } catch (err) {
+    if (tunnelPanel && generation === tunnelGeneration && !tunnelWrites) tunnelPanel.status.textContent = err.message;
+  } finally { if (tunnelRequest === generation) tunnelRequest = null; }
+}
+
+function buildTunnelPanel() {
+  const root = el('fieldset', 'stack-sm tunnel-controls');
+  root.append(el('legend', '', '隧道托管'),
+    el('p', 'tunnel-account', '仅限个人 Plus 账号。请勿绑定实验室 Pro 或共享账号。'));
+  const status = el('p', 'hint'), client = el('p', 'hint external-local-path'), credential = el('p', 'hint');
+  const transfer = el('p', 'hint'), feedback = el('p', 'hint');
+  for (const field of [status, transfer, feedback]) field.setAttribute('role', 'status');
+  status.textContent = '正在读取隧道状态…';
+  const path = el('input', 'input'), id = el('input', 'input'), secret = el('input', 'input');
+  path.placeholder = 'tunnel-client.exe 的本机绝对路径';
+  path.autocomplete = id.autocomplete = 'off';
+  secret.autocomplete = 'new-password';
+  secret.type = 'password';
+  id.maxLength = 44;
+  secret.maxLength = 4096;
+
+  async function submit(action, fields = {}) {
+    if (tunnelBusy) return;
+    tunnelBusy = root.disabled = true;
+    const generation = beginTunnelWrite();
+    feedback.textContent = '';
+    try {
+      const result = await api(tunnelEndpoint, Object.assign({action, confirm:true}, fields));
+      if (action === 'doctor') feedback.textContent = result.message;
+      else if (generation === tunnelGeneration) {
+        tunnelSnapshot = result;
+        if (action === 'save_credentials') feedback.textContent = '已加密保存';
+        if (action === 'clear_credentials') feedback.textContent = '已清除隧道凭据';
+        if (action === 'import_credentials') feedback.textContent = '已加密导入当前资料根';
+        if (action === 'path') feedback.textContent = '已保存客户端路径';
+        renderTunnelStatus();
+      }
+    } catch (err) { feedback.textContent = err.message; }
+    finally {
+      tunnelBusy = root.disabled = false;
+      endTunnelWrite(generation !== tunnelGeneration);
+    }
+  }
+
+  const download = btn('一键下载官方 tunnel-client', () => submit('download'));
+  const doctor = btn('自检连通', () => submit('doctor'));
+  const importLegacy = btn('导入旧版凭据', () => submit('import_credentials'));
+  const clear = btn('清除凭据', () => { id.value = secret.value = ''; return submit('clear_credentials'); });
+  const detected = el('div', 'stack-sm');
+  detected.hidden = true;
+  const confirmClient = path => submit('path', {path});
+  const pathRow = el('div', 'row wrap gap-xs');
+  pathRow.append(v3Label('本地路径', path), btn('确认并保存程序', () => {
+    if (path.value.trim()) return confirmClient(path.value.trim());
+  }), btn('恢复使用官方版本', () => { path.value = ''; return submit('path', {path:''}); }));
+  const actions = el('div', 'row wrap gap-xs');
+  actions.append(btn('加密保存凭据', () => {
+    const fields = {tunnel_id:id.value.trim(), runtime_key:secret.value.trim()};
+    id.value = secret.value = '';
+    return submit('save_credentials', fields);
+  }), importLegacy, clear, doctor);
+  download.disabled = doctor.disabled = clear.disabled = importLegacy.disabled = true;
+  root.append(status, client, download, transfer, pathRow, detected, credential, v3Label('隧道 ID', id),
+    v3Label('Runtime API Key（Tunnels Read + Use）', secret), actions, feedback);
+  return {root, status, client, credential, download, doctor, clear, transfer, importLegacy, detected, confirmClient};
 }
 
 function renderExternalAgents(data) {
@@ -3247,7 +3394,7 @@ function renderExternalAgents(data) {
   const scopes = data.external_available_scopes || [];
   const cards = Object.values(data.external_agents || {}).map(agent => {
     const stamp = JSON.stringify([agent.display_name, agent.enabled, agent.account_label,
-      agent.allowed_scopes, agent.capabilities, scopes]);
+      agent.allowed_scopes, agent.capabilities, agent.approval_mode, scopes]);
     let view = externalAgentViews.get(agent.agent_id);
     if (!view || (stamp !== view.stamp && !view.dirty && !view.busy)) {
       view = renderExternalAgent(agent, scopes);
@@ -3262,6 +3409,7 @@ function renderExternalAgents(data) {
   if (cards.length !== box.children.length || cards.some((card, index) => card !== box.children[index])) {
     box.replaceChildren(...cards);
   }
+  renderTunnelStatus();
 }
 
 function renderPlatformOverview() {
@@ -3342,6 +3490,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) platformFocusTimer = setTimeout(refreshVisiblePlatforms, 350);
 });
 setInterval(refreshVisiblePlatforms, 45000);
+setInterval(refreshTunnel, 2500);
 
 async function changePlatformRoot(platform, action, path) {
   const params = {platform_id:platform.id, expected_path:platform.root};
@@ -4519,6 +4668,35 @@ $('closeAction').onchange = async function () {
   finally { renderCloseAction(); }
 };
 
+const trayStartupEndpoint = '/api/settings/tray-startup';
+
+function renderTrayStartup(data) {
+  const toggle = $('trayStartup');
+  toggle.checked = data.enabled;
+  toggle.disabled = !data.enabled && !data.available;
+  $('trayStartupStatus').textContent = data.enabled
+    ? (data.current_profile ? '已开启。登录 Windows 后可从托盘打开忆桥。' : '现有启动项指向其他忆桥入口。')
+    : (data.available ? '已关闭' : '在桌面安装版中可用。');
+}
+
+async function loadTrayStartup() {
+  $('trayStartup').disabled = true;
+  try { renderTrayStartup(await api(trayStartupEndpoint)); }
+  catch (err) { $('trayStartupStatus').textContent = err.message; }
+}
+
+$('trayStartup').onchange = async function () {
+  const enabled = this.checked;
+  this.disabled = true;
+  try {
+    renderTrayStartup(await api(trayStartupEndpoint, {action:'set', confirm:true, enabled}));
+  } catch (err) {
+    this.checked = !enabled;
+    this.disabled = false;
+    $('trayStartupStatus').textContent = err.message;
+  }
+};
+
 document.querySelectorAll('[data-close]').forEach(function (b) {
   b.onclick = function () {
     const dlg = b.closest('dialog');
@@ -4907,12 +5085,17 @@ function renderExternalProposal(item) {
   }
   if ('body' in payload) card.append(el('pre', '', payload.body || '清空正文'));
   else if (item.operation === 'withdraw' && target.current_body) card.append(el('pre', '', target.current_body));
-  if (item.state === 'conflict' && item.conflict_reason) card.append(el('p', 'hint', item.conflict_reason));
+  const reasons = item.review_reasons || (item.conflict_reason ? [item.conflict_reason] : []);
+  if (reasons.length) {
+    const heading = reasons.some(reason => reason !== '此助手的提案需要人工确认') ? '拦截原因' : '待确认原因';
+    card.append(el('p', 'hint external-review-reason', [heading, ...reasons].join(' · ')));
+  }
   if (item.review_note) card.append(el('strong', '', 'L3 复核建议'), el('pre', '', item.review_note));
   const actions = el('div', 'row wrap gap-xs'), params = {proposal_id:item.id};
-  const accept = stewardButton('一键采纳', () => stewardAction('external_accept', {proposal_id:item.id, proposal_rev:item.proposal_rev}));
+  const revision = {proposal_id:item.id, proposal_rev:item.proposal_rev};
+  const accept = stewardButton('一键采纳', () => stewardAction('external_accept', revision));
   accept.disabled = item.state === 'conflict';
-  actions.append(accept, stewardButton('一键忽略', () => stewardAction('external_ignore', params)),
+  actions.append(accept, stewardButton('一键忽略', () => stewardAction('external_ignore', revision)),
     stewardButton('用复核模型精核', () => stewardAction('external_refine', params)));
   card.append(actions);
   return card;
@@ -5022,6 +5205,7 @@ async function stewardAction(action, options, onError) {
     });
     for (const item of data.external_recent || []) {
       const row = el('div', 'row wrap gap-xs');
+      if (item.auto_applied) row.append(el('span', 'tag', '自动入库'));
       row.append(externalSource(item), el('span', '', [fmtDate(item.time, true), externalOperationLabels[item.operation], item.title].join(' · ')),
         item.undone ? el('small', 'hint', '已撤回') : stewardButton('一键撤回', () => stewardAction('external_undo', {entry_id:item.id})));
       recentRows.push([item.time, row]);
@@ -5630,13 +5814,12 @@ function renderStewardGroups(data) {
       const tier = v3Select([['compact', '精简'], ['standard', '标准'], ['rich', '充裕']], item.tier);
       const supported = Array.isArray(item.supported_hosts)
         ? item.supported_hosts
-        : v3Platforms.map(([id]) => id).filter(id => id !== 'dsh');
+        : v3Platforms.map(([id]) => id);
       const hosts = v3Platforms.filter(([id]) => supported.includes(id))
         .map(([id, label]) => [id, label, v3Check(item.hosts.includes(id))]);
       const choices = el('div', 'row wrap gap-xs');
       for (const [, label, check] of hosts) choices.append(v3Label(label, check));
-      card.append(v3Label('简报档位', tier), choices,
-        el('p', 'hint', '仅展示支持通用 Markdown 规则写入的宿主（DSH 等不参与自动简报写入）。'));
+      card.append(v3Label('简报档位', tier), choices);
       card.append(stewardButton('保存简报设置', () => stewardAction('configure_groups', {builtin:{[key]:{
         enabled:active.checked, tier:tier.value, host_roots_snapshot:item.host_roots_snapshot,
         hosts:hosts.filter(([, , check]) => check.checked).map(([id]) => id)
