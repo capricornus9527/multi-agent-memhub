@@ -691,7 +691,7 @@ function updateSidebarHealth() {
   const readonly = ov.writable === false;
   if (banner) banner.hidden = !readonly;
   if (dot.classList) {
-    dot.classList.remove('online');
+    dot.classList.add('online');
     dot.classList.remove('warn');
     dot.classList.remove('error');
   }
@@ -705,7 +705,6 @@ function updateSidebarHealth() {
     if (dot.classList) dot.classList.add('warn');
     stats.textContent = '待完成接入 · 0 条记忆';
   } else {
-    if (dot.classList) dot.classList.add('online');
     stats.textContent = '后台守护中 · ' + mems + ' 条记忆';
   }
 }

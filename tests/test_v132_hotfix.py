@@ -216,6 +216,7 @@ class V132HotfixTests(HubCase):
         self.assertIn("c.last_push.time", js)
         self.assertNotIn("上次已写入 · 包体摘要未核验", js)
         self.assertIn("updateSidebarHealth", js)
+        self.assertIn("dot.classList.add('online')", js)
         self.assertIn("标准推荐（每天）", js)
         self.assertIn(".dot.warn", css)
         self.assertIn(".onboarding-card", css)
