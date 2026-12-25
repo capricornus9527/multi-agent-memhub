@@ -182,13 +182,13 @@ def _removal_state(conn, scope):
 
 
 class Service:
-    def __init__(self, root=None, *, initialize=True):
+    def __init__(self, root=None, *, initialize=True, writable=None):
         self.runtime = runtime(root)
         self.root = self.runtime.user_root
         self.db = Database(self.runtime)
         self.local_state = LocalState(self.root, paths=self.runtime)
         self._device_id = None
-        self._writable = initialize
+        self._writable = initialize if writable is None else bool(writable)
         self._sessions = OrderedDict()
         self._pending_sessions = {}
         self._session_lock = threading.Lock()

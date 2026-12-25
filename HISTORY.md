@@ -1,5 +1,13 @@
 # 从 MemHub 到忆桥
 
+## v1.3.2 · 2026-12-25
+
+- **外部助手自动修订/撤回回执一致修复**：在 `external_agent._writable_hub` 为已获授权的外部自动写入/回执恢复副本显式启用 `_writable=True` 并清除缓存的只读 `_conversation_archive`，修复 `--propose-only` 进程在存在 `archive.sqlite3` 时执行低风险 `revise`/`withdraw` 于主库提交后发布纠错墓碑触发 `FORBIDDEN` 并被误返回 `status=queued / code=TARGET_CHANGED` 的问题；同时在 `_auto_apply` 与 `accept_proposal` 补齐已提交主库回执兜底，防止已落库写入被误降级为冲突卡片并自动治愈旧版残留卡片。
+- **虚拟盘 `st_nlink=0` 兼容修复**：将 `config.checked_path`、`catalog._regular`、`cloud._ensure_package`、`evidence._file`、`portable._collect`、`prompts._HostScan.file` 及 `scope._config` 的外部/云盘路径硬链接检查统一改为 `st_nlink > 1`（仍严格拦截 `>=2` 硬链接与重解析点），并在 `catalog.verified_info` 与 `scope._config` 增加打开前后 `st_nlink` 一致性校验防 `1->0` 竞争，彻底解决 Google Drive for Desktop 等虚拟盘无法执行云盘同步与加密换机备份的问题。
+- **管理台首次上手与配置精简**：首页「项目进展」新增冷启动 3 步上手引导卡与近期记录兜底展示；「随手记一句」取消槽位必填阻塞（留空自动生成）并将低频项折叠；「记忆管家」首次启用自动勾选全局与活跃项目，新增「省电 / 标准推荐 / 积极」三档快捷预设并折叠细粒度巡检参数与模型上限；「网页 ChatGPT 隧道」改为清晰三步提示并折叠手动路径项；「平台与 MCP」将 52 控件开发者人工核对表收进二级折叠区。
+- **全局状态信任感与真机前端 Bug 修复**：修复 `cli.py web` 非 `--app` 启动对已初始化库处于半只读态的问题并在 `/api/overview` 透出 `writable` 字段与只读顶部警示条；左下角状态升级为三态可点击健康栏；修复 `cloudBackupHint` 误把 `last_push` 对象传给 `fmtDate` 导致渲染 `[object Object]`、去掉云盘成功提示中硬编码的 Google Drive 字样与易引起焦虑的「包体摘要未核验」标签、修复「备份与设置」页签内容归属与桌面扫描失败后 `锁定桌面：读取中…` 卡死，并优化窄屏顶部导航及模型卡片标签折行排版。
+- **兼容性**：主库保持 Schema v5，支持从 `v1.1.0` / `v1.2.x` / `v1.3.0` / `v1.3.1` 应用内原地一键升级与无损回退。
+
 ## v1.3.1 · 2026-12-25
 
 - **免打扰分级自动入库与聊天顺口提醒**：外部助手默认启用 `auto_low_risk`（常规新增、非核心修订与普通撤回归档自动落库并记入「近期整理」支持一键撤回；仅核心/红线/`pinned`、近似重复与版本/槽位冲突进待确认，普通冲突重提后自动消卡且保护核心占槽卡不误消）；聊天首轮按 `session_id` 去重提醒高风险冲突，本地可信宿主（`antigravity` / `codex`）新增强制 `proposal_rev` 校验的 `memory_resolve_proposal` 口头代办裁决。

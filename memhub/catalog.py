@@ -67,7 +67,7 @@ def plain_directory(raw):
 
 
 def _regular(info):
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
             or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         invalid("文件必须是非链接的普通文件")
     return info
@@ -103,7 +103,7 @@ def open_file(path, *, delete=False, create=False):
 
 def verified_info(stream, expected):
     actual = _regular(os.fstat(stream.fileno()))
-    if not os.path.samestat(expected, actual):
+    if not os.path.samestat(expected, actual) or actual.st_nlink != expected.st_nlink:
         invalid("文件已被替换")
     return actual
 

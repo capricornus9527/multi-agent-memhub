@@ -37,7 +37,7 @@ def checked_path(raw):
             break
         if (info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or not stat.S_ISDIR(info.st_mode) and
-                (part != path or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+                (part != path or not stat.S_ISREG(info.st_mode) or info.st_nlink > 1)):
             invalid("路径含链接、重解析点或非常规文件")
     if _strip_extended(path.resolve()) != path:
         invalid("路径不能重定向")

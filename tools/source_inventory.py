@@ -28,6 +28,8 @@ SOURCE_ONLY = frozenset({
     "tests/test_v12_m4.py", "tests/test_v12_m5.py",
     "tests/test_steward_core.py", "tests/test_steward_changes.py", "tests/test_retention.py",
     "tests/test_roundtable_clipboard.py",
+    "tests/test_v13_r0.py", "tests/test_v13_r1.py", "tests/test_v13_phase3.py",
+    "tests/test_v131_batch1.py", "tests/test_v131_batch2.py", "tests/test_v132_hotfix.py",
     "desktop/app.manifest", "desktop/DpiForm.cs", "tools/probe_dpi.ps1",
 })
 

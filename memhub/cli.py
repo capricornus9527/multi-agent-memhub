@@ -537,7 +537,7 @@ def _dispatch(command, paths, params):
                 or command == "sync" and params["check"]
                 or command == "web" and not (params.get("app") or params.get("desktop_host"))
                 or command == "merge_scope" and params["dry_run"])
-    hub = Service(paths, initialize=not no_init)
+    hub = Service(paths, initialize=not no_init, writable=True if command == "web" else None)
     if command == "work":
         from .roundtable.participant import authorize
         return authorize(hub, **params)

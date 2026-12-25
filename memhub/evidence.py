@@ -76,7 +76,7 @@ def _file(item, root):
             info = target.lstat()
             if target.is_symlink() or target.is_junction() or getattr(info, "st_file_attributes", 0) & 1024:
                 return INVALID_REFERENCE
-        if not target.is_file() or info.st_nlink != 1 or not target.resolve().is_relative_to(root):
+        if not target.is_file() or info.st_nlink > 1 or not target.resolve().is_relative_to(root):
             return INVALID_REFERENCE
         if info.st_size > _MAX_FILE:
             return UNVERIFIABLE

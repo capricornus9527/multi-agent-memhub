@@ -173,7 +173,7 @@ def _collect(hosts, layouts):
                 invalid("冷备文件路径大小写折叠后重名")
             seen.add(name.casefold())
             info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or is_reparse_or_link(path) or info.st_nlink != 1):
+            if (not stat.S_ISREG(info.st_mode) or is_reparse_or_link(path) or info.st_nlink > 1):
                 skipped.append(dict(path=name, reason="not_plain_file"))
                 continue
             if info.st_size > MAX_FILE_BYTES:

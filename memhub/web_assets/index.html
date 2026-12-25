@@ -59,10 +59,10 @@
       <div class="sidebar-footer">
         <span id="sidebarVersion" class="hint"></span>
         <button id="updateEntry" class="btn ghost sm" hidden>查看更新</button>
-        <div class="status-row">
+        <button id="sidebarStatusBtn" type="button" class="status-row status-btn" title="查看当前运行与接入状态">
           <span id="onlineDot" class="dot"></span>
           <span id="sidebarStats">正在连接本机库…</span>
-        </div>
+        </button>
         <div class="theme-bar" role="group" aria-label="界面主题">
           <button data-theme-choice="auto" class="chip-sm">自动</button>
           <button data-theme-choice="light" class="chip-sm">浅色</button>
@@ -84,11 +84,41 @@
       </header>
 
       <small id="oldVersionNotice" class="hint" role="status" hidden></small>
+      <div id="readonlyBanner" class="alert warn" role="alert" hidden>当前服务处于只读模式，配置修改与后台任务已暂停。如需修改设置，请以正常读写模式启动管理台。</div>
       <section id="page-projects" class="page stack">
         <div id="upgradeWelcome" class="banner" role="status" hidden></div>
         <div id="projectNotices" class="banner" role="status" hidden></div>
         <div id="projectHome" class="stack">
           <button id="stableNotice" class="btn primary" hidden></button>
+          <article id="onboardingGuide" class="plate stack onboarding-card" hidden>
+            <div class="row between wrap gap-xs">
+              <div>
+                <h2>3 步配好忆桥，之后长年几乎不用再打开管理台</h2>
+                <p class="hint">配好 AI 工具接入与自动整理后，合上窗口缩进托盘即可在后台静默运转。</p>
+              </div>
+              <div class="row wrap gap-xs">
+                <button id="obCopyWizard" type="button" class="btn ghost sm">复制新手总向导</button>
+                <button id="dismissOnboarding" type="button" class="btn ghost sm">暂时隐藏</button>
+              </div>
+            </div>
+            <div class="v3-grid">
+              <div id="obStepPlatform" class="card stack-sm ob-step">
+                <strong>1. 接通你的 AI 工具</strong>
+                <p class="hint">自动识别本机 Codex / Antigravity 等工具，生成接入配置。</p>
+                <button id="obGoPlatforms" type="button" class="btn primary sm">去接通平台</button>
+              </div>
+              <div id="obStepMemory" class="card stack-sm ob-step">
+                <strong>2. 记下 1 条你的习惯</strong>
+                <p class="hint">写下常用回答风格或硬红线，下次开新对话 AI 直接记住。</p>
+                <button id="obGoQuickAdd" type="button" class="btn ghost sm">随手记一条</button>
+              </div>
+              <div id="obStepSteward" class="card stack-sm ob-step">
+                <strong>3. 开启后台管家与备份（可选）</strong>
+                <p class="hint">一键选「标准推荐」节奏并绑定云盘目录，换机也不丢记忆。</p>
+                <button id="obGoSteward" type="button" class="btn ghost sm">去开启管家</button>
+              </div>
+            </div>
+          </article>
           <article class="plate stack">
             <div class="row between wrap"><h2>活跃项目</h2><button id="manageProjects" class="btn ghost sm" aria-haspopup="dialog">管理项目</button></div>
             <div id="projectGrid" class="v3-grid"></div>
@@ -260,8 +290,11 @@
           <details class="sub-box" id="relayPanel">
             <summary>接力检查与写入回执</summary>
             <div id="relaySettings" class="stack-sm"></div>
-            <p class="hint">请在宿主中调用忆桥工具，再记录实际通过的项目。下表用于本次人工核对。</p>
-            <div id="hostMatrix" class="stack-sm"></div>
+            <details class="sub-box">
+              <summary>开发者人工核对表（仅多端逐项排查用）</summary>
+              <p class="hint mt-sm">请在宿主中调用忆桥工具，再记录实际通过的项目。下表用于本次人工核对。</p>
+              <div id="hostMatrix" class="stack-sm mt-sm"></div>
+            </details>
             <p class="hint">开通后接手方可直接调用 memory_relay。手动授权与自动总开关独立，关闭单项目会立即阻止该项目的全部接力。</p>
             <label>项目根绝对路径<input id="relayPath" type="text" autocomplete="off"></label>
             <select id="relaySource" class="select-sm"></select>
@@ -585,24 +618,34 @@
           <button data-stab="advanced" aria-pressed="false">📄 高级维护与合并</button>
         </div>
 
-        <article class="plate stack">
-          <h2>加密换机备份</h2>
+        <article id="encryptedBackupCard" class="plate stack">
+          <div>
+            <h2>加密换机备份</h2>
+            <p class="hint">推荐用于日常自动备份与换新机：只需选好云盘目录并设置口令，记忆与档案端到端加密后同步。</p>
+          </div>
           <div id="backupStatus" class="stack-sm" aria-live="polite"></div>
           <form id="backupForm" class="stack-sm">
-            <label>云盘目录<input name="cloud_dir" autocomplete="off"></label>
-            <label>换机口令或离线恢复码<input name="secret" type="password" autocomplete="off"></label>
-            <label>新机恢复目标空目录<input name="target_root" autocomplete="off"></label>
-            <label>预期最低遗忘序号（选填，新机防旧备份回滚）<input name="expected_clock" type="number" min="0" max="9007199254740991" step="1"></label>
+            <label>云盘目录<input name="cloud_dir" autocomplete="off" placeholder="例如：G:\我的云端硬盘\MemoBridge"></label>
+            <label>换机口令或离线恢复码<input name="secret" type="password" autocomplete="off" placeholder="请牢记该口令，换新机恢复时需要"></label>
             <div class="row wrap gap-xs">
-              <button class="btn sm" value="set_key">设置密钥并备份</button>
+              <button class="btn primary sm" value="set_key">设置密钥并备份</button>
               <button class="btn sm" value="backup">增量备份</button>
-              <button class="btn sm" value="verify">沙箱恢复演练</button>
-              <button class="btn sm" value="restore">恢复到空目录</button>
             </div>
+            <details class="sub-box">
+              <summary>换新机恢复与演练选项（平时无需填写）</summary>
+              <div class="stack-sm mt-sm">
+                <label>新机恢复目标空目录<input name="target_root" autocomplete="off"></label>
+                <label>预期最低遗忘序号（选填，新机防旧备份回滚）<input name="expected_clock" type="number" min="0" max="9007199254740991" step="1"></label>
+                <div class="row wrap gap-xs">
+                  <button class="btn ghost sm" value="verify">沙箱恢复演练</button>
+                  <button class="btn ghost sm" value="restore">恢复到空目录</button>
+                </div>
+              </div>
+            </details>
           </form>
           <div id="backupResult" class="stack-sm" aria-live="polite"></div>
         </article>
-        <details id="updatePanel" class="sub-box">
+        <details id="updatePanel" class="sub-box" hidden>
           <summary><strong>稳定版提醒</strong> · <span id="updateStatus" role="status">读取本机设置中…</span></summary>
           <div class="stack-sm mt-sm">
             <p class="hint">新装默认每 24 小时检查一次。管理台只向 GitHub 查询忆桥的公开发布信息，不上传记忆。可随时关闭，下载和重启前会请你确认。</p>
@@ -797,8 +840,14 @@
         <h2 id="quickAddTitle">随手记一条给 AI</h2>
         <button type="button" class="btn ghost sm" data-close>关闭</button>
       </div>
+      <label>标题
+        <input id="qaTitle" class="input" required maxlength="512" placeholder="一句话概括这条记忆…">
+      </label>
+      <label>内容
+        <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
+      </label>
       <div class="form-grid">
-        <label>归属项目
+        <label>归属项目（全局习惯保留 global）
           <input id="qaScope" class="input" list="qaScopeOptions" required placeholder="如：global 或 毕业设计">
           <datalist id="qaScopeOptions"></datalist>
         </label>
@@ -814,27 +863,26 @@
       </div>
       <div id="qaPath" class="project-copy"></div>
       <div id="qaArchiveHint" class="hint" role="status" hidden></div>
-      <div class="form-grid" id="qaSlotRow">
-        <label id="qaSlotLabel">固定槽位 / 任务代号（选填，决定/偏好/进度必填）
-          <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">
-        </label>
-        <label>可见范围
-          <select id="qaVisibility" class="select-sm">
-            <option value="shareable">可发给网页 AI（默认）</option>
-            <option value="private">🔒 仅本机使用（不外发给网页 AI）</option>
-          </select>
-        </label>
-      </div>
-      <label>标题
-        <input id="qaTitle" class="input" required maxlength="512" placeholder="一句话概括这条记忆…">
-      </label>
-      <label>内容
-        <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
-      </label>
-      <div class="row wrap between">
-        <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
-        <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
-      </div>
+      <details id="qaAdvancedBox" class="sub-box">
+        <summary>更多选项（槽位、可见范围、高权重与标签 · 默认已自动配置）</summary>
+        <div class="stack-sm mt-sm">
+          <div class="form-grid" id="qaSlotRow">
+            <label id="qaSlotLabel">固定槽位 / 任务代号（留空自动生成）
+              <input id="qaSlot" class="input" placeholder="留空即可，系统将自动生成">
+            </label>
+            <label>可见范围
+              <select id="qaVisibility" class="select-sm">
+                <option value="shareable">可发给网页 AI（默认）</option>
+                <option value="private">🔒 仅本机使用（不外发给网页 AI）</option>
+              </select>
+            </label>
+          </div>
+          <div class="row wrap between">
+            <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
+            <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
+          </div>
+        </div>
+      </details>
       <p id="qaError" class="alert error" role="alert" hidden></p>
       <div class="row end gap-xs">
         <button type="button" class="btn ghost" data-close>取消</button>

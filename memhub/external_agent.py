@@ -587,6 +587,14 @@ def _request_id(action, entry_id):
     return f"ext-{action}-{entry_id}"
 
 
+def _writable_hub(hub):
+    writer = copy(hub)
+    writer.db = copy(hub.db)
+    writer._writable = True
+    writer.__dict__.pop("_conversation_archive", None)
+    return writer
+
+
 def _committed(hub, request_id):
     with hub.db.read_strict() as conn:
         row = conn.execute("SELECT result_json FROM request_log WHERE request_id=?", (request_id,)).fetchone()
@@ -597,14 +605,13 @@ def _committed(hub, request_id):
         raise HubError("RECEIPT_UNVERIFIED", "外部提案的主库回执待核实，请核对后继续")
     committed = saved.get("_external_proposal")
     if committed and saved.get("_retractions"):
-        hub._publish_retractions(saved["_retractions"])
+        _writable_hub(hub)._publish_retractions(saved["_retractions"])
     return committed
 
 
 def _apply(hub, method, request_id, guard, *, guard_project=False, **fields):
     # 用原 Service 入口及写事务。事务内记录精确提交后的修订，供 JSON 替换中断后恢复。
-    writer = copy(hub)
-    writer.db = copy(hub.db)
+    writer = _writable_hub(hub)
     committed = None
 
     @contextmanager
@@ -681,6 +688,8 @@ def _auto_apply(hub, path, box, card, agent):
                 raise HubError("MANUAL_ALL", _REVIEW_REASONS["MANUAL_ALL"])
             applied = _accept_write(hub, card, request, automatic=True)
         except HubError as exc:
+            if (already := _committed(hub, request)) is not None:
+                return _finish_accept(hub, path, box, card, already, status="auto_applied")
             code = "TARGET_CHANGED" if exc.code == "FORBIDDEN" else exc.code
             if code not in _REVIEW_REASONS:
                 raise
@@ -750,9 +759,8 @@ def accept_proposal(hub, proposal_id, *, proposal_rev=None):
             return saved
         card = _find(box["proposals"], proposal_id)
         _check_proposal_rev(card, proposal_rev)
-        if box["ledger"].get(_ledger_key(card), {}).get("status") == "applying":
-            if applied := _committed(hub, _request_id("auto", proposal_id)):
-                return _finish_accept(hub, path, box, card, applied, status="auto_applied")
+        if applied := _committed(hub, _request_id("auto", proposal_id)):
+            return _finish_accept(hub, path, box, card, applied, status="auto_applied")
         request = _request_id("accept", proposal_id)
         if applied := _committed(hub, request):
             return _finish_accept(hub, path, box, card, applied)
@@ -781,9 +789,8 @@ def ignore_proposal(hub, proposal_id, *, proposal_rev=None):
         box = _box(hub)
         card = _find(box["proposals"], proposal_id)
         _check_proposal_rev(card, proposal_rev)
-        if box["ledger"].get(_ledger_key(card), {}).get("status") == "applying":
-            if applied := _committed(hub, _request_id("auto", proposal_id)):
-                return _finish_accept(hub, path, box, card, applied, status="auto_applied")
+        if applied := _committed(hub, _request_id("auto", proposal_id)):
+            return _finish_accept(hub, path, box, card, applied, status="auto_applied")
         if applied := _committed(hub, _request_id("accept", proposal_id)):
             return _finish_accept(hub, path, box, card, applied)
         box["proposals"].remove(card)

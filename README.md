@@ -1,10 +1,11 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 正式版 v1.3.1](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.3.1) · [版本变更](HISTORY.md) · [v1.3.1 发布说明](docs/V1-NOTES.md)
+[下载 Windows x64 正式版 v1.3.2](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.3.2) · [版本变更](HISTORY.md) · [v1.3.2 发布说明](docs/V1-NOTES.md)
 
-本版未签名。下载后请核对发布页 SHA256。**v1.1.0 / v1.2.x / v1.3.0 用户可直接应用内一键升级至 v1.3.1**（主库冻结 Schema v5，外部提案与助手配置独立存储，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
+本版未签名。下载后请核对发布页 SHA256。**v1.1.0 / v1.2.x / v1.3.x 用户可直接应用内一键升级至 v1.3.2**（主库冻结 Schema v5，外部提案与助手配置独立存储，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
 
 - **Windows x64 桌面版**双击 `MemoBridge-Setup.exe` 安装（支持全新安装与旧版升级，默认提供立即启动与桌面快捷方式）。也可完整解压 `MemoBridge-portable.zip` 后双击 `MemoBridge.exe`。两者均附带预编译 Python 环境，独立窗口需要微软 WebView2 Runtime。无需在浏览器打开。
+- **开箱体验优化、虚拟盘兼容与外部自动修订回执修复（V1.3.2）**：修复 Dot / 网页 ChatGPT 低风险自动修订在存在对话档案库时已落库却误报 `TARGET_CHANGED` 的问题；修复 Google Drive 等虚拟盘普通文件 `st_nlink=0` 误判硬链接问题；新增首页 3 步新手引导、随手记自动生成槽位、记忆管家三档快捷预设与三态全局健康状态栏，并修复云盘最近写入显示、命令行管理台只读割裂、子页签归属与响应式排版等真机问题。
 - **外部个人助手全自动接入与免打扰入库（V1.3.1）**：独立「外部助手」页支持按需启用 Dot（一键生成跨版本 `dot-memobridge.cmd` 短命 STDIO 入口）与网页 ChatGPT（内置一键下载并核验官方 `tunnel-client`、Windows DPAPI 本机加密凭据与随开关自动无黑框启停保活）；默认开启低风险自动入库（普通增/改/撤直落主库并记入「近期整理」可一键撤回），仅核心红线与冲突进待确认并支持聊天顺口提醒及本地可信 AI 口头代办；「工具与设置」提供开机静默启动到托盘开关，并恢复 DSH `AGENTS.md` 自动简报同步。
 - **应用内自动更新与稳定入口**默认开启静默版本检查（24 小时节拍，可随时关闭），发现新版自动弹窗提醒（支持 7 天后再提醒一次，随后转为侧栏安静入口），弹窗内即可一键更新并重启，失败自动回退；双稳定入口 `MemoBridge.exe` 与 `MemoBridgeMcp.exe` 让后续升级无需再改各 AI 客户端的 MCP 配置。
 - **独立对话档案与全历史自动记忆（V1.2）**：在获得授权后，将 Codex、Antigravity（桌面/CLI）、WorkBuddy、DSH 及 ChatGPT 官方导出包增量归档至本机独立档案库 `archive.sqlite3`，支持中文全文检索与遗忘记录防复活；配合后台深度回顾、按需分层简报、只读「关于我」与按创建日自动整理标题，让本地多个 AI 工具共享类似 ChatGPT 网页版的长期理解能力。

@@ -27,7 +27,7 @@ from .search import index_differences, index_version, rebuild_dedup
 from .sync import Sync
 
 PUSH_POINTS = ("push_pending", "push_zip", "push_manifest", "push_head", "push_state")
-MESSAGE = "已写入本地云盘目录，待 Google Drive 同步"
+MESSAGE = "已写入本地云盘目录，等待网盘客户端同步"
 RESOLUTIONS = ("keep_remote", "keep_local", "merged", "archive_both")
 _LOCAL_TABLES = ("md_intent", "md_outbox", "md_state", "md_conflict", "request_log")
 _META = ("scope", "archived_at", "visibility", "pinned", "constraint_level", "state", "meta_updated_at", "meta_device")
@@ -99,7 +99,7 @@ def _ensure_package(stage, package, manifest):
         if package.is_symlink() or not valid(stage):
             _syncing()
         if package.exists():
-            if not package.is_file() or package.stat().st_nlink != 1:
+            if not package.is_file() or package.stat().st_nlink > 1:
                 _syncing()
             with _open_existing(stage) as src, _open_existing(package, "r+b") as dst:
                 for prefix in iter(lambda: dst.read(1024 * 1024), b""):

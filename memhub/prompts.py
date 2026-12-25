@@ -390,7 +390,7 @@ class _HostScan:
             return None
         if not path.is_file():
             return None
-        if path.lstat().st_nlink != 1:
+        if path.lstat().st_nlink > 1:
             self.exclude(path, "hardlink")
             return None
         info = plain_file(path)

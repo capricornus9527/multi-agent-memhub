@@ -106,11 +106,11 @@ def _config(directories):
         try:
             if _plain(path, stat.S_ISREG):
                 before = path.lstat()
-                if before.st_nlink != 1:
+                if before.st_nlink > 1:
                     continue
                 with path.open("r", encoding="utf-8-sig") as stream:
                     info = os.fstat(stream.fileno())
-                    if info.st_nlink != 1 or not os.path.samestat(before, info):
+                    if info.st_nlink > 1 or info.st_nlink != before.st_nlink or not os.path.samestat(before, info):
                         continue
                     data = json.load(stream)
                 if isinstance(data, dict):

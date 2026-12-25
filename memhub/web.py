@@ -312,7 +312,7 @@ def _overview(server):
     return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds, actors=actors,
                 conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
                 open_sync_conflicts=sync_conflicts, active_handoff_count=active_handoffs,
-                app_mode=server.auto_exit, csrf_token=server.csrf_token)
+                app_mode=server.auto_exit, writable=bool(hub._writable), csrf_token=server.csrf_token)
 
 
 def _memories(hub, args):
