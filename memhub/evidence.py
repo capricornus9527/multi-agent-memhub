@@ -6,7 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 
-from .models import compact
+from .models import compact, meta_revision, now
 from .scope import normalize_workspace_path
 
 MATCH = "MATCH"
@@ -203,3 +203,38 @@ def verify_evidence_json(raw, workspace_path=None, *, session_revisions=None):
     if not isinstance(items, list):
         return [INVALID_REFERENCE]
     return [verify_evidence(item, workspace_path, session_revisions=session_revisions) for item in items]
+
+
+def skill_sources(hub, scope, refs):
+    """只读绑定当前项目的原始版本。重新核对撤回、派生链、元数据及文件证据。"""
+    from .lineage import source_edges
+    from .local_state import project_binding
+    from .search import active_sql
+
+    local = hub.local_state.project_snapshot()
+    if scope in local["archived_scopes"]:
+        return None
+    workspace = project_binding(local, scope)["workspace_path"]
+    sources = []
+    with hub.db.read_strict() as db:
+        active = active_sql(db, hub.archive.tombstone_filter())
+        for ref in refs:
+            row = db.execute(f"""SELECT m.*,v.title,v.vuid,v.evidence_json
+                FROM memory m JOIN current_version v USING(mid)
+                WHERE m.mid=? AND v.vuid=? AND m.scope=? AND m.state='active' AND {active}""",
+                             (ref["mid"], ref["vuid"], scope, now())).fetchone()
+            if not row:
+                return None
+            chain = set()
+            for _, raw in source_edges(db, row["mid"]):
+                parent = json.loads(raw)
+                chain.update((parent["mid"], parent["vuid"]))
+            evidence = json.loads(row["evidence_json"])
+            chain.update(item["ref"] for item in evidence)
+            sources.append(dict(mid=row["mid"], vuid=row["vuid"], title=row["title"],
+                                meta=meta_revision(row), evidence=evidence, source_refs=sorted(chain)))
+    for source in sources:
+        for item in source["evidence"]:
+            if not workspace or verify_evidence(item, hub.runtime.external(workspace)) != MATCH:
+                return None
+    return sources

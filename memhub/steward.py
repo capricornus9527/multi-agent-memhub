@@ -19,6 +19,16 @@ from .local_state import project_binding, unique_keys
 from .models import HubError, compact, diagnostic_error, invalid, line, meta_revision, normalize_runtime_errors, now, validate_body
 
 
+def skill_candidate(hub, *, scope, task_family, title, body, environment, sources, generator,
+                    risk="standard", review_after=None):
+    """从明确选择的项目经验生成候选，不经过巡检的事实写入或规则提案流程。"""
+    from .skills import create_candidate
+
+    return create_candidate(hub, scope=scope, task_family=task_family, title=title, body=body,
+                            environment=environment, sources=sources, generator=generator,
+                            risk=risk, review_after=review_after)
+
+
 def _hash(value):
     return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
 
@@ -224,6 +234,10 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
             raise HubError("NOT_CONFIGURED", "本机未启用管家")
         _authorize(hub, state, host)
         choices = _decisions(items)
+        for choice in choices.values():
+            if "body" in choice:
+                from .skills import forbid_export
+                forbid_export(hub, choice["body"])
         with hub.db.read_strict() as db:
             recovered = _recover(db, state)
             current = _snapshot(hub, db, state["scopes"])
@@ -793,6 +807,8 @@ class _Patrol:
         self.save()
 
     def draft(self, entry, body, card):
+        from .skills import forbid_export
+        forbid_export(self.hub, body)
         scope, slot = entry["scope"], "steward.l0"
         if scope == "global" or scope.startswith("domain:"):
             invalid("导航草稿需要项目范围")
@@ -818,6 +834,9 @@ class _Patrol:
             self.recover()
 
     def write(self, row, changes, reason, entry, card=None, *, undo=False):
+        if "body" in changes and not undo:
+            from .skills import forbid_export
+            forbid_export(self.hub, changes["body"])
         archive = "archived" in changes
         method = self.hub.archive_memory if archive else self.hub.supersede
         params = dict(mid=row["mid"], expected_vuid=row["vuid"], reason=reason,

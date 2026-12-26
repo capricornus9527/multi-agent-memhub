@@ -1500,7 +1500,34 @@ def _steward_view(hub, args):
     return data
 
 
+def _skill_write(hub, route, key, body):
+    from . import skills, steward
+
+    if route == "skill_match":
+        if body.keys() != {"scope", "task_family", "environment"} or not isinstance(body["environment"], dict):
+            invalid("预览需要项目、任务族和环境")
+        return dict(items=skills.preview(hub, **body))
+    params = _confirmed(hub, body)
+    if "action" in body:
+        invalid("请使用指定的候选操作")
+    if route == "skills":
+        required = {"scope", "title", "task_family", "environment", "body", "sources", "generator"}
+        if params.keys() - {"risk", "review_after"} != required:
+            invalid("请检查项目、来源、任务族和候选内容")
+        return steward.skill_candidate(hub, **params)
+    if route == "skill_edit" and params.keys() == {"revision", "body"}:
+        return skills.edit(hub, key, **params)
+    if params.keys() == {"revision"}:
+        if route == "skill_approve":
+            return skills.approve(hub, key, confirm=True, **params)
+        if route in ("skill_reject", "skill_withdraw"):
+            return skills.dismiss(hub, key, action=route.removeprefix("skill_"), **params)
+    invalid("只接受当前修订和操作所需字段")
+
+
 def _write(server, route, key, body):
+    if route == "skills" or route.startswith("skill_"):
+        return _skill_write(server.hub, route, key, body)
     if route == "conversation_archive":
         return _archive_write(server.hub, body)
     if route in ("platform_matrix", "platform_migrate"):
@@ -1612,6 +1639,9 @@ def _write(server, route, key, body):
             invalid("须同时提供请求编号和版本标识")
         with hub.db.read_strict() as conn:
             return verify_version(conn, line(body["request_id"], "request_id"), body["vuid"])
+    if route in ("private_draft", "promote", "move-scope") and "body" in body:
+        from .skills import forbid_export
+        forbid_export(hub, body["body"])
     if route == "private_draft":
         fields = {"scope", "kind", "slot", "title", "body", "source", "request_id", "confirm"}
         if (body.keys() - {"force"} != fields or body["confirm"] is not True
@@ -1714,6 +1744,15 @@ def _write(server, route, key, body):
         return undo_inbox_batch(hub.runtime, body["batch_id"], desktop_dir=server.desktop_dir,
                                 on_conflict=body.get("on_conflict", "error"))
     if route == "import_apply":
+        from .importer import parse_import_payload
+        from .skills import forbid_export
+
+        # 导入逐条提交。先按同一解析规则核对整批，避免遇到试验条目前已经写入前缀。
+        for item in parse_import_payload(body):
+            if item.keys() & {"skill_id", "skill_revision", "revision_digest"}:
+                invalid("技能试验对象不能导入正式记忆")
+            if item.get("body") is not None:
+                forbid_export(hub, item["body"])
         return hub.apply_import(body)
     if route in ("promote", "move-scope"):
         required = {"expected_vuid", "target_scope"}
@@ -2084,6 +2123,8 @@ _ROUTES = {
     "/api/catalog/open": ("catalog_open", "POST"),
     "/api/ui-prefs": ("ui_prefs", "GET, POST"),
     "/api/steward": ("steward", "GET, POST"),
+    "/api/skills": ("skills", "GET, POST"),
+    "/api/skills/match": ("skill_match", "POST"),
     "/api/archive": ("conversation_archive", "GET, POST"),
     "/api/about-me": ("about_me", "GET"),
     "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
@@ -2130,6 +2171,10 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/skills/([0-9a-f]{32})", "skill_detail", "GET"),
+    (r"/api/skills/([0-9a-f]{32})/preview", "skill_preview", "GET"),
+    *((r"/api/skills/([0-9a-f]{32})/" + action, "skill_" + action, "POST")
+      for action in ("edit", "reject", "withdraw", "approve")),
     (r"/api/pet/(.+)", "pet_resource", "GET"),
     (r"/api/roundtable/meetings/([0-9a-f]{32})/ingest", "rt_ingest", "POST"),
     (r"/api/roundtable/meetings/([0-9a-f]{32})/interject", "rt_interject", "POST"),
@@ -2327,6 +2372,15 @@ class _Handler(BaseHTTPRequestHandler):
                 data = rule_slimming(hub, redact=_config_label)
             elif route == "steward":
                 data = _steward_view(hub, args)
+            elif route == "skills":
+                from .skills import list_candidates
+                data = dict(items=list_candidates(hub))
+            elif route in ("skill_detail", "skill_preview"):
+                from .skills import details
+                data = details(hub, key)
+                if route == "skill_preview":
+                    data = {k: data[k] for k in ("revision", "content_hash", "status", "sources_valid",
+                                                "summary", "receipts", "approval")}
             elif route == "conversation_archive":
                 data = _archive_view(hub, args)
             elif route == "project_rules":

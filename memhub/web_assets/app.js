@@ -5154,6 +5154,82 @@ function stewardButton(title, submit, cls) {
   }, cls);
 }
 
+function skillCard(box, item) {
+  const labels = {candidate:'待验证', verified_local:'本机已验证', rejected:'已拒绝',
+    withdrawn:'已撤回', paused_on_failure:'验证失败，已暂停'};
+  const closed = item.status === 'withdrawn' || item.status === 'rejected';
+  const pending = item.status === 'candidate' && item.summary.eligible && item.sources_valid;
+  const status = closed ? labels[item.status] : !item.sources_valid ? '到期或来源失效' :
+    item.status === 'verified_local' && !item.summary.eligible ? '回执失效' :
+    pending ? '待本人批准' : labels[item.status];
+  const url = '/api/skills/' + item.skill_id;
+  const hint = text => el('p', 'hint', text);
+  const env = Object.keys(item.environment).map(k => k + ' ' + item.environment[k]).join('、');
+  box.replaceChildren(el('summary', '', item.title + ' · ' + status),
+    hint(item.scope + ' · ' + item.task_family + ' · ' + env));
+  const sources = el('details');
+  sources.appendChild(el('summary', '', '查看来源（' + item.sources.length + '）'));
+  item.sources.forEach(s => {
+    sources.appendChild(hint(s.title + ' · 记忆 ' + s.mid + ' · 版本 ' + s.vuid));
+    s.evidence.forEach(ref => sources.appendChild(hint(ref.ref)));
+  });
+  const label = el('label', '', '步骤与约束'), editor = el('textarea', 'textarea');
+  editor.value = item.body;
+  editor.rows = 4;
+  editor.readOnly = closed || !state.overview.writable;
+  label.appendChild(editor);
+  const actions = el('div', 'row wrap gap-xs'), report = el('div');
+  box.append(sources, label, actions, report);
+  actions.appendChild(stewardButton('查看验证回执', async () => {
+    const data = await api(url + '/preview');
+    if (data.revision !== item.revision) throw new Error('正文已更新，请重新打开试验区。');
+    const sum = data.summary;
+    const rate = sum.pass_rate === null ? '' : ' · 通过率 ' + Math.round(sum.pass_rate * 100) + '%';
+    report.replaceChildren(hint('独立成功 ' + sum.passes + ' 次 · 正确拒用 ' + sum.counterexamples +
+      ' 次 · 失败 ' + sum.failures.length + ' 次' + rate));
+    const verdict = {pass:'通过', counterexample:'正确拒用', fail:'失败'};
+    data.receipts.forEach(r => report.appendChild(hint([verdict[r.verdict], r.task_id,
+      '根任务 ' + r.root_task_id, r.issuer, fmtDate(r.issued_at, true), r.reason].filter(Boolean).join(' · '))));
+    if (!data.receipts.length) report.appendChild(hint('尚无回执。需完成两次独立验证，并正确拒用一个反例。'));
+  }));
+  if (editor.readOnly) return;
+  function action(title, name, message) {
+    return actions.appendChild(btn(title, () => {
+      if (name === 'approve' && editor.value !== item.body) return;
+      const params = {revision:item.revision, confirm:true};
+      if (name === 'edit') params.body = editor.value;
+      confirmAction(title, message, async () => {
+        const updated = await api(url + '/' + name, params);
+        skillCard(box, updated);
+      });
+    }));
+  }
+  action('保存修改', 'edit', '正文改变后，旧回执仅供追溯，新正文需要重新验证。');
+  if (pending) {
+    const approve = action('批准本机预览', 'approve', '请核对本次验证回执。仅批准已保存的这一版正文。');
+    editor.oninput = () => {
+      approve.disabled = editor.value !== item.body;
+      approve.title = approve.disabled ? '正文有未保存的改动，请先保存并重新验证。' : '';
+    };
+  }
+  if (item.status === 'candidate') action('拒绝', 'reject', '拒绝后将停止试验，并保留记录。');
+  action('撤回', 'withdraw', '撤回后将停止预览，并保留记录。');
+}
+
+$('skillTrials').ontoggle = async function () {
+  if (!this.open) return;
+  const list = $('skillList');
+  list.replaceChildren(el('p', 'hint', '正在读取本机候选…'));
+  try {
+    const data = await api('/api/skills');
+    list.replaceChildren();
+    if (!data.items.length) list.appendChild(el('p', 'hint', '还没有候选。'));
+    data.items.forEach(item => skillCard(list.appendChild(el('details')), item));
+  } catch (err) {
+    list.replaceChildren(el('p', 'hint', err.message));
+  }
+};
+
 const externalOperationLabels = {create:'新增', revise:'修订', withdraw:'撤回'};
 
 function externalSource(item) {

@@ -331,6 +331,10 @@ svg {
 }
 #stewardPanel { background: linear-gradient(120deg, var(--card), var(--surface)); }
 .steward-heading { display: grid; gap: 3px; }
+#skillTrials summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+#skillTrials .hint, #skillList { margin-top: 8px; overflow-wrap: anywhere; }
+#skillList > details { padding: 10px 0; border-top: 1px solid var(--border); }
+#skillList textarea { margin-top: 6px; }
 #modelCards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
 #builtinCards > .card, #modelCards > .card { gap: 8px; }
 #modelCards > .card label:has(> input:not([type="checkbox"]), > select),

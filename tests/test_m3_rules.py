@@ -76,6 +76,61 @@ class RulesTests(HubCase):
         rules.set_policy(self.hub, "strict")
         self.assertEqual(self.write()["op_id"], self.write()["op_id"])
 
+    def test_trials_never_reach_rules_or_native_skills(self):
+        from memhub import steward
+        from tests.test_skills_v14 import seed, validate
+
+        params = seed(self.hub)
+        rules.set_policy(self.hub, "strict")
+        pending = self.write(params["body"])["op_id"]
+        item = steward.skill_candidate(self.hub, **params)
+        with self.assertRaises(HubError):
+            rules.confirm(self.hub, pending)
+        for candidate in (item, validate(self.hub, item)):
+            for text in (candidate, candidate["body"], "规则：" + candidate["body"], "引用 " + candidate["skill_id"]):
+                with self.assertRaises(HubError):
+                    self.write(text)
+        self.assertEqual(self.path.read_bytes(), self.before)
+        directory = self.root.parent / ".gemini" / "skills" / "demo"
+        directory.mkdir(parents=True)
+        self.hub.create_project("技能目录", str(directory))
+        (directory / "AGENTS.md").write_bytes(self.before)
+        with self.assertRaisesRegex(HubError, "技能目录"):
+            rules.propose_or_apply(self.hub, workspace_path=str(directory), zone="project",
+                                   content="常规内容", change="explicit", reason="测试")
+        self.assertEqual((directory / "AGENTS.md").read_bytes(), self.before)
+        self.assertFalse((directory / "SKILL.md").exists())
+
+    def test_confirmation_checks_candidate_spanning_unchanged_lines(self):
+        from memhub import steward
+        from tests.test_skills_v14 import seed
+
+        rules.set_policy(self.hub, "strict")
+        body = "旧规则\n新增步骤"
+        pending = self.write(body)["op_id"]
+        steward.skill_candidate(self.hub, **dict(seed(self.hub), body=body))
+        with self.assertRaisesRegex(HubError, "试验"):
+            rules.confirm(self.hub, pending)
+        self.assertEqual(self.path.read_bytes(), self.before)
+
+    def test_ordinary_skills_directory_and_configured_host(self):
+        for name, root in (("普通项目", self.root.parent / "work"), ("配置宿主", self.path.parent),
+                           ("嵌套宿主", self.root.parent / ".gemini" / "antigravity")):
+            folder = root / "skills" / "ordinary"
+            folder.mkdir(parents=True)
+            self.hub.create_project(name, str(folder))
+            target = folder / "AGENTS.md"
+            target.write_bytes(b"old")
+            args = dict(workspace_path=str(folder), zone="project", change="explicit", reason="测试",
+                        content="普通项目约定", expected_sha256=sha256(b"old").hexdigest())
+            if name == "普通项目":
+                rules.propose_or_apply(self.hub, **args)
+                self.assertEqual(target.read_text("utf-8"), "普通项目约定")
+            else:
+                with self.assertRaisesRegex(HubError, "技能目录"):
+                    rules.propose_or_apply(self.hub, **args)
+                self.assertEqual(target.read_bytes(), b"old")
+
     def test_invalid(self):
         for data in (b"\xff", self.before.replace(b":END", b":START"), self.before + b"\x60\x60\x60",
                      self.before.replace(b":END", b":EN")):

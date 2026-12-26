@@ -48,7 +48,7 @@ FILES = frozenset({
         budget catalog cli cloud cloud_devices cloud_history config consolidation context_pack
         coordination db evidence external_agent history history_sources importer inbox installation launcher lineage local_state
         markdown mcp_server migration migration_db migration_files migration_snippets models platforms
-        model_catalog patrols platform_sync rules_writer
+        model_catalog patrols platform_sync rules_writer skills skill_validation
         portable prompt_drift prompts receipts retention scope search service steward sync tunnel_manager updates version web"""),
     *_py("memhub/roundtable", "__init__ adapters clipboard_relay engine participant protocol store web_api win_job"),
     *("memhub/web_assets/" + name for name in ("app.css", "app.js", "icon.ico", "index.html",
@@ -70,7 +70,7 @@ _CREDENTIAL = re.compile(
     rb"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----|(?:github_pat_|gh[pousr]_|sk-(?:proj-)?|Bearer )[\w-]{24,}"
     rb'|"(?:access_token|refresh_token|api_key|client_secret|password)"\s*:\s*"[^"]{12,}"', re.I)
 _PRIVATE = re.compile(r"(^|/)(?:data|views|\.venv|\.codex|\.git|backups|sessions|__pycache__|\.test-[^/]+)(/|$)"
-                      r"|(^|/)(?:\.env[^/]*|auth\.json|local_state\.json|ui_prefs\.json|platforms\.json)$"
+                      r"|(^|/)(?:\.env[^/]*|auth\.json|local_state\.json|skill_trials\.json|ui_prefs\.json|platforms\.json)$"
                       r"|\.(?:sqlite3?|db|db3|bak|jsonl|lnk|key|pem|log|tmp|pyc|lock|recovery)(?:-.+)?$", re.I)
 
 
