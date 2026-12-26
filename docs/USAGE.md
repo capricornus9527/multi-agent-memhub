@@ -15,7 +15,7 @@ $py = '.\.venv\Scripts\python.exe'
 & $py -B -u -X utf8 hub.py config generate
 ```
 
-`init` 可重复执行。默认使用系统用户的本地应用数据目录下的 MemHub，`--root <用户目录绝对路径>` 放在子命令前。程序与用户根不能互相包含。`config generate` 生成两个内置接入片段，`--all` 使用登记的偏好，均携带实际用户根。
+`init` 可重复执行。默认用户根为 `%LOCALAPPDATA%\MemHub`，`--root <用户目录绝对路径>` 放在子命令前。程序与用户根不能互相包含。`config generate` 生成两个内置接入片段，`--all` 使用登记的偏好，均携带实际用户根。
 
 **首次从 v3 升到 v4 前，先关闭所有客户端中正在运行的旧版 v3 MCP 进程。** v3 没有架构守卫，继续写入会触发 SQL 错误。V1 在迁移暂存副本逐级升级并核验恢复点。原有 `mid` 和 `vid` 保留，每版补齐跨机标识 `vuid`。升级后用新版重启各客户端的忆桥 MCP。
 

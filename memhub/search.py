@@ -11,8 +11,34 @@ from .budget import HAN, _center, fold_text, pack, select_groups, validate_budge
 from .models import KINDS, compact, expiration, invalid, line, meta_revision, now, validate_body, validate_tags
 
 PINNED_HEADING = "⚠️ 已排除方案与硬红线"
-# 独立召回与白纸冷审共用，先于候选排名、计数和预算分配。
-INDEPENDENT_SQL = """m.kind<>'handoff' AND m.state IN ('active','implemented')
+# 兼容用户亲自修订并注明理由的否决决定，仅在本机作为负向约束展示。
+_GUARD = "(m.pinned=1 OR m.constraint_level IN ('core','redline'))"
+_VETO = f"""(m.state='rejected' AND ({_GUARD} OR
+    (m.kind='decision' AND v.supersedes IS NOT NULL AND v.actor IN ('user','human') AND trim(v.reason)<>'')))"""
+_CURRENT_STATE = "m.state IN ('active','implemented')"
+# 管家也会对既有事实做复查、纠错和回滚。普通模式保留此类修订，冷审从严排除。
+_SOURCE = """(m.slot IS NULL OR (m.slot NOT LIKE 'steward.%' AND m.slot NOT LIKE 'draft.%'
+    AND m.slot NOT LIKE 'inference.%' AND m.slot NOT LIKE 'dreaming.%'))
+    AND v.actor NOT LIKE 'dreaming/%' AND v.actor NOT LIKE 'inference/%' AND v.actor NOT LIKE 'draft/%'
+    AND (v.actor NOT LIKE 'steward/%' OR v.supersedes IS NOT NULL)"""
+LOCAL_SQL = f"{_SOURCE} AND ({_CURRENT_STATE} OR {_VETO})"
+# 只有召回和简报能显式标出待确认提示。到期设想不进入正向事实或外发材料。
+REVIEW_NOTICE = "待确认，已到复查期，勿作为结论"
+LOCAL_RECALL_SQL = f"""{_SOURCE} AND ({_CURRENT_STATE} OR {_VETO} OR
+    (m.state='considering' AND {_GUARD} AND v.review_after<=?))"""
+OUTBOUND_SQL = f"{_SOURCE} AND {_CURRENT_STATE}"
+# 仅允许管家沿未改变语义的版本链追溯到人工版本。遇到自创、改写或断链即停止。
+_MAINTAINED = """EXISTS (
+    WITH RECURSIVE origin(vid,actor,supersedes) AS (
+        SELECT v.vid,v.actor,v.supersedes
+        UNION ALL
+        SELECT p.vid,p.actor,p.supersedes FROM origin o JOIN version p ON p.vid=o.supersedes
+        WHERE o.actor LIKE 'steward/%' AND p.mid=v.mid AND p.title=v.title AND p.body=v.body
+          AND p.tags_json=v.tags_json AND p.evidence_json=v.evidence_json
+    )
+    SELECT 1 FROM origin WHERE actor IN ('user','human'))"""
+INDEPENDENT_SQL = f"""{OUTBOUND_SQL} AND (v.actor NOT LIKE 'steward/%' OR {_MAINTAINED})
+    AND m.kind<>'handoff'
     AND m.slot IS NOT 'user_card'
     AND coalesce(m.slot,'') NOT GLOB 'prompt.*'
     AND coalesce(m.slot,'') NOT GLOB 'profile.*'
@@ -112,16 +138,43 @@ def _queries(query):
             set(identifiers), [*phrases, *words, *singles])
 
 
-def _filters(scope, include_global, kinds, tags, clock):
-    where = ["m.archived_at IS NULL", "(v.expires_at IS NULL OR v.expires_at > ?)"]
+def tombstone_sql(conn, tombstones):
+    if tombstones is None:
+        return "1"
+    from .lineage import retracted_descendants
+    blocked = retracted_descendants(conn, tombstones)
+    if not tombstones and not blocked:
+        return "1"
+
+    def blocks_memory(mid, slot, vuid, title, body, evidence):
+        return mid in blocked or tombstones.blocks_memory(mid, slot, vuid, title, body, evidence)
+
+    conn.create_function("memhub_tombstoned", 6, blocks_memory if blocked else tombstones.blocks_memory,
+                         deterministic=True)
+    return "NOT memhub_tombstoned(m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json)"
+
+
+def active_sql(conn, tombstones):
+    """当前可生效的内容。调用方绑定参考时钟并按入口追加范围与共享权限。"""
+    return f"""m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)
+               AND {OUTBOUND_SQL} AND {tombstone_sql(conn, tombstones)}"""
+
+
+def _filters(scope, include_global, kinds, tags, clock, policy="1", allowed="1"):
+    where = ["m.archived_at IS NULL", "(v.expires_at IS NULL OR v.expires_at > ?)", policy, allowed]
     params = [clock]
+    if policy == LOCAL_RECALL_SQL:
+        params.append(clock)
     if scope != "global" and include_global:
-        where.extend(["m.scope IN (?, 'global')", """
+        # 仅生效且来源有效的项目条目有覆盖权。提示、否决和历史可见性均不扩大覆盖权。
+        override = INDEPENDENT_SQL if policy == INDEPENDENT_SQL else OUTBOUND_SQL
+        where.extend(["m.scope IN (?, 'global')", f"""
             (m.scope <> 'global' OR m.slot IS NULL OR NOT EXISTS (
-                SELECT 1 FROM memory p JOIN current_version c ON p.mid=c.mid
-                WHERE p.scope=? AND p.kind=m.kind AND p.slot=m.slot
-                  AND p.archived_at IS NULL
-                  AND (c.expires_at IS NULL OR c.expires_at > ?)))"""])
+                SELECT 1 FROM (
+                    SELECT m.kind,m.slot FROM memory m JOIN current_version v USING(mid)
+                    WHERE m.scope=? AND m.archived_at IS NULL
+                      AND (v.expires_at IS NULL OR v.expires_at > ?) AND {override} AND {allowed}
+                ) p WHERE p.kind=m.kind AND p.slot=m.slot))"""])
         params.extend((scope, scope, clock))
     else:
         where.append("m.scope=?")
@@ -303,9 +356,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
                               or any(k not in KINDS for k in kinds)):
         invalid("kinds 必须是有效的类型列表")
-    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
-        invalid("query 最长 512 字且不能含有 NUL")
-    query = normalize("NFKC", query).strip()
+    query = validated_query(query)
     clock = now() if reference_time is None else expiration(reference_time)
     if not clock:
         invalid("评测参考时间不能为空")
@@ -401,7 +452,8 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
     """分组前只取排序字段，避免把 FTS 全部候选的正文和证据读入内存。"""
     groups = dict(constraint=[], related=[], handoff=[], review=[])
     reasons = {}
-    for r in conn.execute("""SELECT v.vid,v.tags_json,v.review_after,m.kind,m.constraint_level,m.mid,
+    for r in conn.execute(f"""SELECT v.vid,v.tags_json,v.review_after,m.kind,m.constraint_level,m.mid,
+                {_VETO} AS veto,m.pinned,m.state,
                 v.importance,coalesce(u.recall_count,0) AS hits
             FROM json_each(?) ids JOIN version v ON v.vid=ids.value JOIN memory m USING(mid)
             LEFT JOIN memory_usage u USING(mid)""", (compact(list(scores)),)):
@@ -410,7 +462,13 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
         path = bool(query and _path_hit(json.loads(r["tags_json"]), query))
         if vid in successors:
             group, reason = "related", "历史命中"
-        elif level != "none":
+        elif r["veto"]:
+            group, reason = "constraint", "已否决，禁止采用"
+        elif r["state"] == "considering" and due and (level != "none" or r["pinned"]):
+            group, reason = "review", REVIEW_NOTICE
+        elif r["state"] not in ("active", "implemented"):
+            group, reason = "related", "历史状态"
+        elif level != "none" or r["pinned"]:
             group, reason = "constraint", "红线" if level == "redline" else "核心约束"
         elif r["kind"] == "handoff":
             group, reason = "handoff", "续作交接" if mode == "resume" else "交接"
@@ -424,7 +482,7 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
             order = (level == "redline", scores[vid], r["mid"])
         else:
             if variant == "weighted":
-                if path:
+                if path and r["state"] != "considering":
                     scores[vid] *= 1.6
                     reason = "路径命中"
                 if due and level != "redline":
@@ -439,10 +497,16 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
     return select_groups(groups, limit), reasons
 
 
+def validated_query(query):
+    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
+        invalid("query 最长 512 字且不能含有 NUL")
+    return normalize("NFKC", query).strip()
+
+
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
            variant="weighted", reference_time=None, extra_meta=None, archived_scopes=(),
-           mode="normal", detail="full", exclude_vuids=(), tombstones=None):
+           mode="normal", detail="full", exclude_vuids=(), tombstones=None, partial_full=None):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
     if mode not in ("normal", "resume", "independent") or detail not in ("full", "summary"):
@@ -456,22 +520,20 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         invalid("kinds 必须是有效的类型列表")
     if variant not in ("unicode61", "trigram", "rrf", "weighted"):
         invalid("未知的检索方式")
-    if not isinstance(query, str) or len(query) > 512 or "\0" in query:
-        invalid("query 最长 512 字且不能含有 NUL")
-    query = normalize("NFKC", query).strip()
+    query = validated_query(query)
     clock = now() if reference_time is None else expiration(reference_time)
     if not clock:
         invalid("评测参考时间不能为空")
-    filters, params = _filters(scope, include_global, kinds, validate_tags(tags), clock)
     if mode == "independent":
-        filters += " AND " + INDEPENDENT_SQL
         include_superseded = False
+        policy = INDEPENDENT_SQL
+    else:
+        policy = "1" if include_superseded else LOCAL_RECALL_SQL
+    filters, params = _filters(scope, include_global, kinds, validate_tags(tags), clock, policy,
+                               tombstone_sql(conn, tombstones))
     if exclude_vuids:
         filters += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
         params.append(compact(exclude_vuids))
-    if tombstones:
-        conn.create_function("memhub_tombstoned", 6, tombstones.blocks_memory, deterministic=True)
-        filters += " AND NOT memhub_tombstoned(m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json)"
     successors = {}
     if query:
         terms, tri, identifiers, needles = _queries(query)
@@ -490,7 +552,7 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         for vid, score in conn.execute(f"""
                 SELECT v.vid, {_WEIGHT_SQL} AS score FROM memory m JOIN current_version v USING(mid)
                 LEFT JOIN memory_usage u USING(mid)
-                WHERE m.constraint_level='none' AND {filters} AND {pool}
+                WHERE m.constraint_level='none' AND m.pinned=0 AND {filters} AND {pool}
                 ORDER BY score * (1 + min(20, coalesce(u.recall_count,0)) / 100.0) DESC, v.vid DESC LIMIT ?
                 """, (clock, *params, *bounds, limit)):
             scores.setdefault(vid, score / 100 if query else score)
@@ -510,11 +572,18 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
             successors[vid] = successor
             scores[vid] = score
     # 红线不依赖全文命中，仍须遵守作用域覆盖、标签、类型和过期规则。历史版本不置顶。
-    constraint = "m.constraint_level='redline'" if mode == "independent" else "m.constraint_level<>'none'"
+    # 先仅凭 memory 列缩小候选，避免每次无关查询都为全项目读取版本和证据。
+    # 非置顶的旧否决决定还须通过 LOCAL_SQL 中的修订来源检查。
+    if mode == "independent":
+        constraint = "m.constraint_level='redline'"
+    elif include_superseded:
+        constraint = _GUARD
+    else:
+        constraint = f"({_GUARD} OR (m.kind='decision' AND m.state='rejected'))"
     pinned = {r[0] for r in conn.execute(f"""
         SELECT v.vid FROM memory m JOIN current_version v USING(mid)
         WHERE {constraint} AND {filters}
-        ORDER BY m.constraint_level DESC, v.importance DESC, m.mid DESC LIMIT ?
+        ORDER BY (m.state='considering'),m.constraint_level DESC, v.importance DESC, m.mid DESC LIMIT ?
     """, (*params, limit))}
     for vid in pinned:
         scores.setdefault(vid, 0.0)
@@ -537,4 +606,5 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         rows.append(row)
     if any(group == "constraint" for group, _ in selection):
         extra_meta = dict(extra_meta or {}, pinned_heading=PINNED_HEADING)
-    return pack(rows, needles, token_budget, budget_mode, extra_meta, groups=[k for k, _ in selection])
+    return pack(rows, needles, token_budget, budget_mode, extra_meta, groups=[k for k, _ in selection],
+                partial_full=partial_full)

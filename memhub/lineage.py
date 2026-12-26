@@ -4,6 +4,47 @@ import re
 from .models import HubError, compact, invalid, is_uuid4
 
 
+def edges(db):
+    return [tuple(row) for row in db.execute("""
+        SELECT substr(key,9,32),json_extract(text_val,'$.mid'),json_extract(text_val,'$.vuid')
+        FROM hub_meta WHERE key GLOB 'derived:*' ORDER BY key""")]
+
+
+def propagate_retractions(edges, mids, versions, beliefs):
+    """快照和实时读取共用。直接纠错仅命中源版本，再沿派生链传播，环只处理一次。"""
+    children = {}
+    for child, parent, vuid in edges:
+        children.setdefault(parent, []).append(child)
+        if parent in beliefs or vuid in versions or vuid in beliefs:
+            mids.add(child)
+    todo = list(mids)
+    while todo:
+        for child in children.get(todo.pop(), ()):
+            if child not in mids:
+                mids.add(child)
+                todo.append(child)
+
+
+def retracted_descendants(conn, stones):
+    links = edges(conn)
+    if not links:
+        return set()
+    # 只核验关系指向的具体源版本，避免将纠错前的失效标记套用到新版本。
+    versions = set()
+    # 档案未初始化或墓碑尚未发布时，主库仍能判定源正文是否已被纠正。
+    # 仅改复查期的版本保留原来源资格，不按 mid 一并撤回后来更正的版本。
+    for row in conn.execute("""SELECT m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json,
+                (v.title<>head.title OR v.body<>head.body OR m.state IN ('rejected','deferred')) AS obsolete
+            FROM json_each(?) ids JOIN version v ON v.vuid=ids.value JOIN memory m USING(mid)
+            JOIN current_version head ON head.mid=v.mid""",
+            (compact(sorted({vuid for _, _, vuid in links})),)):
+        if row["obsolete"] or stones.blocks_memory(*row[:6]):
+            versions.add(row["vuid"])
+    mids = set()
+    propagate_retractions(links, mids, versions, stones.beliefs)
+    return mids
+
+
 def link(conn, child, mid, vuid):
     if child != mid:
         conn.execute("INSERT INTO hub_meta(key,text_val) VALUES(?,?) ON CONFLICT(key) DO NOTHING",

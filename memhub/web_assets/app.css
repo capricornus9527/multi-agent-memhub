@@ -358,10 +358,25 @@ svg {
   align-items: center;
   gap: 6px;
 }
-#archiveSearch > label, #backupForm > label {
+#archiveSearch {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: end;
+}
+.archive-dates {
+  grid-column: span 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+#archiveSearch > label, #archiveSearch .archive-dates label, #backupForm > label {
   display: flex;
   flex-direction: column;
   gap: 5px;
+}
+#archiveSearch label:has(> :is(select, input:not([type=checkbox]))) { align-items: stretch; }
+@media (max-width: 660px) {
+  #archiveSearch { grid-template-columns: 1fr; }
+  .archive-dates { grid-column: auto; }
 }
 .row { display: flex; align-items: center; gap: 8px; }
 .wrap { flex-wrap: wrap; }
@@ -808,6 +823,9 @@ svg {
   gap: 10px;
 }
 .tool-tile {
+  min-height: 100px;
+  min-width: 0;
+  white-space: normal;
   text-align: left;
   background: var(--card);
   border: 1px solid var(--border);
@@ -827,7 +845,7 @@ svg {
   background: var(--primary-soft);
 }
 .tool-tile strong { font-size: 13px; }
-.tool-tile small { font-size: 11.5px; color: var(--muted); line-height: 1.35; }
+.tool-tile small { flex-shrink: 0; font-size: 11.5px; color: var(--muted); line-height: 1.5; }
 .placeholder-tile {
   border-style: dashed;
   background: transparent;

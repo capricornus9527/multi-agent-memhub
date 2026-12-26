@@ -276,4 +276,4 @@ Qoder CN 可通过 `QODER_DATA_DIR` 指定包含 `AppData/main.sqlite` 的目录
 
 角色状态来自本机进程名、桌宠事件和 Codex 本地会话遥测。Codex 额度只取有效窗口的用量百分比、窗口长度和重置时间；缺少有效额度或平台不支持时，页面自动隐藏额度条。采集器跳过凭据文件，桌宠快照不包含对话正文。桌宠配置、事件和快照保存在当前数据根的 `data/pet/`。工位随在场阵容排成两排。
 
-仅在桌宠已启用时，打开 MemHub 管理台会自动启动后台采样器和桌面浮窗，运行 `pet desktop start` 也会补启采样器。本次只开管理台可用 `web --no-pet`。查询 `pet desktop status` 只读查看当前状态。浮窗读取采样器的快照，缺少运行中的采样器时使用只读内存采样。缩放与拖动位置分别保存在 `config.json` 的 `desktop_scale` 和 `desktop_positions`。迷你小帮手、物理和自主散步开关分别保存在 `desktop_mini_helper`、`desktop_physics` 和 `desktop_stroll`，均默认开启。
+仅在桌宠已启用时，打开忆桥 MemoBridge 管理台会自动启动后台采样器和桌面浮窗，运行 `pet desktop start` 也会补启采样器。本次只开管理台可用 `web --no-pet`。查询 `pet desktop status` 只读查看当前状态。浮窗读取采样器的快照，缺少运行中的采样器时使用只读内存采样。缩放与拖动位置分别保存在 `config.json` 的 `desktop_scale` 和 `desktop_positions`。迷你小帮手、物理和自主散步开关分别保存在 `desktop_mini_helper`、`desktop_physics` 和 `desktop_stroll`，均默认开启。

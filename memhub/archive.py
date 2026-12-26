@@ -331,6 +331,9 @@ class Archive:
             return "unchanged"
         turns = row.pop("turns")
         keep_display = old and (old["title_locked"] or old["title_raw"] == row["title_raw"])
+        if old and not keep_display and platform in ("antigravity", "codex"):
+            from .title_patrol import reconcile_host_title
+            keep_display = reconcile_host_title(db, cid, row["title_raw"])
         title = old["title_display"] if keep_display else row["title_raw"]
         values = dict(row, cid=cid, platform=platform, surface=surface, account_sig=sig,
                       content_hash=digest, title_display=title, miss_count=0,

@@ -19,6 +19,7 @@ DEFAULT_SERVER_NAME = "capricornus_memobridge"
 LEGACY_SERVER_NAME = "memhub"
 RESERVED_NAMES = frozenset({"platforms", "con", "prn", "aux", "nul"} |
                            {f"{prefix}{i}" for prefix in ("com", "lpt") for i in range(1, 10)})
+ANTIGRAVITY_HOST_ARGS = ("--host-platform", "antigravity", "--host-surface", "desktop")
 _REGISTRY = "platforms.json"
 _LOCK = ".platforms.lock"
 _SETTINGS = ("name", "format", "server_name", "agent", "notes")
@@ -224,6 +225,19 @@ def _quote_ps(value):
     return "'" + re.sub("['‘’‚‛]", lambda match: match[0] * 2, value) + "'"
 
 
+def title_writeback_host(root, agent, host_platform):
+    """显式平台优先。旧片段仅在操作者名称未被其他平台注册时兼容。"""
+    if host_platform is not None:
+        return host_platform == "antigravity"
+    if agent.lower() != "antigravity":
+        return False
+    try:
+        return not any(key != "antigravity" and item["agent"].lower() == "antigravity"
+                       for key, item in _read(root).items())
+    except (HubError, OSError):
+        return False
+
+
 def render_snippet(platform, *, fmt=None, root=None):
     paths = runtime(root)
     item = _platform(platform)
@@ -247,6 +261,8 @@ def render_snippet(platform, *, fmt=None, root=None):
     else:
         args = ["-B", "-u", "-X", "utf8", script, *paths.arguments(), "mcp"]
     config = dict(command=py, args=[*args, "--agent", agent])
+    if key == "antigravity":
+        config["args"].extend(ANTIGRAVITY_HOST_ARGS)
     if fmt == "mcp_json":
         text = json.dumps({"mcpServers": {server: config}}, indent=2, ensure_ascii=False)
         return key + ".json", text + "\n", "utf-8"

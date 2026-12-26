@@ -369,12 +369,6 @@ def _file_sources(hub, state):
                     yield f"rules/imported/{hub.device_id}/{host}/" + path.relative_to(directory).as_posix(), path
 
 
-def _edges(db):
-    return [tuple(row) for row in db.execute("""
-        SELECT substr(key,9,32),json_extract(text_val,'$.mid'),json_extract(text_val,'$.vuid')
-        FROM hub_meta WHERE key GLOB 'derived:*' ORDER BY key""")]
-
-
 def _objects(hub, skipped):
     from .portable import scan_secret_hits
     state = hub.local_state.read_readonly()
@@ -383,7 +377,7 @@ def _objects(hub, skipped):
     with hub.db.read() as db:
         if db.execute("SELECT 1 FROM sync_conflict WHERE resolved_at IS NULL").fetchone():
             invalid("请先解决主库同步冲突")
-        yield "projects", "", _encode(dict(bindings=bindings, prefs=state["project_prefs"], edges=_edges(db),
+        yield "projects", "", _encode(dict(bindings=bindings, prefs=state["project_prefs"], edges=lineage.edges(db),
                                            scopes=_rows(db, "scope_meta", "ORDER BY scope")))
         for row in db.execute("SELECT * FROM memory ORDER BY mid"):
             versions = _rows(db, "version", "WHERE mid=? ORDER BY rev", (row["mid"],))
@@ -512,13 +506,7 @@ class _Suppression(TombstoneFilter):
             self.mids.add(memory["mid"])
 
     def propagate(self, edges):
-        # 派生关系可跨多跳或形成环。对纠错只阻断引用旧版本的子项。
-        previous = -1
-        while previous != len(self.mids):
-            previous = len(self.mids)
-            self.mids.update(child for child, parent, vuid in edges if
-                             parent in self.mids or parent in self.beliefs or
-                             vuid in self.versions or vuid in self.beliefs)
+        lineage.propagate_retractions(edges, self.mids, self.versions, self.beliefs)
 
     def blocked(self, memory, version):
         return self.blocks_memory(memory["mid"], memory["slot"], version["vuid"], version["title"],
@@ -546,7 +534,7 @@ def guard_snapshot(hub, directory, conn, *, vuid=None):
                 suppression.versions.add(row["vuid"])
         current = dict(conn.execute("SELECT vuid,mid FROM current_version"))
         suppression.mids.update(current[k] for k in suppression.versions if k in current)
-        suppression.propagate(_edges(conn))
+        suppression.propagate(lineage.edges(conn))
         if vuid is not None:
             selected = conn.execute("SELECT mid FROM version WHERE vuid=?", (vuid,)).fetchone()
             if vuid not in suppression.versions and selected and selected[0] not in suppression.mids:
@@ -754,4 +742,3 @@ def restore_machine(cloud_dir, passphrase_or_code, *, target_root, expected_cloc
     if overlaps(target, _root(source, cloud_dir).parent):
         invalid("恢复目录不能与云盘重叠")
     return _recover(source, cloud_dir, passphrase_or_code, target, expected_clock, device_id)
-

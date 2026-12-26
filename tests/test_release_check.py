@@ -168,6 +168,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue({"desktop/Window.cs", "tools/render_icon.ps1", "tools/build_desktop.py",
                          "desktop/Shim.cs", "desktop/McpShim.cs", "desktop/Layout.cs",
                          "desktop/Updater.cs", "tests/test_desktop_updater.py"} <= names)
+        self.assertIn("tests/test_v13_writeback.py", report["source_only"])
+        self.assertIn("tests/test_v13_writeback.py", names)
         self.assertFalse(release_check.FILES.intersection(report["source_only"]))
         self.assertFalse(any(name.startswith(("data/", "views/", "integrations/", ".build/", "dist/"))
                              or name.endswith((".sqlite3", ".log", ".lnk")) for name in names))

@@ -13,6 +13,7 @@ import uuid
 
 from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, local_app_data_path
 from .context_pack import filter_outbound_rows, redact_outbound_text
+from .search import OUTBOUND_SQL, tombstone_sql
 from .coordination import read_state, save_state
 from .db import file_lock
 from .models import (HubError, KINDS, REQUIRED_SLOT, compact, evidence_json, invalid, is_uuid4,
@@ -41,11 +42,12 @@ _TARGET = {"mid", "expected_vuid", "expected_meta"}
 _FIELDS = {"create": set(_EDIT) | {"kind", "slot"}, "revise": set(_EDIT) | _TARGET,
            "withdraw": _TARGET | {"reason"}}
 _HEAD = "FROM memory m JOIN current_version v USING(mid)"
-_ACTIVE = "m.visibility='shareable' AND m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)"
+_ACTIVE = f"{OUTBOUND_SQL} AND m.visibility='shareable' AND m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)"
 _PROJECTION = """m.mid,m.scope,m.kind,m.slot,m.visibility,m.pinned,m.archived_at,
     m.meta_updated_at,m.meta_device,m.constraint_level,m.state,v.vuid,v.title,v.body,
     v.tags_json,v.reason,v.evidence_json,v.created_at"""
 _CONFLICT = "提案的目标、槽位或授权已发生变化，请刷新后重新确认"
+_CONFLICT_HINT = "冲突提案无法一键采纳，也不可精核。请先忽略，再在本机核对最新内容，或让外部助手重读最新版本后重提。"
 _UNSET = object()
 
 
@@ -181,23 +183,25 @@ def _redact(value):
     return redact_outbound_text(value)[0]
 
 
-def _project(row):
+def _project(row, stones):
     item = {key: row[key] for key in ("mid", "vuid", "kind", "created_at")}
     item.update({key: _redact(row[key]) for key in ("scope", "title", "body", "reason")})
     item["slot"] = redact_outbound_text(row["slot"], slot=True)[0] if row["slot"] is not None else None
     item["tags"] = [_redact(tag) for tag in json.loads(row["tags_json"])]
     item["evidence"] = [{key: _redact(value) if isinstance(value, str) else value
                          for key, value in evidence.items() if key in ("kind", "ref", "start_line", "end_line")}
-                        for evidence in json.loads(row["evidence_json"])]
+                        for evidence in json.loads(row["evidence_json"]) if not stones._blocks_ref(evidence["ref"])]
     item["meta_revision"] = meta_revision(row)
     return item
 
 
 def external_meta(hub, agent_id, *, scope=None, session_id=None):
     scopes = _read_scopes(hub, agent_id, scope)
+    stones = hub.archive.tombstone_filter()
     with hub.db.read_strict() as conn:
         counts = dict(conn.execute(f"""SELECT m.scope, count(*) {_HEAD}
-            WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?)) GROUP BY m.scope""",
+            WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?))
+            AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
                                    (now(), compact(scopes))).fetchall())
     result = {"scopes": [{"scope": _redact(name), "count": counts.get(name, 0)} for name in scopes]}
     return _with_attention(hub, agent_id, scopes, session_id, result)
@@ -217,18 +221,21 @@ def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=Fals
         where.append("m.kind=?")
         params.append(kind)
     ordering = "m.pinned DESC, " if brief else ""
-    statement = f"SELECT {_PROJECTION} {_HEAD} WHERE {' AND '.join(where)} ORDER BY {ordering}v.vid DESC"
+    stones = hub.archive.tombstone_filter()
     needle = query.strip().casefold()
     if not needle:
-        statement += " LIMIT ?"
         params.append(limit)
     items = []
     with hub.db.read_strict() as conn:
+        where.append(tombstone_sql(conn, stones))
+        statement = f"SELECT {_PROJECTION} {_HEAD} WHERE {' AND '.join(where)} ORDER BY {ordering}v.vid DESC"
+        if not needle:
+            statement += " LIMIT ?"
         for row in conn.execute(statement, params):
             allowed, _ = filter_outbound_rows((row,))
             if not allowed:
                 continue
-            item = _project(allowed[0])
+            item = _project(allowed[0], stones)
             # 在已脱敏的投影上匹配，避免用查询结果探测被遮住的文本。
             if needle and not any(needle in field.casefold() for field in
                                   (item["title"], item["body"], item["slot"] or "", *item["tags"])):
@@ -332,10 +339,13 @@ def _current(conn, mid):
         {_HEAD} WHERE m.mid=?""", (mid,)).fetchone()
 
 
-def _target(conn, payload):
-    row = _current(conn, payload["mid"])
-    if (row is None or row["scope"] != payload["scope"] or row["visibility"] != "shareable"
-            or row["archived_at"] or row["expires_at"] and row["expires_at"] <= now()):
+def _target(hub, conn, payload):
+    # 墓碑在副库中，主库版本与元数据未变化也必须在写事务里重新读取。
+    allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
+    row = conn.execute(f"""SELECT m.*,v.vuid,v.title,v.body,v.reason,v.tags_json,v.evidence_json,v.expires_at
+        {_HEAD} WHERE m.mid=? AND m.scope=? AND {_ACTIVE} AND {allowed}""",
+                       (payload["mid"], payload["scope"], now())).fetchone()
+    if row is None:
         _forbidden()
     return row
 
@@ -469,7 +479,7 @@ def submit_proposal(hub, agent_id, **args):
         findings = Counter()
         clean = payload | {key: _inspect_text(payload[key], findings) for key in (*_EDIT, "slot") if key in payload}
         with hub.db.read_strict() as conn:
-            row = None if operation == "create" else _target(conn, payload)
+            row = None if operation == "create" else _target(hub, conn, payload)
             target = dict.fromkeys(("mid", "expected_vuid", "expected_meta", "current_title", "current_body"))
             if row is not None:
                 target.update(mid=row["mid"], expected_vuid=payload["expected_vuid"].lower(),
@@ -500,7 +510,11 @@ def submit_proposal(hub, agent_id, **args):
 
 
 def list_proposals(hub):
-    return _box(hub)["proposals"]
+    cards = _box(hub)["proposals"]
+    for card in cards:
+        if card["state"] == "conflict":
+            card.update(allowed_actions=["ignore"], resolution_hint=_CONFLICT_HINT)
+    return cards
 
 
 def list_recent(hub):
@@ -570,8 +584,8 @@ def _queue(box, card, code):
     if code not in card["review_codes"]:
         card["review_codes"].append(code)
     card["conflict_reason"] = _REVIEW_REASONS[code]
-    if code in ("VERSION_CONFLICT", "TARGET_CHANGED"):
-        card["state"] = "conflict"
+    if code in ("VERSION_CONFLICT", "TARGET_CHANGED") and card["state"] != "conflict":
+        card.update(state="conflict", proposal_rev=card["proposal_rev"] + 1)
     outward_code = "TARGET_CHANGED" if card["checks"].get("private_conflict") else code
     return _receipt(box, card, "queued", code=outward_code)
 
@@ -656,7 +670,7 @@ def _accept_write(hub, card, request_id, *, automatic=False):
             if hub._scope(conn, scope, None)["scope"] != scope:
                 raise HubError("VERSION_CONFLICT", _CONFLICT)
         else:
-            row = _target(conn, payload)
+            row = _target(hub, conn, payload)
             _check_current(row, target["expected_vuid"], target["expected_meta"])
         if automatic:
             findings = Counter()
@@ -765,7 +779,7 @@ def accept_proposal(hub, proposal_id, *, proposal_rev=None):
         if applied := _committed(hub, request):
             return _finish_accept(hub, path, box, card, applied)
         if card["state"] == "conflict":
-            raise HubError("VERSION_CONFLICT", _CONFLICT)
+            raise HubError("VERSION_CONFLICT", _CONFLICT_HINT)
         try:
             with _locked(_path(hub, "agents")):
                 assert_authorized(hub, card["source"]["agent_id"], capability="propose", scope=card["scope"])
@@ -778,7 +792,7 @@ def accept_proposal(hub, proposal_id, *, proposal_rev=None):
             code = exc.code if exc.code in ("VERSION_CONFLICT", "SLOT_CONFLICT") else "TARGET_CHANGED"
             _conflict(box, card, code)
             save_state(path, box)
-            raise HubError("VERSION_CONFLICT", _CONFLICT) from exc
+            raise HubError("VERSION_CONFLICT", _CONFLICT_HINT) from exc
         return _finish_accept(hub, path, box, card, applied)
 
 
@@ -814,6 +828,8 @@ def refine_proposal(hub, proposal_id, *, executor=None):
     from . import steward
 
     card = _find(list_proposals(hub), proposal_id)
+    if card["state"] == "conflict":
+        raise HubError("VERSION_CONFLICT", _CONFLICT_HINT)
     target = {key: card["target"][key] for key in ("mid", "expected_vuid")}
     payload = card["payload"]
     review_input = {key: _redact(payload[key]) for key in ("scope", "title", "body", "reason")
@@ -827,7 +843,8 @@ def refine_proposal(hub, proposal_id, *, executor=None):
     if target["mid"]:
         with hub.db.read_strict() as conn:
             eligible = conn.execute(f"""SELECT v.title,v.body {_HEAD}
-                WHERE {_ACTIVE} AND m.mid=? AND m.scope=? AND v.vuid=?""",
+                WHERE {_ACTIVE} AND m.mid=? AND m.scope=? AND v.vuid=?
+                AND {tombstone_sql(conn, hub.archive.tombstone_filter())}""",
                                     (now(), target["mid"], card["scope"], target["expected_vuid"])).fetchone()
         if eligible:
             target.update(current_title=_redact(eligible["title"]), current_body=_redact(eligible["body"]))
@@ -841,6 +858,8 @@ def refine_proposal(hub, proposal_id, *, executor=None):
     with _locked(path):
         box = _box(hub)
         current = _find(box["proposals"], proposal_id)
+        if current["state"] == "conflict":
+            raise HubError("VERSION_CONFLICT", _CONFLICT_HINT)
         if current["proposal_rev"] != card["proposal_rev"]:
             raise HubError("VERSION_CONFLICT", _CONFLICT)
         current.update(reviewed=True, review_note=_redact(note)[:4096], proposal_rev=card["proposal_rev"] + 1)
@@ -911,9 +930,11 @@ def coordinator_check(hub, agent_id=None, *, advance_watermark=True, persist=Tru
                           for scope in agent["allowed_scopes"] if scope not in archived})
         maxima = {}
         if visible:
+            stones = hub.archive.tombstone_filter()
             with hub.db.read_strict() as conn:
                 maxima = dict(conn.execute(f"""SELECT m.scope,max(v.vid) {_HEAD}
-                    WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?)) GROUP BY m.scope""",
+                    WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?))
+                    AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
                                            (stamp, compact(visible))).fetchall())
         pending = Counter((card["source"]["agent_id"], card["scope"]) for card in list_proposals(hub))
         report = {}
@@ -963,7 +984,8 @@ def record_agent_outcome(hub, agent_id, scope, *, ok, error="", max_vid=None):
         if ok:
             if max_vid is not None and max_vid > state["last_seen_max_vid"]:
                 with hub.db.read_strict() as conn:
-                    seen = conn.execute(f"SELECT 1 {_HEAD} WHERE {_ACTIVE} AND m.scope=? AND v.vid=?",
+                    allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
+                    seen = conn.execute(f"SELECT 1 {_HEAD} WHERE {_ACTIVE} AND m.scope=? AND v.vid=? AND {allowed}",
                                         (stamp, scope, max_vid)).fetchone()
                 if seen is None:
                     invalid("max_vid 必须对应当前作用域内的可分享版本")

@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from memhub import external_agent, steward
 from memhub.service import Service
+from tests.test_mcp import PipePeer
 from tests.test_wave6_cockpit import APP, cockpit_script
 from tests.test_web_and_platforms import WebCase
 
@@ -170,7 +171,20 @@ class ExternalWebTests(WebCase):
         data = self.api(STEWARD)
         self.assertEqual((competitor, "conflict"), (data["external_proposals"][0]["id"], data["external_proposals"][0]["state"]))
         self.assertEqual(proposal, data["external_recent"][0]["id"])
-        self.assertEqual("VERSION_CONFLICT", self.review("accept", proposal_id=competitor, proposal_rev=2, status=409)["code"])
+        blocked = self.review("refine", proposal_id=competitor, status=409)
+        self.assertEqual(blocked["code"], "VERSION_CONFLICT")
+        self.assertIn("不可精核", blocked["message"])
+        self.assertEqual(len(calls), 1)
+        peer = PipePeer(self, "conflict-review", agent="codex")
+        peer.initialize()
+        card, = peer.call(3, "memory_resolve_proposal", action="list")["proposals"]
+        self.assertEqual(card["allowed_actions"], ["ignore"])
+        self.assertIn("重提", card["resolution_hint"])
+        peer.rejected(4, "memory_resolve_proposal", dict(action="accept", proposal_id=competitor,
+                                                        proposal_rev=card["proposal_rev"]), "VERSION_CONFLICT")
+        peer.close()
+        denied = self.review("accept", proposal_id=competitor, proposal_rev=2, status=409)
+        self.assertEqual((denied["code"], denied["message"]), ("VERSION_CONFLICT", card["resolution_hint"]))
         self.assertEqual("ignored", self.review("ignore", proposal_id=competitor, proposal_rev=2)["status"])
 
         withdrawn = propose("withdraw", self.current(row["mid"]), "withdraw")
@@ -288,10 +302,11 @@ class ExternalUITests(TestCase):
               }
               const current = () => $('externalProposals').children[0];
               const buttons = () => current().children[current().children.length - 1].children;
+              await buttons()[2].onclick();
               await buttons()[0].onclick();
               result.conflict = [buttons()[0].disabled, $('externalProposals').hidden, $('stewardError').hidden];
               result.preview = nodeText(current());
-              await buttons()[2].onclick();
+              result.buttons = Array.from(buttons(), nodeText);
               await buttons()[1].onclick();
               const recent = $('stewardRecent').children[0];
               result.recent = nodeText(recent);
@@ -301,12 +316,14 @@ class ExternalUITests(TestCase):
         self.assertEqual("4 项待确认", result["notice"])
         self.assertEqual([[True, True, True], [True, True, False], [False, False, True]], result["filters"])
         self.assertEqual([True, False, False], result["conflict"])
+        self.assertEqual(["一键采纳", "一键忽略"], result["buttons"])
+        self.assertIn("请先忽略", result["preview"])
         for term in ("来自 Dot", "修订 · global", "<img src=inject>", "<script>literal</script>", "冲突", "L3 复核建议", "合成复核意见"):
             self.assertIn(term, result["preview"])
         self.assertIn("来自 网页 ChatGPT", result["recent"])
         self.assertEqual([
-            [STEWARD, dict(action="external_accept", confirm=True, proposal_id="ext", proposal_rev=4)],
             [STEWARD, dict(action="external_refine", confirm=True, proposal_id="ext")],
+            [STEWARD, dict(action="external_accept", confirm=True, proposal_id="ext", proposal_rev=4)],
             [STEWARD, dict(action="external_ignore", confirm=True, proposal_id="ext", proposal_rev=4)],
             [STEWARD, dict(action="external_undo", confirm=True, entry_id="recent")],
         ], result["posts"])

@@ -443,7 +443,7 @@ def _load(root, source, directory):
         if not poses:
             crosspet = None
     if crosspet:
-        # 原生导入保留 character.json；MemHub 出版包也可在 pack.json 的 crosspet 段覆写。
+        # 原生导入保留 character.json；MemoBridge 出版包也可在 pack.json 的 crosspet 段覆写。
         declaration = {}
         for manifest_data in (character, data):
             declaration.update({k: manifest_data[k] for k in ("animation_spec_version", "animations",

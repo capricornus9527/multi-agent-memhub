@@ -1,8 +1,16 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 正式版 v1.3.2](https://github.com/capricornus9527/multi-agent-memhub/releases/tag/v1.3.2) · [版本变更](HISTORY.md) · [v1.3.2 发布说明](docs/V1-NOTES.md)
+[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.3.3 发布说明](docs/V1-NOTES.md)
 
-本版未签名。下载后请核对发布页 SHA256。**v1.1.0 / v1.2.x / v1.3.x 用户可直接应用内一键升级至 v1.3.2**（主库冻结 Schema v5，外部提案与助手配置独立存储，完整保留 `%LOCALAPPDATA%\MemHub` 全部个人资料；V1.0 首次升级同样友好迁移，详见[安装与升级指南](docs/V1-GUIDE.md)）。本页的 `data/` 与 `views/` 均相对用户根。
+## V1.3.3 更新亮点
+
+外部提案发生冲突时，卡片会说明处理方法，后端会拦截不安全的采纳和精核。Antigravity 标题通过授权队列写回，不同来源分别核对。各入口统一过滤失效记忆，简报控制长度，两档离线挑战集的禁用内容污染均为 0/80。
+
+管理台修正了接入状态与跳转、深度回顾按钮、工具卡片裁切、个人习惯复制，以及新手引导和筛选设置的文案与排版。对外统一使用「忆桥 MemoBridge」，同时清理冗余代码。
+
+**主库冻结在 Schema v5，支持 v1.1.0–v1.3.2 应用内一键原地升级与无损回退**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
+
+## 安装与使用
 
 - **Windows x64 桌面版**双击 `MemoBridge-Setup.exe` 安装（支持全新安装与旧版升级，默认提供立即启动与桌面快捷方式）。也可完整解压 `MemoBridge-portable.zip` 后双击 `MemoBridge.exe`。两者均附带预编译 Python 环境，独立窗口需要微软 WebView2 Runtime。无需在浏览器打开。
 - **开箱体验优化、虚拟盘兼容与外部自动修订回执修复（V1.3.2）**：修复 Dot / 网页 ChatGPT 低风险自动修订在存在对话档案库时已落库却误报 `TARGET_CHANGED` 的问题；修复 Google Drive 等虚拟盘普通文件 `st_nlink=0` 误判硬链接问题；新增首页 3 步新手引导、随手记自动生成槽位、记忆管家三档快捷预设与三态全局健康状态栏，并修复云盘最近写入显示、命令行管理台只读割裂、子页签归属与响应式排版等真机问题。

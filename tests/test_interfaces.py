@@ -115,7 +115,8 @@ class CLITests(HubCase):
         self.assertEqual(server["command"], PYTHON.drive.lower() + str(PYTHON)[2:])
         prefix = [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:], "--root", str(self.root), "--isolated",
                   "mcp", "--agent"]
-        self.assertEqual(server["args"], [*prefix, "antigravity"])
+        self.assertEqual(server["args"], [*prefix, "antigravity", "--host-platform", "antigravity",
+                                          "--host-surface", "desktop"])
         codex_servers = tomllib.loads(codex.read_text("utf-8"))["mcp_servers"]
         self.assertEqual(codex_servers, {"capricornus_memobridge": dict(server, args=[*prefix, "codex"])})
 

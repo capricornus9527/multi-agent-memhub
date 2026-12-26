@@ -10,7 +10,8 @@ from .coordination import read_state, save_state
 from .db import file_lock
 from .models import compact, invalid, line, now
 from .scope import is_reserved_scope, resolve_scope
-from .search import INDEPENDENT_SQL, _filters
+from .search import (INDEPENDENT_SQL, LOCAL_RECALL_SQL, REVIEW_NOTICE, _filters, _queries,
+                     _ranked, tombstone_sql, validated_query)
 
 BUDGETS = {"compact": 1200, "standard": 2200, "rich": 3800}
 
@@ -45,11 +46,26 @@ def delivery(hub, agent, session_id, scope, mode):
             save_state(path, sessions)
 
 
-def delivered(receipt, result):
+def delivered(receipt, result, *, detail="full"):
     versions = [item["vuid"] for item in result["items"]]
+    # 旧账本和自动简报仍视为已下发。摘要和按预算截短的全文保留展开机会。
+    summaries = set(receipt.get("summary_only", ()))
+    if detail == "summary":
+        summaries.update(versions)
+    else:
+        summaries.difference_update(versions)
     if hint := result.get("dormant"):
         versions.append(hint["id"])
-    receipt["seen"] = (receipt.get("seen", []) + versions)[-2048:]
+    # 按最后一次下发更新顺序，升级不会占用第二个名额，同时兼容旧账本的重复项。
+    seen = dict.fromkeys(receipt.get("seen", ()))
+    for version in versions:
+        seen.pop(version, None)
+        seen[version] = None
+    receipt["seen"] = list(seen)[-2048:]
+    if "partial_full" in receipt:
+        keep = set(receipt["seen"])
+        receipt["partial_full"] = {v: n for v, n in receipt["partial_full"].items() if v in keep}
+    receipt["summary_only"] = sorted(summaries.intersection(receipt["seen"]))
     if result.get("brief_digest") and versions:
         receipt["brief_digest"] = result["brief_digest"]
 
@@ -88,9 +104,10 @@ def render_l0_pointer(hub):
     with hub.db.read_strict() as db:
         projects = _project_names(db, state) - set(state["archived_scopes"])
         names = "、".join(sorted(p for p in projects if not is_reserved_scope(p)))
+        allowed = tombstone_sql(db, hub.archive.tombstone_filter())
         rules = db.execute(f"""SELECT v.title FROM memory m JOIN current_version v USING(mid)
             WHERE m.scope='global' AND m.archived_at IS NULL AND m.constraint_level='redline'
-            AND (v.expires_at IS NULL OR v.expires_at>?) AND {INDEPENDENT_SQL}
+            AND (v.expires_at IS NULL OR v.expires_at>?) AND {INDEPENDENT_SQL} AND {allowed}
             ORDER BY v.importance DESC,v.vid DESC LIMIT 5""", (now(),))
         titles = "、".join(r[0] for r in rules)
     return (f"全局红线摘要：{titles[:140]}。活跃项目：{names[:140]}。"
@@ -107,35 +124,73 @@ def suggestion(hub, scope, query, mode, receipt):
 
 
 def _candidates(db, scope, mode, query, clock, tombstones):
-    where, args = _filters(scope, True, None, (), clock)
-    if mode == "independent":
-        where += " AND " + INDEPENDENT_SQL
-    rows = db.execute(f"""SELECT m.kind,m.scope,m.slot,m.mid,m.constraint_level,v.vuid,
-        v.title,v.body,v.evidence_json,v.tags_json,v.created_at
-        FROM memory m JOIN current_version v USING(mid) WHERE {where}
-        AND m.state IN ('active','implemented')
-        ORDER BY instr(lower(v.title||v.tags_json||v.body),lower(?))>0 DESC,
-            v.importance DESC,v.created_at DESC,v.vid DESC""", (*args, query))
+    policy = INDEPENDENT_SQL if mode == "independent" else LOCAL_RECALL_SQL
+    where, args = _filters(scope, True, None, (), clock, policy, tombstone_sql(db, tombstones))
+    # 先为最高优先级红线和最新交接各保留一个不受查询影响的名额。
+    stable = "(m.state='considering'),v.importance DESC,v.created_at DESC,v.vid DESC"
+    reserved = [("红线", "m.constraint_level='redline'", stable)]
+    if mode == "resume":
+        reserved.append(("交接", "m.kind='handoff' AND m.state IN ('active','implemented')",
+                         "v.created_at DESC,v.vid DESC"))
+
+    # 完整短语优先。散词仅在同重要度内加分。只对有界 FTS 命中核对原文。
+    relevance, match_args = "0", ()
+    if query:
+        terms, tri, identifiers, _ = _queries(query)
+        hits = _ranked(db, where, args, "rrf", terms, tri, identifiers, 10, clock)
+        relevance = """CASE WHEN v.vid IN (SELECT value FROM json_each(?))
+            THEN 1 + (instr(lower(v.title||v.tags_json||v.body),lower(?))>0) ELSE 0 END"""
+        match_args = (compact(list(hits)), query)
+    ordinary = "m.constraint_level='none' AND m.pinned=0 AND m.state<>'rejected'"
+    pools = [
+        ("红线", "m.constraint_level='redline'", 24),
+        ("背景", "m.constraint_level<>'redline' AND "
+                 "(m.constraint_level='core' OR m.pinned=1 OR m.state='rejected')", 24),
+        ("交接" if mode == "resume" else "近况", ordinary + " AND m.kind='handoff'", 24),
+        ("背景", ordinary + " AND m.scope='global' AND m.kind<>'handoff'", 32),
+        ("近况", ordinary + " AND m.scope<>'global' AND m.kind='decision'", 32),
+        ("近期", ordinary + " AND m.scope<>'global' AND m.kind NOT IN ('decision','handoff')", 96),
+    ]
     groups = defaultdict(deque)
-    for row in rows:
-        if tombstones and tombstones.blocks_memory(row["mid"], row["slot"], row["vuid"],
-                                                  row["title"], row["body"], row["evidence_json"]):
-            continue
-        if row["constraint_level"] == "redline":
-            group = "红线"
-        elif row["scope"] == "global" or row["constraint_level"] == "core":
-            group = "背景"
-        elif row["kind"] in ("decision", "handoff"):
-            group = "近况"
-        else:
-            group = "近期"
-        tags = json.loads(row["tags_json"])
-        topic = (tags or [row["slot"] or row["kind"]])[0]
-        item = dict(section=group, mid=row["mid"], vuid=row["vuid"], title=row["title"][:90],
-                    body=row["body"][:600], kind=row["kind"])
-        if mode == "resume" and row["kind"] == "handoff":
-            group = "交接"
-        groups[group].append((topic, item))
+    seen = set()
+
+    def append(group, rows):
+        for row in rows:
+            if row["vuid"] in seen:
+                continue
+            seen.add(row["vuid"])
+            item = dict(section=group, mid=row["mid"], vuid=row["vuid"], title=row["title"],
+                        body=row["body"], kind=row["kind"])
+            if row["state"] == "rejected":
+                item.update(section="已否决，禁止采用", state="rejected")
+            elif row["state"] == "considering":
+                item.update(section=REVIEW_NOTICE, state="considering")
+            groups[group].append((row["topic"], item))
+
+    fields = """m.kind,m.mid,m.state,v.vuid,substr(v.title,1,90) AS title,substr(v.body,1,600) AS body,
+                coalesce(json_extract(v.tags_json,'$[0]'),m.slot,m.kind) AS topic"""
+    for group, pool, order in reserved:
+        append(group, db.execute(f"""SELECT {fields} FROM memory m JOIN current_version v USING(mid)
+            WHERE {pool} AND {where} ORDER BY {order} LIMIT 1""", args))
+
+    order = "(state='considering'),(relevance=2) DESC,importance DESC,relevance DESC,created_at DESC,vid DESC"
+    for group, pool, limit in pools:
+        # 先对窄列按主题轮转再 LIMIT，防止同一主题填满候选池。正文只取最终入选项。
+        rank = f"row_number() OVER (PARTITION BY topic ORDER BY {order})" if group == "近期" else "1"
+        rows = db.execute(f"""WITH candidates AS (
+                SELECT v.vid,v.importance,v.created_at,m.state,{relevance} AS relevance,
+                       coalesce(json_extract(v.tags_json,'$[0]'),m.slot,m.kind) AS topic
+                FROM memory m JOIN current_version v USING(mid) WHERE {pool} AND {where}
+            ), ranked AS (
+                SELECT *,{rank} AS turn FROM candidates
+            ), bounded AS (
+                SELECT * FROM ranked ORDER BY turn,{order} LIMIT ?
+            ), selected AS (
+                SELECT vid,row_number() OVER (ORDER BY turn,{order}) AS position FROM bounded
+            )
+            SELECT {fields} FROM selected s JOIN version v ON s.vid=v.vid JOIN memory m USING(mid)
+            ORDER BY s.position""", (*match_args, *args, limit))
+        append(group, rows)
     return groups
 
 
@@ -162,7 +217,8 @@ def _select(groups, budget):
 
 def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="standard",
                 session_id=None, query="", actor_instance=None, _agent=None):
-    if tier not in BUDGETS or not isinstance(query, str) or len(query) > 512:
+    query = validated_query(query)
+    if tier not in BUDGETS:
         invalid("简报档位或查询无效")
     budget = BUDGETS[tier]
     state = hub.local_state.project_snapshot()

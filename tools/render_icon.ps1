@@ -87,4 +87,3 @@ try {
     $writer.Dispose()
     $bytes.Dispose()
 }
-

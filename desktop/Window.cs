@@ -152,7 +152,7 @@ internal sealed class HubWindow : DpiForm
                 startup.ReleaseMutex();
             }
         }
-        throw new InvalidOperationException("已有忆桥 MemoBridge 或旧版 MemHub 实例占用同一资料目录。请从原窗口的托盘菜单退出，等本机服务完成保存并退出后再打开此入口。\n"
+        throw new InvalidOperationException("已有忆桥 MemoBridge 或旧版程序（MemHub.exe）占用同一资料目录。请从原窗口的托盘菜单退出，等本机服务完成保存并退出后再打开此入口。\n"
             + "资料目录：" + root + "\n请求启动的程序：" + executable);
     }
 

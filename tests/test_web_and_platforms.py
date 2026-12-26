@@ -639,7 +639,8 @@ class PlatformTests(IsolatedCLI):
             self.assertEqual(config, {"capricornus_memobridge": {
                 "command": PYTHON.drive.lower() + str(PYTHON)[2:],
                 "args": [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:], "--root", str(self.root), "--isolated",
-                         "mcp", "--agent", key]}})
+                         "mcp", "--agent", key] + (["--host-platform", "antigravity", "--host-surface", "desktop"]
+                                                   if key == "antigravity" else [])}})
         same = platforms.export_platform("codex", root=self.root, use_builtin_default=True)
         self.assertEqual(Path(same["path"]), codex)
         result = self.run_cli("config", "generate", "--platform", "codex", "--platform", "demo")

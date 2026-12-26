@@ -458,4 +458,3 @@ class Dreaming:
                 invalid("休眠关联不存在")
             db.execute("UPDATE dormant_associations SET status='dismissed' WHERE insight=?", (row[0],))
             self.archive._stone(db, "retracted_belief", "dismiss:"+_hash(row[0]))
-

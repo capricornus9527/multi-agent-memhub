@@ -109,7 +109,8 @@ def _allocate(groups, rows, available, mode):
     return quotas
 
 
-def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None, *, groups=None):
+def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None, *,
+         groups=None, partial_full=None):
     """按排名装填，二分搜索围绕命中位置的最大正文窗口。"""
     validate_budget(token_budget, budget_mode)
     items = []
@@ -165,7 +166,8 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
         key = groups[index] if groups else None
         if quotas and not quotas[key]:
             continue
-        if not fits(row, False):
+        shortened = not fits(row, False)
+        if shortened:
             # 旧客户端的窄窗口仍需能看到命中原文。仅当连最小片段都放不下时省去空字段。
             if not fits(dict(row, body=""), True):
                 row = dict(row)
@@ -176,7 +178,6 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
                 row.pop("evidence", None)
                 if not fits(dict(row, body=""), True):
                     row = {k: v for k, v in row.items() if v is not None and v != []}
-                cut = True
             body = row["body"]
             center = _center(body, needles)
             # 随长度增加，窗口只向两侧扩展，JSON 转义后成本也单调。
@@ -196,7 +197,15 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
                     continue
                 break
             row = best
+            if partial_full is not None:
+                # 在最终预算计量前丢弃无增益片段，不影响同批完整条目的下发状态。
+                size = len(row["body"])
+                if size <= partial_full.get(row["vuid"], -1):
+                    continue
+                partial_full[row["vuid"]] = size
             cut = True
+        elif partial_full is not None:
+            partial_full.pop(row["vuid"], None)
         b, u = _size(compact(row))
         total_bytes += b
         units += u

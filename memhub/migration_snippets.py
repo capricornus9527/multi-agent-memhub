@@ -5,7 +5,7 @@ import tomllib
 
 from .config import ENTRY, PYTHON
 from .local_state import unique_keys
-from .platforms import BUILTIN_PLATFORMS, DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME
+from .platforms import ANTIGRAVITY_HOST_ARGS, BUILTIN_PLATFORMS, DEFAULT_SERVER_NAME, LEGACY_SERVER_NAME
 
 
 LEGACY_SNIPPETS = {"integrations/codex.toml": "codex", "integrations/antigravity.json": "antigravity"}
@@ -58,6 +58,8 @@ def inspect_snippet(path, name, item, source, target):
     if config.keys() != {wrapper} or params.keys() != {"command", "args"}:
         changes.append("extra_fields")
         manual = True
+    if item["id"] == "antigravity" and tuple(args[-4:]) == ANTIGRAVITY_HOST_ARGS:
+        args = args[:-4]
     if args[:4] != ["-B", "-u", "-X", "utf8"] or args[-3:-1] != ["mcp", "--agent"]:
         return dict(result, status="modified", differences=changes + ["args"], action="merge")
     options = args[5:-3]

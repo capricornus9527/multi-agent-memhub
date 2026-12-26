@@ -197,12 +197,16 @@ class V132HotfixTests(HubCase):
             self.assertTrue(captured["writable"])
             self.assertFalse(captured["db_exists"])
 
-    def test_version_and_release_notes_match_v132(self):
-        self.assertEqual(VERSION, "v1.3.2")
+    def test_current_version_and_previous_release_notes(self):
+        self.assertEqual(VERSION, "v1.3.3")
         self.assertEqual(CHANNEL, "stable")
         notes = updates._current_notes(SimpleNamespace(install_root=config.ROOT), {})
-        self.assertIn("st_nlink=0", notes)
-        self.assertIn("3 步快速上手引导卡", notes)
+        self.assertIn("V1.3.3 更新亮点", notes)
+        self.assertIn("Schema v5", notes)
+        with mock.patch.object(updates, "CURRENT", "v1.3.2"):
+            previous = updates._current_notes(SimpleNamespace(install_root=config.ROOT), {})
+        self.assertIn("st_nlink=0", previous)
+        self.assertIn("3 步快速上手引导卡", previous)
 
     def test_frontend_assets_v132_hotfix_markers(self):
         assets = Path(__file__).resolve().parents[1] / "memhub" / "web_assets"

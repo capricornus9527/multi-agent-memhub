@@ -30,6 +30,15 @@ TEXT = "第一行 🌏\n\n## 次级标题\n- 项目路径 E:\\测试\n- 标识�
 RECORD = dict(scope=SCOPE, kind="decision", slot="部署", title="发布流程", body=TEXT)
 
 
+def expected_tools(agent):
+    expected = TOOLS.copy()
+    if agent in ("codex", "antigravity"):
+        expected.add("memory_resolve_proposal")
+    if (agent or "").lower() == "antigravity":
+        expected.add("title_writeback_ack")
+    return expected
+
+
 def arguments(root):
     return [*FLAGS, str(ENTRY), "--root", str(root), "mcp"]
 
@@ -100,8 +109,7 @@ class PipePeer:
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
         tools = self.receive(2)["tools"]
-        expected = TOOLS | ({"memory_resolve_proposal"} if self.agent in ("codex", "antigravity") else set())
-        self.case.assertCountEqual([t["name"] for t in tools], expected)
+        self.case.assertCountEqual([t["name"] for t in tools], expected_tools(self.agent))
         return {t["name"]: t["inputSchema"] for t in tools}
 
     def rejected(self, request_id, name, params, code="INVALID_ARGUMENT"):

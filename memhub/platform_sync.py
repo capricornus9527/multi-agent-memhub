@@ -631,4 +631,3 @@ def sync_mcp(hub, source, target, servers, *, authorized=False):
     if not servers:
         invalid("请选择需要同步的服务")
     return _apply(hub, source, target, servers, False, authorized)
-

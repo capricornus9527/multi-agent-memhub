@@ -432,4 +432,3 @@ def undo(hub, op_id):
         inverse = _operation(path, current, restore, undo_of=op_id, reason="精确撤回",
                              host_id=op["host_id"], workspace_path=op["workspace_path"], zone=op["zone"])
         return _publish(hub, root, inverse)
-

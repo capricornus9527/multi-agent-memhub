@@ -4,7 +4,6 @@ from collections import OrderedDict
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import sqlite3
 import threading
@@ -899,6 +898,10 @@ class Service:
                                            paths=self.runtime)
                 receipt = stack.enter_context(delivery(self, instance, session_id, resolution["scope"], mode))
                 seen = receipt.get("seen", ())
+                partial = None
+                if detail == "full" and session_id is not None:
+                    partial = dict(receipt.get("partial_full", {}))
+                    seen = sorted(set(seen).difference(receipt.get("summary_only", ()), partial))
                 extra = _alignment(resolution)
                 budget = options.get("token_budget", 4096)
                 if isinstance(query, str) and type(budget) is int and budget >= 1024:
@@ -907,10 +910,12 @@ class Service:
                         extra["dormant"] = hint
                 result = recall(conn, resolution["scope"], query, extra_meta=extra,
                                 archived_scopes=state["archived_scopes"], mode=mode, detail=detail,
-                                exclude_vuids=seen, tombstones=tombstones, **options)
+                                exclude_vuids=seen, tombstones=tombstones, partial_full=partial, **options)
                 if _agent and mode != "independent":
                     self._relay_hint(conn, resolution, result, _agent)
-                delivered(receipt, result)
+                if partial is not None:
+                    receipt["partial_full"] = partial
+                delivered(receipt, result, detail=detail)
         if self._writable and track_usage and options.get("reference_time") is None and result["items"]:
             # 查询连接已经关闭，统计失败不影响召回，也不把旧版本的命中记到新版本。
             try:
@@ -1032,6 +1037,10 @@ class Service:
         return dict(result, former_name=(name and name[0]) or scope, old_paths=paths, new_paths=paths.copy(),
                     actors=actors)
 
+    def _active_sql(self, conn):
+        from .search import active_sql
+        return active_sql(conn, self.archive.tombstone_filter())
+
     def active_handoffs(self, scope):
         """恢复弹窗读取整个项目的当前交接，不受首页分页限制。"""
         scope = line(scope, "scope")
@@ -1039,11 +1048,10 @@ class Service:
         with self.db.read_strict() as conn:
             scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=None)["scope"]
             archived = scope in state["archived_scopes"]
-            return [dict(row, scope_archived=archived) for row in conn.execute("""
+            return [dict(row, scope_archived=archived) for row in conn.execute(f"""
                 SELECT m.mid,m.scope,m.slot,v.title,v.vuid,v.created_at
                 FROM memory m JOIN current_version v USING(mid)
-                WHERE m.scope=? AND m.kind='handoff' AND m.archived_at IS NULL
-                  AND (v.expires_at IS NULL OR v.expires_at>?)
+                WHERE m.scope=? AND m.kind='handoff' AND {self._active_sql(conn)}
                 ORDER BY v.created_at DESC,v.vid DESC
             """, (scope, now()))]
 
@@ -1176,9 +1184,9 @@ class Service:
         if not hint["available"]:
             return
         if "items" in result:
-            if result["items"] and conn.execute("""SELECT 1 FROM memory m JOIN current_version v USING(mid)
-                    WHERE m.scope=? AND m.kind='handoff' AND m.archived_at IS NULL
-                    AND (v.expires_at IS NULL OR v.expires_at>?) LIMIT 1""", (scope, now())).fetchone():
+            if result["items"] and conn.execute(f"""SELECT 1 FROM memory m JOIN current_version v USING(mid)
+                    WHERE m.scope=? AND m.kind='handoff' AND {self._active_sql(conn)}
+                    LIMIT 1""", (scope, now())).fetchone():
                 return
         elif result["active_handoffs"]:
             return
@@ -1194,10 +1202,13 @@ class Service:
                       relay_hint=dict(available=False, sources=[]), **_alignment(resolution))
         if not name:
             return result
-        rows = conn.execute("""SELECT m.mid,m.kind,m.slot,m.constraint_level,m.state,v.vid,v.vuid,v.title,
+        from .search import LOCAL_SQL, tombstone_sql
+        allowed = tombstone_sql(conn, self.archive.tombstone_filter())
+        rows = conn.execute(f"""SELECT m.mid,m.kind,m.slot,m.constraint_level,m.state,v.vid,v.vuid,v.title,
                 v.review_after,v.expires_at,v.created_at
             FROM memory m JOIN current_version v USING(mid)
             WHERE m.scope=? AND m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)
+              AND {LOCAL_SQL} AND {allowed} AND (m.kind<>'handoff' OR m.state IN ('active','implemented'))
               AND (m.kind='handoff' OR m.constraint_level<>'none' OR v.review_after<=?)
             ORDER BY m.constraint_level DESC,v.created_at DESC,v.vid DESC""", (name, clock, clock))
         for row in rows:
@@ -1352,9 +1363,9 @@ class Service:
         with self.db.read_strict() as conn:
             if mode != "normal" or session_id is not None or query:
                 invalid("唤醒参数须配合 detail=compact")
-            stats = {r["scope"]: dict(r) for r in conn.execute("""
-                SELECT m.scope, count(*) AS total,
-                       sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)) AS active
+            active = self._active_sql(conn)
+            stats = {r["scope"]: dict(r) for r in conn.execute(f"""
+                SELECT m.scope, count(*) AS total, sum({active}) AS active
                 FROM memory m JOIN current_version v USING(mid) GROUP BY m.scope
             """, (clock,))}
             metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
@@ -1378,14 +1389,16 @@ class Service:
             name = resolution["scope"]
             counts = dict.fromkeys(KINDS, 0)
             slots, handoffs = [], []
-            for row in conn.execute("""
-                SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at
+            for record in conn.execute(f"""
+                SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at,({active}) AS active
                 FROM memory m JOIN current_version v USING(mid)
                 WHERE m.scope=? AND m.archived_at IS NULL ORDER BY m.kind,m.slot
-            """, (name,)):
+            """, (clock, name)):
+                row = dict(record)
+                valid = row.pop("active")
                 if row["slot"] is not None:
-                    slots.append(dict(row))
-                if row["expires_at"] is None or row["expires_at"] > clock:
+                    slots.append(row)
+                if valid:
                     counts[row["kind"]] += 1
                     if row["kind"] == "handoff":
                         handoffs.append(dict(row, scope_archived=name in state["archived_scopes"]))

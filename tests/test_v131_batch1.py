@@ -165,6 +165,27 @@ class ProposalTests(HubCase):
                 else:
                     self.assertEqual(box["ledger"]["dot:new stale"]["status"], "auto_resolved")
 
+    def test_auto_recovery_conflict_during_refine_discards_stale_note(self):
+        row = self.record("待恢复修订", "保留原文")
+        with patch.object(external, "_accept_write", side_effect=OSError("提交前中断")), self.assertRaises(OSError):
+            self.edit("resume", row, body="待审核修订")
+        card, = external.list_proposals(self.hub)
+        self.assertEqual((card["state"], card["proposal_rev"]), ("queued", 1))
+
+        def resume_during_review(hub, prompt, **options):
+            hub.set_pinned(row["mid"], True)
+            receipt = self.edit("resume", row, body="待审核修订")
+            self.assertEqual(receipt["code"], "VERSION_CONFLICT")
+            return "过期复核建议"
+
+        with self.assertRaisesRegex(HubError, "不可精核") as blocked:
+            external.refine_proposal(self.hub, card["id"], executor=resume_during_review)
+        self.assertEqual(blocked.exception.code, "VERSION_CONFLICT")
+        current, = external.list_proposals(self.hub)
+        self.assertEqual((current["state"], current["proposal_rev"]), ("conflict", 2))
+        self.assertEqual((current["reviewed"], current["review_note"]), (False, ""))
+        self.assertEqual(self.current(row)["body"], "保留原文")
+
     def test_transaction_rechecks_slot_protection_and_recovers_after_commit(self):
         row = self.record("稍后会升为核心")
         write = external._accept_write

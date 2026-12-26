@@ -7,7 +7,7 @@ import shutil
 import uuid
 
 from . import platforms
-from .config import checked_path, data_path, overlaps
+from .config import checked_path, overlaps
 from .coordination import control, journal, journal_path, key, legacy_locks, read_state, save_state
 from .installation import create_layout, partial_main, read_layout
 from .migration_db import copy_databases, inspect_databases

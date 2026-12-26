@@ -80,7 +80,7 @@ _PACK_FLAGS = {"include_global", "include_user_card", "include_portfolio", "inde
 _READ_PARAMS = {
     "wakeup": {"scope"},
     "context_pack": {"scope", "preset", "playbook"} | _PACK_FLAGS,
-    "user_card": set(),
+    "user_card": {"habits"},
     "portfolio": {"scope"},
     "distill": {"scope", "limit"},
 }
@@ -264,13 +264,12 @@ def _diff(old, new, source, target):
     return "\n".join(difflib.unified_diff(lines(old), lines(new), source, target, lineterm=""))
 
 
-def _project_rows(conn, local):
-    counts = {r["scope"]: r for r in conn.execute("""
+def _project_rows(hub, conn, local):
+    counts = {r["scope"]: r for r in conn.execute(f"""
         SELECT scope, count(*) AS count, sum(active) AS active_count,
                sum(active AND kind='handoff') AS active_handoff_count
         FROM (
-            SELECT m.scope, m.kind, m.archived_at IS NULL AND
-                   (v.expires_at IS NULL OR v.expires_at > ?) AS active
+            SELECT m.scope, m.kind, ({hub._active_sql(conn)}) AS active
             FROM memory m JOIN current_version v USING(mid)
         ) GROUP BY scope
     """, (now(),))}
@@ -300,7 +299,7 @@ def _overview(server):
     local = hub.local_state.project_snapshot()
     with hub.db.read_strict() as conn:
         actors = [r[0] for r in conn.execute("SELECT DISTINCT actor FROM current_version ORDER BY actor")]
-        scopes = _project_rows(conn, local)
+        scopes = _project_rows(hub, conn, local)
         kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
         versions, conflicts, pending, sync_conflicts = conn.execute("""
             SELECT (SELECT count(*) FROM version),
@@ -428,7 +427,9 @@ def _read_pack(hub, route, args):
     # 唤醒卡在聚合时读取本机映射。其余出口只校验本机状态，不分配设备标识。
     hub.local_state.read_readonly()
     if route == "user_card":
-        return hub.user_card()
+        if args and args["habits"] != "1":
+            invalid("habits 只接受 1")
+        return hub.user_card(include_habits=bool(args))
     if route == "portfolio":
         return hub.portfolio_ledger(**args)
     if route == "distill":
@@ -443,7 +444,8 @@ def _read_pack(hub, route, args):
         args[name] = args[name] in ("1", "true")
     if "playbook" in args:
         args["playbooks"] = args.pop("playbook")
-    return hub.context_pack(**args)
+    # 本机显式查阅归档项目保留标注，复制、空投和圆桌取材仍按当前权限重新筛选。
+    return hub.context_pack(_local_preview=True, **args)
 
 
 # Skill 标识和辅助文件名在生成工单前已折叠大小写。
@@ -900,7 +902,7 @@ def _scan_root(root, found):
 def _unbound_matches(hub, state):
     matches = {}
     with hub.db.read_strict() as conn:
-        projects = _project_rows(conn, state)
+        projects = _project_rows(hub, conn, state)
     for p in projects:
         if p["paths"] or p["archived_at"] or is_reserved_scope(p["scope"]):
             continue
@@ -1073,7 +1075,7 @@ def _projects(hub, route, body):
         result = hub.create_project(**body)
         state = hub.local_state.project_snapshot()
         with hub.db.read_strict() as conn:
-            result["project"] = next((p for p in _project_rows(conn, state) if p["scope"] == result["scope"]), None)
+            result["project"] = next((p for p in _project_rows(hub, conn, state) if p["scope"] == result["scope"]), None)
         return result
     if route == "project_update":
         return _update_project(hub, body)
@@ -1473,7 +1475,9 @@ def _steward_view(hub, args):
             existing = db.execute("SELECT 1 FROM sqlite_schema WHERE name='title_history'").fetchone()
             items = [dict(row) for row in db.execute(
                 "SELECT * FROM title_history WHERE cid=? ORDER BY id DESC", (cid,))] if existing else []
-        return dict(items=items, locked=bool(row and row["title_locked"]), title=row["title_display"] if row else None)
+        title = row["title_display"] if row else None
+        can_undo = bool(items and items[0]["action"] != "undo" and items[0]["title"] == title)
+        return dict(items=items, locked=bool(row and row["title_locked"]), title=title, can_undo=can_undo)
     if action == "rule_preview" and args.keys() == {"op_id"}:
         for item in rules_writer.proposals(hub):
             if item["op_id"] == args["op_id"]:
@@ -1550,8 +1554,10 @@ def _write(server, route, key, body):
         if action in ("title_lock", "title_undo"):
             from .title_patrol import TitlePatrol
             _confirmed(hub, body)
-            if params.keys() != ({"cid", "locked"} if action == "title_lock" else {"cid"}):
-                invalid("请指定档案及操作")
+            if params.keys() != ({"cid", "locked"} if action == "title_lock" else {"cid", "expected_hid"}):
+                invalid("请指定档案及操作，撤回须提供当前标题记录 expected_hid")
+            if action == "title_undo" and params["expected_hid"] is None:
+                invalid("expected_hid 必须为正整数")
             hub.archive.conversation_chapter(params["cid"])
             titles = TitlePatrol(hub)
             return titles.set_locked(**params) if action == "title_lock" else titles.undo(**params)

@@ -66,16 +66,128 @@ class TitleTests(HubCase):
         self.assertEqual(self.patrol.undo(rows["old"])["writeback"], "local_only")
         self.assertEqual(self.calls, [("thread/name/set", dict(threadId="recent", name="2026.12.20训练记录"))])
 
+    def test_queued_undo_cancels_but_synced_undo_queues_restore(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        change, = self.patrol.run(at=self.at)["changes"]
+        self.assertEqual(change["writeback"], "queued_host")
+        job, = self.patrol.pending_writebacks()
+        self.assertEqual(job, dict(cid=cid, hid=self.patrol.history(cid)[0]["id"], platform="antigravity", surface="desktop",
+                                   conversation_id="thread-id", previous="原题", title="2025.1.2原题",
+                                   action="normalize", changed_at=self.patrol.history(cid)[0]["changed_at"]))
+        self.assertEqual(self.patrol.pending_writebacks("codex"), [])
+        self.assertEqual(self.patrol.undo(cid)["writeback"], "local_only")
+        self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "原题")
+        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "cancelled")
+        self.assertFalse(self.patrol.pending_writebacks())
+        with self.assertRaises(HubError):
+            self.patrol.ack_writeback(cid, job["hid"])
+
+        self.load("antigravity", "原题", ["记录", "原题"])
+        self.patrol.run(at=self.at)
+        latest, = self.patrol.pending_writebacks()
+        self.assertEqual(self.patrol.ack_writeback(cid, latest["hid"])["writeback"], "synced")
+        self.assertEqual(self.patrol.ack_writeback(cid, latest["hid"], "skipped")["writeback"], "synced")
+        self.assertFalse(self.patrol.pending_writebacks())
+        self.assertEqual(self.patrol.undo(cid)["writeback"], "queued_host")
+        restore, = self.patrol.pending_writebacks()
+        self.assertEqual((restore["action"], restore["title"]), ("undo", "原题"))
+        with self.assertRaises(TypeError):
+            self.patrol.ack_writeback(cid)
+        for hid in (None, 0, True, -1):
+            with self.assertRaises(HubError):
+                self.patrol.ack_writeback(cid, hid)
+        self.assertEqual(self.patrol.ack_writeback(cid, restore["hid"], "skipped")["writeback"], "local_only:skipped")
+        self.assertFalse(self.patrol.pending_writebacks())
+        self.assertFalse(self.calls)
+
+    def test_delayed_capture_preserves_undo_and_confirms_host_result(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        self.patrol.run(at=self.at)
+        job, = self.patrol.pending_writebacks()
+        self.patrol.ack_writeback(cid, job["hid"])
+        self.patrol.undo(cid)
+        self.load("antigravity", "2025.1.2原题", ["记录"])
+        self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "原题")
+        restore, = self.patrol.pending_writebacks()
+        self.assertEqual((restore["previous"], restore["title"], restore["action"]),
+                         ("2025.1.2原题", "原题", "undo"))
+        self.load("antigravity", "原题", ["记录"])
+        self.assertEqual(self.patrol.history(cid)[-1]["writeback"], "synced")
+        self.assertFalse(self.patrol.pending_writebacks())
+
+    def test_unacknowledged_chain_undo_uses_host_baseline(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        self.patrol.run(at=self.at)
+        self.load("antigravity", "原题", ["记录", "改聊实验"])
+        self.patrol.run(at=self.at)
+        latest, = self.patrol.pending_writebacks()
+        self.assertEqual((latest["previous"], latest["title"]), ("原题", "2025.1.2图学习实验"))
+        self.assertEqual(self.patrol.undo(cid)["title"], "原题")
+        self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "原题")
+        self.assertFalse(self.patrol.pending_writebacks())
+
+    def test_newest_only_and_redacted_failure(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        self.patrol.run(at=self.at)
+        first, = self.patrol.pending_writebacks()
+        self.load("antigravity", "原题", ["记录", "改聊实验"])
+        self.patrol.run(at=self.at)
+        second, = self.patrol.pending_writebacks()
+        self.assertGreater(second["hid"], first["hid"])
+        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "superseded")
+        with self.assertRaises(HubError):
+            self.patrol.ack_writeback(cid, first["hid"])
+        self.assertEqual(self.patrol.pending_writebacks(), [second])
+        reason = "\0离\x1b线\x7f\x9f\u202e\u2066   Bearer\nsynthetic-private\r\n  重试"
+        result = self.patrol.ack_writeback(cid, second["hid"], "failed", reason)
+        self.assertEqual(result["writeback"], "local_only:failed:离线 [已脱敏:密钥] 重试")
+        self.assertNotIn("synthetic-private", str(self.patrol.history(cid)))
+        self.assertEqual(self.patrol.undo(cid)["writeback"], "local_only")
+        self.assertFalse(self.patrol.pending_writebacks())
+
+    def test_pending_requires_live_grant_and_unchanged_conversation(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        self.patrol.run(at=self.at)
+        job, = self.patrol.pending_writebacks()
+        def denied():
+            self.assertFalse(self.patrol.pending_writebacks())
+            with self.assertRaises(HubError):
+                self.patrol.ack_writeback(cid, job["hid"])
+
+        self.archive.authorize("antigravity", False)
+        denied()
+        self.archive.authorize("antigravity", True)
+        denied()
+        self.load("antigravity", "手动改名", ["记录"])
+        self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "手动改名")
+        self.assertEqual(self.patrol.history(cid)[-1]["writeback"], "cancelled")
+        denied()
+        self.patrol.run(at=self.at)
+        job, = self.patrol.pending_writebacks()
+        self.archive.record_tombstone("hidden_session", cid)
+        denied()
+
+    def test_failed_reason_cannot_spoof_skip(self):
+        cid = self.load("antigravity", "原题", ["记录"])
+        self.patrol.run(at=self.at)
+        job, = self.patrol.pending_writebacks()
+        self.patrol.ack_writeback(cid, job["hid"], status="failed", reason="skipped")
+        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "local_only:failed:skipped")
+
     def test_rpc_failure(self):
         cid = self.load("codex", "继续", ["图学习怎么做"])
         def offline(*args):
+            self.calls.append(args)
             raise HubError("CLI_ERROR", "标题服务离线 token=synthetic-private")
 
         self.patrol.rpc = offline
         self.patrol.run(at=self.at)
         self.assertEqual(len(self.models), 1)
-        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "local_only:标题服务离线 [已脱敏:密钥]")
+        self.assertEqual(self.patrol.history(cid)[0]["writeback"], "local_only:failed:标题服务离线 [已脱敏:密钥]")
         self.assertEqual(self.archive.recent_chats()["items"][0]["title"], "2025.1.2图学习实验")
+
+        self.assertEqual(self.patrol.undo(cid)["writeback"], "local_only")
+        self.assertEqual(len(self.calls), 1)
 
     def test_missing_creation_is_not_update_time(self):
         self.archive.authorize("codex", True)

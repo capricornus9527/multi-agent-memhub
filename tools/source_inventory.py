@@ -1,7 +1,6 @@
 """列出拟移交独立源码仓库的候选文件与摘要。只读，不复制、不发布。"""
 from hashlib import sha256
 import json
-from pathlib import Path
 import stat
 
 if __package__:
@@ -12,6 +11,7 @@ else:
 
 # 运行白名单与源码附加项分开，后者永不自动进入运行包。
 SOURCE_ONLY = frozenset({
+    "tests/corpus.py", "tests/corpus_v14.py", "tests/test_memory_validity.py", "tools/bench_memory_v14.py",
     ".gitignore", "desktop/README.md", "desktop/Window.cs", "desktop/Shortcuts.cs", "desktop/Setup.cs",
     "desktop/Layout.cs", "desktop/Shim.cs", "desktop/McpShim.cs", "desktop/Updater.cs",
     "tools/source_inventory.py", "tools/build_desktop.py", "tools/release_check.py", "tools/audit_desktop.py",
@@ -28,8 +28,9 @@ SOURCE_ONLY = frozenset({
     "tests/test_v12_m4.py", "tests/test_v12_m5.py",
     "tests/test_steward_core.py", "tests/test_steward_changes.py", "tests/test_retention.py",
     "tests/test_roundtable_clipboard.py",
-    "tests/test_v13_r0.py", "tests/test_v13_r1.py", "tests/test_v13_phase3.py",
+    "tests/test_v13_r0.py", "tests/test_v13_r1.py", "tests/test_v13_phase3.py", "tests/test_v13_writeback.py",
     "tests/test_v131_batch1.py", "tests/test_v131_batch2.py", "tests/test_v132_hotfix.py",
+    "tests/test_v133_ux.py",
     "desktop/app.manifest", "desktop/DpiForm.cs", "tools/probe_dpi.ps1",
 })
 

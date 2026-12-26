@@ -11,7 +11,7 @@ from memhub import platforms
 from memhub.config import runtime
 from memhub.migration_files import inspect_files
 from tests.common import HubCase, ROOT, environment
-from tests.test_mcp import TOOLS
+from tests.test_mcp import expected_tools
 
 
 class BrandPlatformTests(HubCase):
@@ -48,16 +48,16 @@ class BrandPlatformTests(HubCase):
                 original[host] = text.encode()
                 host.write_bytes(original[host])
                 self.assertEqual(servers["memhub"], third_party)
-                runner.run(self._recall(servers["capricornus_memobridge"], marker["mid"]))
+                runner.run(self._recall(servers["capricornus_memobridge"], marker["mid"], file.stem))
         report = inspect_files(paths.install_root, generated_for=paths)
         self.assertCountEqual(report["blocking_snippets"], ["integrations/codex.toml", "integrations/antigravity.json"])
         self.assertTrue(all(s["action"] == "merge" and "server_rename" not in s for s in report["snippets"]))
         self.assertEqual({path: path.read_bytes() for path in original}, original)
 
-    async def _recall(self, server, mid):
+    async def _recall(self, server, mid, agent):
         params = StdioServerParameters(**server, cwd=ROOT, env=environment(self.root))
         async with Client(params, mode="auto", read_timeout_seconds=15) as client:
-            self.assertCountEqual([tool.name for tool in (await client.list_tools()).tools], TOOLS)
+            self.assertCountEqual([tool.name for tool in (await client.list_tools()).tools], expected_tools(agent))
             result = await client.call_tool("memory_recall", {"scope": "global", "query": "两端共用标记"})
             self.assertFalse(result.is_error, result)
             self.assertEqual(json.loads(result.content[0].text)["items"][0]["mid"], mid)

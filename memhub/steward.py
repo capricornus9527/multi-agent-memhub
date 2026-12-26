@@ -3,7 +3,6 @@ from datetime import datetime
 from hashlib import sha256
 from math import ceil, isfinite
 import json
-import re
 import sqlite3
 import subprocess
 import threading
@@ -383,13 +382,17 @@ class _Codex:
 
 
 def _rows(hub, state, mids=None):
+    from .search import OUTBOUND_SQL, tombstone_sql
     with hub.db.read_strict() as db:
-        return {r["mid"]: dict(r, meta=meta_revision(r)) for r in db.execute("""
+        allowed = tombstone_sql(db, hub.archive.tombstone_filter())
+        return {r["mid"]: dict(r, meta=meta_revision(r)) for r in db.execute(f"""
             SELECT m.*,v.vuid,v.title,v.body,v.tags_json,v.review_after,v.expires_at,v.evidence_json,
-                   v.importance,v.created_at AS modified,v.actor
+                   v.importance,v.created_at AS modified,v.actor,
+                   (m.visibility='shareable' AND m.archived_at IS NULL
+                    AND (v.expires_at IS NULL OR v.expires_at>?) AND {OUTBOUND_SQL} AND {allowed}) AS sendable
             FROM memory m JOIN current_version v USING(mid)
             WHERE scope IN (SELECT value FROM json_each(?)) AND (? OR m.mid IN (SELECT value FROM json_each(?)))""",
-            (compact(state["scopes"]), mids is None, compact(mids)))}
+            (now(), compact(state["scopes"]), mids is None, compact(mids)))}
 
 
 def _stamp(row):
@@ -548,7 +551,7 @@ class _Patrol:
             original = self.rows.get(mid)
             scope = original["scope"] if original else None
             paths = self.local["paths_by_scope"].get(scope, ())
-            if (not row or not original or _stamp(row) != _stamp(original) or row["visibility"] != "shareable"
+            if (not row or not original or _stamp(row) != _stamp(original) or not row["sendable"]
                     or row["archived_at"] or scope in local["archived_scopes"]
                     or paths != local["paths_by_scope"].get(scope, ())
                     or any(local["binding_revisions"].get(p) != self.local["binding_revisions"].get(p)
@@ -637,7 +640,7 @@ class _Patrol:
         heads, page = {}, []
         originals = {}
         for row in sorted(active.values(), key=lambda r: (r["created_at"], r["mid"])):
-            if _plain(row) and row["visibility"] == "shareable":
+            if _plain(row) and row["sendable"]:
                 originals.setdefault(_fact_key(row), row["mid"])
         count = 0
         for mid, row in active.items():
@@ -657,7 +660,7 @@ class _Patrol:
             checks[mid] = check
             if check["expired"] and not row["pinned"] and row["constraint_level"] == "none":
                 self.apply(row, dict(action="expiry"), "L1")
-            elif (self.models["L2"]["enabled"] and not check["expired"] and row["visibility"] == "shareable"):
+            elif self.models["L2"]["enabled"] and row["sendable"]:
                 item = _outbound(row, check)
                 if _plain(row) and (target := originals[_fact_key(row)]) != mid:
                     item["duplicate_of"] = target
@@ -695,6 +698,7 @@ class _Patrol:
                     self.data["proposals"].append(card)
             self.save()
         if self.config["auto_upgrade"] and self.models["L3"]["enabled"] and self.ts >= self.data.get("next_upgrade", 0):
+            active = {mid: r for mid, r in active.items() if r["sendable"]}
             # 同账号 L2 刚占过冷却窗口时，下一轮即使没有新记忆也要补复核。
             pending = [card for card in self.data["proposals"] if not card.get("reviewed")
                        and not card.get("out_of_scope") and _in_scope(card, active)
@@ -710,7 +714,7 @@ class _Patrol:
 
     def duplicate(self, row, choice):
         other = self.rows.get(choice["target"])
-        if not other or not _plain(row) or not _plain(other) or other["archived_at"]:
+        if not other or not row["sendable"] or not other["sendable"] or not _plain(row) or not _plain(other):
             return False
         return ((other["created_at"], other["mid"]) < (row["created_at"], row["mid"])
                 and _fact_key(row) == _fact_key(other))
@@ -724,6 +728,8 @@ class _Patrol:
 
     def refine(self, card, automatic):
         row = self.proposal_row(card)
+        if not row["sendable"]:
+            raise HubError("VERSION_CONFLICT", "复核来源已失效，请重新巡检")
         payload = _outbound(row, self.data["checks"][row["mid"]])
         answer = self.invoke("L3", [dict(payload, proposal=card["choice"])])
         if answer is None:
@@ -798,11 +804,12 @@ class _Patrol:
                     or not draft["actor"].startswith("steward/")):
                 raise HubError("SLOT_CONFLICT", "导航槽位已有人工修改")
             entry.update(mid=draft["mid"], before=draft["vuid"])
-            self.write(draft, dict(body=body), "更新导航草稿", entry, card)
+            self.write(draft, dict(body=body, state="considering"), "更新导航草稿", entry, card)
         else:
             entry.update(mid=None, before=None)
             params = dict(scope=scope, kind="fact", slot=slot, title=entry["title"], body=body,
-                          actor="steward/" + self.state["host"], reason="生成导航草稿", visibility="private")
+                          actor="steward/" + self.state["host"], reason="生成导航草稿",
+                          visibility="private", state="considering")
             key = "patrol-" + entry["id"]
             self.data["flight"] = dict(key=key, digest=receipts.request_digest("record", params),
                                        entry=entry, card=card and card["id"], undo=False)
@@ -1561,4 +1568,3 @@ def _human_filter(db, home, reader):
                 db.create_function("user_thread", 1, lambda key: key not in excluded)
                 clauses.append("user_thread(thread_id)")
     return " WHERE " + " AND ".join(clauses) if clauses else ""
-

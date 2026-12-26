@@ -108,9 +108,9 @@
                 <button id="obGoPlatforms" type="button" class="btn primary sm">去接通平台</button>
               </div>
               <div id="obStepMemory" class="card stack-sm ob-step">
-                <strong>2. 记下 1 条你的习惯</strong>
+                <strong>2. 记下 1 条你的习惯 <span id="obMemoryDone" class="tag" hidden>已完成</span></strong>
                 <p class="hint">写下常用回答风格或硬红线，下次开新对话 AI 直接记住。</p>
-                <button id="obGoQuickAdd" type="button" class="btn ghost sm">随手记一条</button>
+                <button id="obGoQuickAdd" type="button" class="btn ghost sm">随手记一句</button>
               </div>
               <div id="obStepSteward" class="card stack-sm ob-step">
                 <strong>3. 开启后台管家与备份（可选）</strong>
@@ -146,8 +146,10 @@
             <label>搜索<input name="q" type="search"></label>
             <label>平台<select name="platform" id="archivePlatform"></select></label>
             <label>项目<select name="scope" id="archiveScope"></select></label>
-            <label>开始日期<input name="date_from" type="date"></label>
-            <label>结束日期<input name="date_to" type="date"></label>
+            <div class="archive-dates">
+              <label>开始日期<input name="date_from" type="date"></label>
+              <label>结束日期<input name="date_to" type="date"></label>
+            </div>
             <div class="row wrap gap-xs"><label><input name="include_deleted" type="checkbox">查看已删除或已排除档案</label><button class="btn primary sm" type="submit">查询</button></div>
           </form>
           <details class="card stack"><summary>采集与导入</summary>
@@ -238,7 +240,8 @@
           </article>
           <article class="plate stack">
             <div class="row between wrap gap-xs">
-              <h2>待确认</h2>
+              <h2 id="stewardPending">待确认</h2>
+              <button id="stewardConflicts" class="btn ghost sm" type="button" hidden></button>
               <label>来源 <select id="stewardProposalSource" class="select-sm">
                 <option value="all">全部</option><option value="local">本地管家</option><option value="external">外部助手</option>
               </select></label>
@@ -603,13 +606,13 @@
       <!-- ================= 4. 设置与同步（低频维护全收在这里） ================= -->
       <section id="page-settings" class="page stack" hidden>
         <article class="plate stack">
+          <h2>常规设置</h2>
+          <p id="desktopOnly" class="hint" hidden>窗口关闭行为和开机静默启动仅在桌面安装版中可用。</p>
           <label for="closeAction">窗口关闭行为</label>
-          <select id="closeAction">
+          <select id="closeAction" disabled>
             <option value="tray">隐藏到系统托盘，继续后台运行（默认）</option>
             <option value="exit">退出管理台并停止后台运行</option>
           </select>
-        </article>
-        <article class="plate stack-sm">
           <label class="row gap-xs"><input type="checkbox" id="trayStartup" disabled> 开机静默启动到托盘</label>
           <p id="trayStartupStatus" class="hint" role="status">正在读取当前用户的启动项…</p>
         </article>

@@ -1,4 +1,4 @@
-"""MemHub 可选桌宠的轻量公共入口。"""
+"""忆桥 MemoBridge 可选桌宠的轻量公共入口。"""
 from .protocol import (
     INTERACTION_SCRIPTS, SUPPORTED_STATES, PetState, append_event, is_enabled,
     read_config_readonly, read_state_readonly, record_mcp_activity, set_enabled,

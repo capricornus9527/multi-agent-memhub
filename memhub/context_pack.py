@@ -1,5 +1,6 @@
 """本机唤醒卡与共用同一出站边界的 Markdown 包。"""
 from collections import Counter
+from contextlib import contextmanager
 from datetime import date
 import hashlib
 import json
@@ -14,7 +15,7 @@ from .config import overlaps
 from .local_state import LocalState
 from .models import HubError, expiration, invalid, is_uuid4, line, now
 from .scope import _plain, _strip_prefix, normalize_workspace_path, resolve_scope
-from .search import INDEPENDENT_SQL, PINNED_HEADING
+from .search import INDEPENDENT_SQL, LOCAL_SQL, OUTBOUND_SQL, PINNED_HEADING, tombstone_sql
 
 PRESETS = ("coding", "cold_review", "quick_handoff")
 INDEPENDENT_HEADING = "# 白纸冷审 / 独立探索"
@@ -85,7 +86,8 @@ _CURRENT = "FROM memory m JOIN current_version v USING(mid)"
 _FIELDS = """m.mid,m.scope,m.kind,m.slot,m.pinned,m.visibility,v.vid,v.vuid,v.rev,
              v.created_at,v.actor,v.title,v.body"""
 _ACTIVE = "m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at > :clock)"
-_VISIBLE = "(m.scope=:scope OR m.scope NOT IN (SELECT value FROM json_each(:archived_scopes)))"
+_NOT_ARCHIVED = "m.scope NOT IN (SELECT value FROM json_each(:archived_scopes))"
+_VISIBLE = f"(m.scope=:scope OR {_NOT_ARCHIVED})"
 _CARD = "(m.scope='global' AND m.slot IS 'user_card')"
 _PORTFOLIO = "coalesce(m.slot IN (SELECT value FROM json_each(:slots)), 0)"
 _LATEST = "v.created_at DESC, v.vid DESC"
@@ -103,31 +105,45 @@ def _params(scope, reference_time):
                 slots=json.dumps(PORTFOLIO_SLOTS))
 
 
+@contextmanager
+def _read_valid(db):
+    # 也支持圆桌在原主库事务内重验冻结选材。副库只读，缺失时不初始化。
+    from .service import Service
+    stones = Service(db.runtime, initialize=False).archive.tombstone_filter()
+    with db.read_strict() as conn:
+        yield conn, tombstone_sql(conn, stones)
+
+
 def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, workspace_path=None):
     """本机卡片可以展示私有记忆。出站包不从这里取材。"""
     state = local_state.project_snapshot()
     archived = state["archived_scopes"]
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
+        active = f"{_ACTIVE} AND {OUTBOUND_SQL} AND {allowed}"
         scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
                               paths=db.runtime)["scope"]
         params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(archived)))
 
-        def rows(where, order=_LATEST):
+        def rows(where, order=_LATEST, *, predicate=active):
             return [dict(row, scope_archived=row["scope"] in archived) for row in conn.execute(
-                f"SELECT {_FIELDS} {_CURRENT} WHERE {_ACTIVE} AND {_VISIBLE} AND {where} ORDER BY {order}", params)]
+                f"SELECT {_FIELDS},m.state {_CURRENT} WHERE {predicate} AND {_VISIBLE} AND {where} ORDER BY {order}", params)]
 
         selected = "(:scope IS NULL OR m.scope=:scope)"
-        pins = rows("m.pinned=1 AND (:scope IS NULL OR m.scope IN (:scope,'global'))",
-                    f"(m.scope=:scope) DESC, {_LATEST}")
+        pins = rows("(m.pinned=1 OR m.constraint_level<>'none' OR m.state='rejected') "
+                    "AND (:scope IS NULL OR m.scope IN (:scope,'global'))",
+                    f"(m.scope=:scope) DESC, {_LATEST}", predicate=f"{_ACTIVE} AND {LOCAL_SQL} AND {allowed}")
+        for pin in pins:
+            if pin["state"] == "rejected":
+                pin["recall_reason"] = "已否决，禁止采用"
         handoffs = rows("m.kind='handoff'")
         recent = {kind: rows(f"{selected} AND m.kind='{kind}' AND m.pinned=0", _LATEST + " LIMIT 5")
                   for kind in ("decision", "pitfall")}
         summary = {}
         for name, slot in conn.execute(f"""
                 SELECT DISTINCT m.scope,m.slot {_CURRENT}
-                WHERE {_ACTIVE} AND {_VISIBLE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
+                WHERE {active} AND {_VISIBLE} AND {selected} AND {_PORTFOLIO} ORDER BY m.scope,m.slot""", params):
             summary.setdefault(name, []).append(slot)
-        card = conn.execute(f"SELECT m.visibility {_CURRENT} WHERE {_ACTIVE} AND {_CARD} "
+        card = conn.execute(f"SELECT m.visibility {_CURRENT} WHERE {active} AND {_CARD} "
                             f"ORDER BY {_LATEST} LIMIT 1", params).fetchone()
         domains = {"domain:playbook"}
         domains.update(r[0] for r in conn.execute("""
@@ -155,17 +171,17 @@ def _changed():
     raise HubError("VERSION_CONFLICT", "材料、范围或授权已变，请刷新预览并重新选择")
 
 
-def _outbound(conn, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
+def _outbound(conn, allowed, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
               group=None, group_by_scope=False, archived_scopes=()):
     # 计数与正文使用同一读快照、同一筛选范围。私有条目仅作计数，不读取其正文。
-    query = f"{_CURRENT} WHERE {_ACTIVE} AND ({where})"
+    query = f"{_CURRENT} WHERE {_ACTIVE} AND {OUTBOUND_SQL} AND ({where})"
     private = conn.execute(f"SELECT count(*) {query} AND m.visibility<>'shareable'", params).fetchone()[0]
     if max_chars is not None:
         # 即使只计字段名，每条也至少占用这些字符。多取一条判断截断，避免加载整个库的正文。
         limit = max_chars // sum(map(len, _TRACE)) + 1
     rows, rejected = filter_outbound_rows(conn.execute(f"""
         SELECT {_FIELDS},m.meta_updated_at,m.meta_device {query}
-        AND m.visibility='shareable' ORDER BY {order} LIMIT :limit
+        AND m.visibility='shareable' AND {allowed} ORDER BY {order} LIMIT :limit
     """, dict(params, limit=limit)))
     items, counts, sources = [], Counter(), []
     markdown, section, truncated = heading, None, False
@@ -215,16 +231,22 @@ def pet_topics(root, *, scope="global"):
     db = Database(root)
     if not db.path.is_file() or scope != "global":
         return []
-    with db.read_strict() as conn:
-        pack = _outbound(conn, _params(scope, None),
+    with _read_valid(db) as (conn, allowed):
+        pack = _outbound(conn, allowed, _params(scope, None),
                          "m.scope=:scope AND coalesce(m.slot,'') NOT GLOB 'prompt.*' "
                          "AND m.kind IN ('fact','preference','decision')", limit=5)
     return [dict(title=_clip(item["title"], 96), summary=_clip(item["body"], 160)) for item in pack["items"]]
 
 
-def build_user_card(db, *, reference_time=None):
-    with db.read_strict() as conn:
-        pack = _outbound(conn, _params("global", reference_time), _CURRENT_CARD, limit=1)
+def build_user_card(db, *, reference_time=None, include_habits=False):
+    with _read_valid(db) as (conn, allowed):
+        if include_habits:
+            # 仅供快捷复制。迁移向导和其他调用仍只读取当前个人说明书。
+            return _outbound(conn, allowed, _params("global", reference_time),
+                             f"{_CURRENT_CARD} OR (m.scope=:scope AND m.kind='preference' AND NOT {_CARD} "
+                             "AND coalesce(m.slot,'') NOT GLOB 'prompt.*')",
+                             order=f"{_CARD} DESC, m.pinned DESC, {_LATEST}", max_chars=4096)
+        pack = _outbound(conn, allowed, _params("global", reference_time), _CURRENT_CARD, limit=1)
     if pack["items"]:
         pack.update(pack["items"][0])
     return dict(pack, excluded_private=bool(pack["excluded_private_count"]))
@@ -238,9 +260,11 @@ def _pack_scope(conn, state, scope, workspace_path, paths):
 
 def build_portfolio_pack(db, *, scope=None, reference_time=None, workspace_path=None):
     state = LocalState(db.directory.parent).project_snapshot()
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
         scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
-        return _outbound(conn, _params(scope, reference_time), f"(:scope IS NULL OR m.scope=:scope) AND {_PORTFOLIO}",
+        params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(state["archived_scopes"])))
+        return _outbound(conn, allowed, params,
+                         f"{_NOT_ARCHIVED} AND (:scope IS NULL OR m.scope=:scope) AND {_PORTFOLIO}",
                          heading="# 成果证据账本 / 履历素材包\n\n" + _EVIDENCE,
                          order=f"m.scope,m.slot,{_LATEST}", group_by_scope=True)
 
@@ -263,10 +287,11 @@ def build_distill_pack(db, *, scope=None, limit=30, reference_time=None, workspa
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
     state = LocalState(db.directory.parent).project_snapshot()
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
         scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
-        return _outbound(conn, _params(scope, reference_time),
-                         f"(:scope IS NULL OR m.scope=:scope) AND (NOT {_CARD} OR {_CURRENT_CARD})",
+        params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(state["archived_scopes"])))
+        return _outbound(conn, allowed, params,
+                         f"{_NOT_ARCHIVED} AND (:scope IS NULL OR m.scope=:scope) AND (NOT {_CARD} OR {_CURRENT_CARD})",
                          heading=_DISTILL, limit=limit)
 
 
@@ -282,7 +307,7 @@ def _section(row):
 
 def build_context_pack(db, *, scope=None, preset="coding", include_global=None, include_user_card=None,
                        playbooks=None, include_portfolio=False, max_chars=24000, reference_time=None,
-                       workspace_path=None, independent=None, _source_ids=None):
+                       workspace_path=None, independent=None, _source_ids=None, _local_preview=False):
     if preset not in PRESETS:
         invalid("未知的场景预设")
     if type(max_chars) is not int or not 1 <= max_chars < 2**63:
@@ -330,9 +355,10 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
     state = LocalState(db.directory.parent).project_snapshot()
     archived = state["archived_scopes"]
     params["archived_scopes"] = json.dumps(list(archived))
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
         params["scope"] = _pack_scope(conn, state, scope, workspace_path, db.runtime)
-        pack = _outbound(conn, params, f"{_VISIBLE} AND ({where})", heading=heading[:max_chars],
+        visible = _VISIBLE if _local_preview else _NOT_ARCHIVED
+        pack = _outbound(conn, allowed, params, f"{visible} AND ({where})", heading=heading[:max_chars],
                          group=_section, order=order, max_chars=max_chars, archived_scopes=archived)
     return dict(pack, preset=preset, independent=independent)
 
@@ -388,18 +414,18 @@ def web_brief(db, *, purpose, recipient, scope="global", expected=None, confirm=
         where = "0"
     params = _params(scope, None)
     params.update(known=json.dumps(list(versions)), sent=json.dumps([v for v in versions.values() if v]))
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
         # 已提供的条目退出本次长度预算不代表撤回。只用当前身份和权限判断是否仍然有效。
         active = {r[0] for r in conn.execute(f"""SELECT m.mid {_CURRENT}
-            WHERE {_ACTIVE} AND ({where}) AND m.visibility='shareable'
+            WHERE {_ACTIVE} AND ({where}) AND m.visibility='shareable' AND {OUTBOUND_SQL} AND {allowed}
             AND m.mid IN (SELECT value FROM json_each(:known))""", params)}
         if purpose == "recent":
             # 先界定最近的简版，确认后不能把更久远的旧记录当成近况继续翻出。
             order = ("substr(v.created_at,1,10) DESC,m.pinned DESC,(m.kind IN ('handoff','decision','pitfall')) DESC,"
                      f"v.importance DESC,{_LATEST}")
-            pack = _outbound(conn, params, where, order=order, limit=6)
+            pack = _outbound(conn, allowed, params, where, order=order, limit=6)
         else:
-            pack = _outbound(conn, params, f"({where}) AND v.vuid NOT IN (SELECT value FROM json_each(:sent))",
+            pack = _outbound(conn, allowed, params, f"({where}) AND v.vuid NOT IN (SELECT value FROM json_each(:sent))",
                              limit=6)
     blocks = []
     changes = dict(added=0, corrected=0, withdrawn=0)
@@ -494,9 +520,9 @@ def _prompt(db, purpose, recipient, params, custom, desktop):
     if params.keys() - {"scope", "mid", "vuid", "custom_id", "directory"}:
         invalid("口令仅接受来源引用")
     revisions, values = [], {"日期": date.today().isoformat(), "项目": scope}
-    with db.read_strict() as conn:
+    with _read_valid(db) as (conn, allowed):
         def select(where, limit=1):
-            pack = _outbound(conn, query, where, limit=limit)
+            pack = _outbound(conn, allowed, query, where, limit=limit)
             revisions.append(pack["source_revision"])
             return pack["items"]
 

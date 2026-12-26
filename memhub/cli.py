@@ -30,8 +30,8 @@ def parser(json_errors=False):
                 raise HubError("INVALID_ARGUMENT", message)
             super().error(message)
 
-    cli = Parser(description="本地共享记忆中枢")
-    cli.add_argument("--root", type=Path, help="用户数据绝对目录，默认使用本机应用数据目录下的 MemHub")
+    cli = Parser(description="忆桥 MemoBridge 本地共享记忆中枢")
+    cli.add_argument("--root", type=Path, help=r"用户数据绝对目录，默认为 %%LOCALAPPDATA%%\MemHub")
     cli.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
     cli.add_argument("--local-app-data", metavar="PATH", help="指定本机应用数据绝对目录")
     cli.add_argument("--json", action="store_true")
@@ -87,6 +87,8 @@ def parser(json_errors=False):
     targets.add_argument("--all", dest="all_platforms", action="store_true")
     p = command("mcp", "启动 stdio 服务")
     p.add_argument("--agent", default="user", help="默认操作者")
+    p.add_argument("--host-platform", help="本地宿主平台 ID，独立于操作者名称")
+    p.add_argument("--host-surface", choices=("desktop", "cli"), help="标题写回绑定的宿主来源")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
     mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交分级审批提案")
@@ -577,7 +579,8 @@ def _dispatch(command, paths, params):
         if params.get("work"):
             return run_participant(hub)
         return run(hub, agent=params["agent"], readonly=params.get("readonly", False),
-                   propose_only=params.get("propose_only", False))
+                   propose_only=params.get("propose_only", False), host_platform=params.get("host_platform"),
+                   host_surface=params.get("host_surface"))
     if command == "doctor":
         return doctor(hub)
     if command == "init":
