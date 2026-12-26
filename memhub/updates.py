@@ -26,11 +26,35 @@ import zipfile
 import zlib
 
 from .config import checked_path, data_path, desktop_root, overlaps, runtime, test_host
-from .coordination import save_state
-from .db import SCHEMA_VERSION, file_lock
+from .coordination import check_schema, save_state
+from .db import file_lock
 from .local_state import unique_keys
 from .models import HubError, invalid
 from .version import VERSION as CURRENT, CHANNEL
+
+
+def semantic_manifest(doc):
+    """独立路线 B 清单，仅校验元数据，不授予加载或下载权限。"""
+    fields = {"component_version", "backend", "model_id", "model_revision", "model_sha256",
+              "tokenizer_sha256", "runtime_sha256", "dimension", "pooling", "normalization",
+              "distance_metric", "projection_version", "minimum_core_version", "license_manifest"}
+    if (type(doc) is not dict or doc.keys() != fields
+            or any(not isinstance(doc[k], str) or not 0 < len(doc[k]) <= 256
+                   or doc[k].strip() != doc[k] or not doc[k].isprintable() for k in fields - {"dimension"})
+            or type(doc["dimension"]) is not int or not 1 <= doc["dimension"] <= 65536
+            or not _version(doc["component_version"])
+            or not () < _version(doc["minimum_core_version"]) <= _version(CURRENT)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", doc["backend"])
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", doc["model_id"])
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", doc["model_revision"])
+            or any(not re.fullmatch("[0-9a-f]{64}", doc[k]) for k in fields if k.endswith("_sha256"))
+            or doc["pooling"] != "cls" or doc["normalization"] != "l2"
+            or doc["distance_metric"] not in ("cosine", "dot", "l2")
+            or not re.fullmatch(r"[A-Za-z0-9_-]+\.json", doc["license_manifest"])
+            or any(part.endswith(".") or Path(part).is_reserved()
+                   for part in (*doc["model_id"].split("/"), doc["backend"], doc["license_manifest"]))):
+        raise ValueError("语义组件元数据无效或与当前核心不兼容")
+    return doc
 
 
 def _newer(tag):
@@ -231,6 +255,7 @@ def _manifest(folder, version, *, target=False):
     channel = manifest.get("channel")
     if (target and channel != "stable") or (not target and channel not in (None, CHANNEL)):
         raise ValueError
+    check_schema(manifest)
     files = manifest["files"]
     if manifest["version"] != version or not isinstance(files, dict) or "hub.py" not in files:
         raise ValueError
@@ -366,7 +391,13 @@ def _preflight(paths, version, target, state):
             _archive(paths, target, release, report)
         else:
             report["blockers"].append("installation_type")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError, HubError):
+    except HubError as exc:
+        if exc.code == "SCHEMA_MISMATCH":
+            report["blockers"].append("schema_mismatch")
+            report.update(status="blocked", message=exc.message)
+            return report
+        report["blockers"].append("inspection_failed")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
         report["blockers"].append("inspection_failed")
     if report["conflicts"]:
         report["blockers"].append("local_changes")
@@ -824,10 +855,7 @@ def _transfer(http, url, destination, receipt, expected, loopback, progress, wat
 def _compatible(doc, version):
     if not isinstance(doc, dict) or doc.get("version") != version or doc.get("channel") != "stable":
         raise ValueError("清单与发布版本不一致")
-    lo, hi = doc.get("data_schema_min"), doc.get("data_schema_max")
-    if (type(lo) is not int or type(hi) is not int or not lo <= SCHEMA_VERSION <= hi
-            or doc.get("requires_exclusive_upgrade") is not False):
-        raise HubError("SCHEMA_MISMATCH", "数据结构不兼容或需要独占升级，请按发布说明手动迁移。")
+    check_schema(doc, package=True)
     files = doc.get("files")
     if not isinstance(files, dict) or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
                                               for h in files.values()):

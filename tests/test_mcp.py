@@ -16,6 +16,7 @@ from mcp.client.stdio import StdioServerParameters
 
 from memhub.db import SCHEMA_VERSION
 from memhub.models import KINDS, REQUIRED_SLOT, compact
+from memhub.roundtable.win_job import WinJobObject
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 
 TOOLS = {
@@ -53,11 +54,11 @@ def frame(method, request_id=None, **params):
 class PipePeer:
     """按字节驱动 stdin，独立读线程为 stdout 的逐帧校验提供超时。"""
 
-    def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT, extra_args=()):
+    def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT, extra_args=(), env=None, root=None):
         self.case = case
         self.agent = agent
         self.log = case.root / f"{name}.stderr"
-        args = arguments(case.root)
+        args = arguments(root or case.root)
         if agent is not None:
             args += ["--agent", agent]
         args.extend(extra_args)
@@ -69,9 +70,10 @@ class PipePeer:
                 "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')"
             )
             args[len(FLAGS):len(FLAGS)] = ["-c", bootstrap]
+        self.job = case.enterContext(WinJobObject())
         with self.log.open("wb") as err:
-            self.proc = subprocess.Popen(
-                [PYTHON, *args], cwd=cwd, env=environment(case.root),
+            self.proc = self.job.spawn(
+                [PYTHON, *args], cwd=cwd, env=environment(case.root) if env is None else env,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             )
         case.addCleanup(self.close)
@@ -92,6 +94,8 @@ class PipePeer:
         try:
             data = self.lines.get(timeout=15)
         except queue.Empty:
+            self.job.terminate()
+            self.close(expected=None)
             self.case.fail(f"请求 {request_id} 超时：{self.log.read_text('utf-8')}")
         self.case.assertTrue(data.startswith(b"{") and data.endswith(b"\n"),
                              (data, self.log.read_text("utf-8")))
@@ -138,15 +142,22 @@ class PipePeer:
     def assert_end(self):
         self.case.assertEqual(self.lines.get(timeout=2), b"", "stdout 存在额外输出")
 
-    def close(self):
-        self.proc.stdin.close()
+    def close(self, timeout=5, *, expected=0):
+        if self.proc.stdout.closed:
+            return
         try:
-            self.proc.wait(timeout=5)
+            self.proc.stdin.close()
+            code = self.proc.wait(timeout=timeout)
+            if expected is not None:
+                self.case.assertEqual(code, expected, self.log.read_text("utf-8"))
         except subprocess.TimeoutExpired:
-            self.proc.kill()
+            self.job.terminate()
             self.proc.wait(timeout=5)
-        self.reader.join(timeout=2)
-        self.proc.stdout.close()
+            raise
+        finally:
+            self.job.close()
+            self.reader.join(timeout=2)
+            self.proc.stdout.close()
 
 
 class FixtureSource:
@@ -173,12 +184,51 @@ class FixtureSource:
 
 
 class MCPTests(HubCase):
+    def test_benchmark_cold_entry_and_instrumentation_have_separate_gates(self):
+        from tools.bench_mcp_startup import benchmark, _cold_gate
+        report = benchmark(2)
+        self.assertNotIn("sdk_import", report["cold"])
+        self.assertGreater(report["cold"]["process_to_list"]["p50"], 0)
+        self.assertGreater(report["cold_instrumented"]["sdk_import"]["p50"], 0)
+        self.assertEqual(report["gates"]["cold_regression"]["status"], "not_evaluated")
+        self.assertIsNot(report["passed"], True)
+        baseline = dict(report, cold={"process_to_list": {"p50": 0.1, "p95": 0.2}})
+        self.assertEqual(_cold_gate(report, baseline)["status"], "failed")
+        with self.assertRaises(ValueError):
+            _cold_gate(report, dict(baseline, cold_method="instrumented"))
+
+    def test_benchmark_timeout_reaps_real_interpreter(self):
+        import _winapi as win
+        from tools.bench_mcp_startup import child, _line
+        args = [PYTHON, *FLAGS, "-c", "import os,time; print(os.getpid(),flush=True); time.sleep(30)"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            with child(args, environment(self.root), timeout=0.1) as proc:
+                pid = int(_line(proc.stdout))
+                handle = win.OpenProcess(win.SYNCHRONIZE, False, pid)
+                self.addCleanup(win.CloseHandle, handle)
+        self.assertIsNotNone(proc.returncode)
+        self.assertEqual(win.WaitForSingleObject(handle, 2000), win.WAIT_OBJECT_0)
+
+    def test_pipe_peer_does_not_mistake_failed_exit_for_clean_eof(self):
+        with patch("tests.test_mcp.arguments", return_value=[*FLAGS, "-c", "raise SystemExit(7)"]):
+            peer = PipePeer(self, "failed")
+        with self.assertRaises(AssertionError):
+            peer.close()
+        with patch("tests.test_mcp.arguments", return_value=[*FLAGS, "-c", "import time;time.sleep(30)"]):
+            stuck = PipePeer(self, "stuck")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            stuck.close(timeout=0.1)
+        self.assertIsNotNone(stuck.proc.returncode)
+
     def test_lazy_roundtable_import_and_nonblocking_startup(self):
         from memhub.db import file_lock
+        from tools.bench_mcp_startup import child
         command = ("import sys,memhub.mcp_server as m; m._tools('codex'); "
                    "assert 'memhub.roundtable.web_api' not in sys.modules; "
                    "assert 'memhub.roundtable.adapters' not in sys.modules")
-        subprocess.run([PYTHON, *FLAGS, "-c", command], cwd=ROOT, env=environment(self.root), check=True)
+        with child([PYTHON, *FLAGS, "-c", command], environment(self.root)) as proc:
+            out, err = proc.communicate(timeout=30)
+            self.assertEqual(out, b"", err)
         self.hub.record(SCOPE, "fact", "同步等待测试", "待导出", sync=False)
         with file_lock(self.hub.db.directory / "sync.lock"):
             peer = PipePeer(self, "startup")
@@ -652,6 +702,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertNotEqual(a.proc.wait(timeout=5), 0)
         a.assert_end()
         self.assertFalse(a.proc.stdin.closed)
+        a.close(expected=None)
         last = b.call(5, "memory_supersede", mid=first["mid"], expected_vid=latest["vid"],
                       body="进程 A 退出后继续")
         result = b.call(6, "memory_recall", scope=SCOPE, query="发布流程")

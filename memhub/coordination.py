@@ -8,7 +8,8 @@ import time
 import uuid
 import _winapi
 
-from .config import checked_path, data_path, overlaps
+from .config import checked_path, data_path, desktop_root, overlaps
+from .db import SCHEMA_VERSION
 from .models import HubError, compact, invalid, is_uuid4
 
 
@@ -17,15 +18,24 @@ def key(root):
 
 
 def control(paths):
-    folder = paths.control_root
+    return _checked_control(paths, paths.control_root)
+
+
+def _root_control(paths):
+    # 迁移日志按数据根定位。--local-app-data 仍决定应用级凭据和历史登记位置。
+    folder = paths.sandbox / "coordination" if paths.isolated else paths.user_root.parent / "MemHub-Control"
+    return _checked_control(paths, folder)
+
+
+def _checked_control(paths, folder):
     if any(overlaps(folder, root) for root in (paths.install_root, paths.user_root)):
         invalid("迁移协调区必须独立于程序和数据目录")
     return checked_path(folder)
 
 
-def read_state(path):
+def read_state(path, *, object_pairs_hook=None):
     try:
-        data = json.loads(checked_path(path).read_text("utf-8"))
+        data = json.loads(checked_path(path).read_text("utf-8"), object_pairs_hook=object_pairs_hook)
         if not isinstance(data, dict):
             raise ValueError
         return data
@@ -33,6 +43,28 @@ def read_state(path):
         return None
     except (ValueError, RecursionError) as exc:
         raise HubError("RECOVERY_REQUIRED", "迁移记录不可读，需核对恢复点") from exc
+
+
+def check_schema(doc, *, package=False):
+    """v5 只识别升级要求。旧布局可省略字段，正式桌面更新包仍须显式声明兼容范围。"""
+    main = doc.get("schema_version", SCHEMA_VERSION)
+    archive = doc.get("archive_schema_version", 1)
+    lo, hi = doc.get("data_schema_min"), doc.get("data_schema_max")
+    newer = max(v for v in (SCHEMA_VERSION, main, lo) if type(v) is int)
+    if (doc.get("requires_exclusive_upgrade") is True or doc.get("exclusive_migration") is True
+            or newer > SCHEMA_VERSION or type(archive) is int and archive > 1):
+        reason = (f"主库 v{newer}" if newer > SCHEMA_VERSION else
+                  f"档案库 v{archive}" if type(archive) is int and archive > 1 else "当前声明")
+        raise HubError("SCHEMA_MISMATCH",
+                       f"EXCLUSIVE_MIGRATION：{reason} 需要独占迁移，请停止所有宿主，使用新版 Setup 核对数据根"
+                       "和程序、数据成对恢复点。未提交时回滚事务，尚无新版写入时才可成对恢复。"
+                       "已有新版写入或撤回时须使用兼容程序，禁止只切回 v5 或恢复旧快照。")
+    if (type(main) is not int or main != SCHEMA_VERSION or type(archive) is not int or archive != 1
+            or doc.get("exclusive_migration", False) is not False
+            or doc.get("requires_exclusive_upgrade", None if package else False) is not False
+            or (package or "data_schema_min" in doc or "data_schema_max" in doc)
+            and (type(lo) is not int or type(hi) is not int or not 1 <= lo <= SCHEMA_VERSION <= hi)):
+        raise HubError("SCHEMA_MISMATCH", "数据兼容声明无效或不支持当前版本，请核对安装清单及恢复点。")
 
 
 def save_state(path, data):
@@ -78,13 +110,57 @@ def _handle(path, exclusive, existing):
 
 
 @contextmanager
+def _register(root, exclusive):
+    """以无名额上限的共享句柄登记，同一根跨会话互斥，无需为只读进程创建锁文件。"""
+    import ctypes as c
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateEventExW
+    create.restype = c.c_void_p
+    inspect = kernel.OpenEventW
+    inspect.restype = c.c_void_p
+    prefix = "Global\\MemoBridge-" + key(root)
+    own, opposite = ("-exclusive", "-shared") if exclusive else ("-shared", "-exclusive")
+    # 先发布自己的句柄，再查对方。并发竞争最多双方退让，不可能双方都通过。
+    # 事件只用于存在性检测，最后一个进程退出（含强杀）时由系统自动清理。
+    c.set_last_error(0)
+    handle = create(None, prefix + own, 0, _winapi.SYNCHRONIZE)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        if exclusive and c.get_last_error() == _winapi.ERROR_ALREADY_EXISTS:
+            raise HubError("MIGRATION_BUSY", "存在独占迁移，请停写后重试")
+        other = inspect(_winapi.SYNCHRONIZE, False, prefix + opposite)
+        if other:
+            _winapi.CloseHandle(other)
+            raise HubError("MIGRATION_BUSY", "存在活动服务或迁移，请停写后重试")
+        if c.get_last_error() != 2:  # ERROR_FILE_NOT_FOUND 才能认定对方不存在。
+            raise c.WinError(c.get_last_error())
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+@contextmanager
 def access(paths, *, exclusive=False, readonly=False):
     folder = control(paths)
-    if not readonly:
-        folder.mkdir(parents=True, exist_ok=True)
     with ExitStack() as handles:
-        for root in sorted((paths.install_root, paths.user_root), key=lambda p: os.path.normcase(str(p))):
+        # 版本切换时，即使目标数据根也改变，仍与旧版本共享稳定入口的登记。
+        roots = {paths.install_root, paths.user_root}
+        if base := desktop_root(paths.install_root):
+            roots.add(base)
+        ordered = sorted(roots, key=lambda p: os.path.normcase(str(p)))
+        for root in ordered:
+            handles.enter_context(_register(root, exclusive))
+        # 保留旧版进程可识别的文件锁。首次只读即使无文件也已完成跨进程登记。
+        if not readonly:
+            folder.mkdir(parents=True, exist_ok=True)
+            if exclusive and (receipts := _root_control(paths)) != folder:
+                receipts.mkdir(parents=True, exist_ok=True)
+        for root in ordered:
             handles.enter_context(_handle(folder / (key(root) + ".lock"), exclusive, readonly))
+        # 上次独占迁移进程可能已退出。取得锁并不代表持久化停写要求已解除。
+        journal(paths)
         yield
 
 
@@ -133,11 +209,24 @@ def legacy_locks(paths, root):
 
 
 def journal_path(paths):
-    return control(paths) / (key(paths.user_root) + ".json")
+    return _root_control(paths) / (key(paths.user_root) + ".json")
 
 
 def journal(paths):
-    row = read_state(journal_path(paths))
+    from .local_state import unique_keys
+
+    path = journal_path(paths)
+    row = read_state(path, object_pairs_hook=unique_keys)
+    if row is not None:
+        check_schema(row)
+    legacy = control(paths) / path.name
+    if legacy != path:
+        old = read_state(legacy, object_pairs_hook=unique_keys)
+        if old is not None:
+            check_schema(old)
+            if row is not None and old != row:
+                raise HubError("RECOVERY_REQUIRED", "新旧迁移记录冲突，请核对成对恢复点")
+            row = old
     if row is not None and (row.get("target") != key(paths.user_root) or not is_uuid4(row.get("batch"))
                             or not isinstance(row.get("source"), str) or not isinstance(row.get("original"), str)
                             or row.get("phase") not in ("copying", "verified", "installed", "active", "rolled_back")

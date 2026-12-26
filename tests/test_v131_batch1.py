@@ -332,7 +332,8 @@ class DotAndDshTests(HubCase):
         layout = read_layout(self.root)
         batch, source = str(uuid.uuid4()), key(self.hub.runtime.install_root)
         save_state(layout_path(self.root), dict(layout, batch=batch, migrated_from=source))
-        receipt = journal_path(paths)
+        # 模拟历史自定义 --local-app-data 协调区中的迁移回执，验证兼读路径与桥接传参。
+        receipt = paths.control_root / journal_path(paths).name
         receipt.parent.mkdir(parents=True)
         save_state(receipt, dict(batch=batch, dataset=layout["dataset"], source=source, target=key(self.root),
                                  original="fixture", verified="fixture", phase="active"))

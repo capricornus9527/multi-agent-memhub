@@ -145,6 +145,125 @@ sys.exit(main())
         self.cli("init", error="RECOVERY_REQUIRED")
         self.assertFalse(db.exists())
 
+    def test_old_entry_refuses_exclusive_install_or_data_root_until_repaired(self):
+        db = Path(self.cli("init")["database"])
+        original = db.read_bytes()
+        layout = db.with_name("installation.json")
+        before = layout.read_bytes()
+        package = self.install / "MANIFEST.json"
+        package.write_text(json.dumps(dict(data_schema_min=6, data_schema_max=6,
+                                           requires_exclusive_upgrade=True)), "utf-8")
+        self.cli("init", error="SCHEMA_MISMATCH")
+        package.unlink()
+        for fields in (dict(schema_version=6), dict(exclusive_migration=True), dict(archive_schema_version=2)):
+            with self.subTest(fields=fields):
+                layout.write_text(json.dumps(dict(json.loads(before), **fields)), "utf-8")
+                self.cli("init", error="SCHEMA_MISMATCH")
+                self.assertEqual(db.read_bytes(), original)
+        layout.write_bytes(before)
+        self.assertEqual(self.cli("preflight")["database_version"], 5)
+
+    def test_old_version_checks_stable_pointer_and_target_before_initializing(self):
+        home = self.install
+        self.install = home / "versions/v1.4.0"
+        self.install.mkdir(parents=True)
+        (self.install / "MemoBridgeWindow.exe").touch()
+        (self.install / "MANIFEST.json").write_text('{"schema_version":5}', "utf-8")
+        pointer = home / "active.json"
+        for flag in (dict(exclusive_migration=True), dict(schema_version=6)):
+            with self.subTest(flag=flag):
+                pointer.write_text(json.dumps(dict(active=self.install.name, **flag)), "utf-8")
+                self.cli("preflight", error="SCHEMA_MISMATCH")
+        target = home / "versions/v1.5.0"
+        target.mkdir()
+        (target / "MANIFEST.json").write_text('{"requires_exclusive_upgrade":true}', "utf-8")
+        for pending in (True, False):
+            with self.subTest(pending=pending):
+                state = dict(active=target.name, previous=self.install.name, pending_health=pending)
+                pointer.write_text(json.dumps(state), "utf-8")
+                self.cli("init", error="SCHEMA_MISMATCH")
+                self.assertEqual(json.loads(pointer.read_bytes()), state)
+        self.assertFalse((self.profile / "MemHub").exists())
+        pointer.write_text('{"active":"../other"}', "utf-8")
+        self.cli("preflight", error="RECOVERY_REQUIRED")
+        pointer.write_text(json.dumps(dict(active=self.install.name)), "utf-8")
+        self.assertEqual(self.cli("preflight")["state"], "empty")
+
+    def test_shared_root_is_not_split_by_local_app_data(self):
+        from dataclasses import replace
+        from memhub.config import runtime
+        from memhub.coordination import access, control, journal_path, save_state
+        from memhub.models import HubError
+
+        a, b = (runtime(self.profile, local_app_data=self.box / suffix) for suffix in ("甲", "乙"))
+        b = replace(b, install_root=self.install)  # 不靠共享安装目录间接阻断。
+        with access(a):
+            self.assertFalse(journal_path(a).parent.exists())
+        for exclusive in (False, True):
+            with self.subTest(exclusive=exclusive), access(a, exclusive=exclusive):
+                with self.assertRaises(HubError) as busy, access(b, exclusive=True):
+                    self.fail("不能通过切换本机应用目录抢占同一数据根")
+                self.assertEqual(busy.exception.code, "MIGRATION_BUSY")
+        self.assertEqual(journal_path(a), journal_path(b))
+        legacy = control(a) / journal_path(a).name
+        save_state(legacy, dict(schema_version=6))
+        with self.assertRaisesRegex(HubError, "独占"), access(a):
+            self.fail("旧本机目录中的停写要求仍须生效")
+        legacy.unlink()
+        with access(a, exclusive=True):
+            save_state(journal_path(a), dict(exclusive_migration=True))
+        with self.assertRaisesRegex(HubError, "独占"), access(b):
+            self.fail("本机应用目录变化不应绕过停写标记")
+
+    def test_first_readonly_registration_excludes_another_process_without_files(self):
+        from memhub.config import runtime
+        from memhub.coordination import access
+        from memhub.models import HubError
+
+        paths = runtime(self.profile)
+        self.assertFalse(paths.control_root.exists())
+        with access(paths, readonly=True):
+            with access(paths, readonly=True):
+                self.assertFalse(paths.control_root.exists())
+            with self.assertRaises(HubError) as busy, access(paths, exclusive=True, readonly=True):
+                self.fail("首次只读启动未持有共享登记")
+            self.assertEqual(busy.exception.code, "MIGRATION_BUSY")
+            child = subprocess.run([PYTHON, *FLAGS, ENTRY, "--root", self.profile, "--local-app-data",
+                                    self.box / "其他本机目录", "migrate", "--apply", "--legacy-stopped"],
+                                   cwd=ROOT, env=environment(self.box), capture_output=True, timeout=25)
+            self.assertEqual(json.loads(child.stderr)["error"]["code"], "MIGRATION_BUSY")
+        with access(paths, exclusive=True):
+            with self.assertRaisesRegex(HubError, "停写"), access(paths, readonly=True):
+                self.fail("迁移过程中不可重新接入只读进程")
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_switch_install_and_root_preserves_exclusive_barrier(self):
+        from dataclasses import replace
+        from memhub.config import runtime
+        from memhub.coordination import access, journal_path, save_state
+        from memhub.models import HubError
+
+        paths = runtime(self.profile)
+        def version(tag):
+            folder = paths.install_root / "versions" / tag
+            folder.mkdir(parents=True)
+            for name in ("MANIFEST.json", "MemoBridgeWindow.exe"):
+                (folder / name).touch()
+            return replace(paths, install_root=folder)
+        old = version("v1.4.0")
+        new = replace(version("v1.5.0"), user_root=self.box / "乙 用户", local_app_data=self.box / "新本机目录")
+        with access(old):
+            with self.assertRaises(HubError) as blocked, access(new, exclusive=True):
+                self.fail("同一稳定入口仍有旧宿主")
+            self.assertEqual(blocked.exception.code, "MIGRATION_BUSY")
+        with access(new, exclusive=True):
+            save_state(journal_path(new), dict(exclusive_migration=True, schema_version=6))
+        with self.assertRaisesRegex(HubError, "独占") as stopped, access(new):
+            self.fail("独占迁移未完成不能开放写入")
+        self.assertEqual(stopped.exception.code, "SCHEMA_MISMATCH")
+        with access(old):
+            self.assertFalse(new.user_root.exists())
+
     def test_unreadable_legacy_folder_blocks_first_use(self):
         from memhub.config import runtime
         from memhub.installation import check_start

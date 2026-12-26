@@ -19,10 +19,13 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 from memhub.roundtable.web_api import AVATAR_FILES
+from memhub.coordination import check_schema
+from memhub.models import HubError
 from runpy import run_path
 _version = run_path(str(ROOT / "memhub/version.py"))
 VERSION, CHANNEL = _version["VERSION"], _version["CHANNEL"]
-COMPATIBILITY = dict(data_schema_min=5, data_schema_max=5, requires_exclusive_upgrade=False)
+COMPATIBILITY = dict(data_schema_min=5, data_schema_max=5, requires_exclusive_upgrade=False,
+                     schema_version=5, archive_schema_version=1)
 # 源码清单也检查本文件，避免定义本身含有完整哨兵。运行时仍逐字节拒绝同一标记。
 CANARY = b"MEMHUB_PRIVATE_" + b"RELEASE_CANARY"
 _MAX = 8 * 1024 * 1024
@@ -158,6 +161,13 @@ def verify(path):
                 _require(data.startswith(b"\0\0\1\0"), "非图标", name)
             else:
                 text = data.decode("utf-8-sig")
+                # 检查归档内的实际版本声明，不执行待发布的 Python 或 SQL。
+                if name == "memhub/db.py":
+                    _require(re.findall(r"(?m)^SCHEMA_VERSION\s*=\s*(\d+)\s*$", text) == ["5"],
+                             "主库 Schema 必须保持 5", name)
+                elif name == "memhub/archive_schema.sql":
+                    _require(re.findall(r"(?i)\bPRAGMA\s+user_version\s*=\s*(\d+)\s*;", text) == ["1"],
+                             "档案库 Schema 必须保持 1", name)
                 if name.endswith(".json"):
                     json.loads(text)
                 if name.endswith(".md"):
@@ -174,6 +184,12 @@ def verify(path):
 
 def _manifest(value):
     value = dict(value, channel=CHANNEL, **COMPATIBILITY)
+    try:
+        check_schema(value, package=True)
+    except HubError as exc:
+        raise ValueError("Schema 声明与兼容准备版不符") from exc
+    _require((value["data_schema_min"], value["data_schema_max"], value.get("schema_version"),
+              value.get("archive_schema_version")) == (5, 5, 5, 1), "Schema 冻结范围不符", "MANIFEST.json")
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
 
 

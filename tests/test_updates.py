@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import subprocess
+from unittest.mock import patch
 
 from tests.common import environment
 from tests.test_web_and_platforms import WebCase
@@ -17,6 +18,47 @@ class UpdateTests(WebCase):
         self.install.mkdir()
         self.at = datetime(2026, 12, 16, tzinfo=UTC)
         self.calls = []
+
+    def test_semantic_manifest_is_offline_and_never_activates_by_itself(self):
+        from memhub.installation import semantic_status
+        from memhub.updates import CURRENT, semantic_manifest
+
+        folder = self.root / "components/semantic"
+        with (patch("socket.socket.connect") as connect, patch("socket.getaddrinfo") as resolve,
+              patch("urllib.request.urlopen") as download, patch("subprocess.Popen") as launch):
+            self.assertEqual(semantic_status(self.paths), dict(route="A", available=False, reason="not_installed"))
+            self.assertFalse(folder.exists())
+            version = "v1.0.0"
+            doc = dict(component_version=version, backend="onnx_int8", model_id="fixture/small",
+                       model_revision="a"*40, model_sha256="1"*64, tokenizer_sha256="2"*64,
+                       runtime_sha256="3"*64, dimension=512, pooling="cls", normalization="l2",
+                       distance_metric="cosine", projection_version="1", minimum_core_version=CURRENT,
+                       license_manifest="LICENSES.json")
+            target = folder / "versions" / version
+            target.mkdir(parents=True)
+            active = folder / "active.json"
+            active.write_text(json.dumps(dict(component_version=version)), "utf8")
+            manifest = target / "MANIFEST.json"
+            manifest.write_text(json.dumps(doc), "utf8")
+            self.assertEqual(semantic_status(self.paths)["reason"], "metadata_only")
+            for bad in (dict(dimension=True), dict(model_revision="main"), dict(license_manifest="../x"),
+                        dict(model_id="../small"), dict(model_id="fixture/.."), dict(model_id="./small"),
+                        dict(model_id="CON"), dict(model_id="test/lpt1.model"), dict(backend="AUX"),
+                        dict(license_manifest="NUL.json"), dict(license_manifest="com2.json"),
+                        dict(model_revision="dev"), dict(model_revision="0123456"), dict(model_revision="v1.0"),
+                        dict(minimum_core_version="v999.0.0"), dict(model_sha256="0"), dict(url="unknown")):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    semantic_manifest(doc | bad)
+            manifest.write_text("{}", "utf8")
+            self.assertEqual(semantic_status(self.paths)["reason"], "invalid_manifest")
+            active.write_text('{"component_version":"../other"}', "utf8")
+            self.assertEqual(semantic_status(self.paths)["reason"], "invalid_manifest")
+            for reason in ("model_checksum", "index_missing", "timeout", "worker_crashed",
+                           "dimension_mismatch", "source_changed", "authorization_changed"):
+                self.assertEqual(semantic_status(self.paths, fault=reason),
+                                 dict(route="A", available=False, reason=reason))
+            for network in (connect, resolve, download, launch):
+                network.assert_not_called()
 
     def http(self, req, *, timeout):
         self.calls.append(req.full_url)
@@ -468,6 +510,13 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
             return scan(path)
         with self.subTest("directory"), patch("os.scandir", unavailable):
             self.assertEqual(report()["status"], "blocked")
+        with self.subTest("exclusive migration"):
+            path = new / "MANIFEST.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), schema_version=6)))
+            blocked = report()
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertIn("schema_mismatch", blocked["blockers"])
+            self.assertRegex(blocked["message"], "主库 v6.*独占.*Setup")
         with self.subTest("shape"):
             (new / "MANIFEST.json").write_text("[]")
             self.assertEqual(report()["status"], "blocked")
@@ -567,19 +616,19 @@ class DownloadTests(WebCase):
         self.addCleanup(worker.join)
         self.addCleanup(server.shutdown)
 
-    def prepare(self, *, extra=None, schema=5, exclusive=False, bad_member=False):
+    def prepare(self, *, extra=None, schema=5, exclusive=False, bad_member=False, inner=None, outer=None):
         import zipfile
         prefix = "versions/" + self.tag + "/"
         files = {prefix + name: name.encode() for name in ("hub.py", "runtime/python.exe", "MemoBridgeWindow.exe")}
-        def encode(data):
+        def encode(data, metadata):
             return json.dumps(dict(version=self.tag, channel="stable", data_schema_min=schema,
                                    data_schema_max=schema, requires_exclusive_upgrade=exclusive,
-                                   files={k: sha256(v).hexdigest() for k, v in data.items()})).encode()
-        files[prefix + "MANIFEST.json"] = encode({k[len(prefix):]: v for k, v in files.items()})
+                                   files={k: sha256(v).hexdigest() for k, v in data.items()}) | (metadata or {})).encode()
+        files[prefix + "MANIFEST.json"] = encode({k[len(prefix):]: v for k, v in files.items()}, inner)
         files.update({name: b"x" for name in ("MemoBridge.exe", "MemoBridgeMcp.exe", "MemoBridgeUpdater.exe")})
         files["active.json"] = json.dumps(dict(active=self.tag, previous=None)).encode()
         files.update(extra or {})
-        self.manifest = encode(files)
+        self.manifest = encode(files, outer)
         if bad_member:
             files[prefix + "hub.py"] = b"damaged"
         with BytesIO() as stream:
@@ -665,6 +714,27 @@ class DownloadTests(WebCase):
         self.assertEqual(run(self.paths)["welcome"], self.install.name)
         self.assertEqual(run(self.paths, "welcome_seen")["welcomed"], self.install.name)
         self.assertIsNone(run(self.paths)["welcome"])
+
+    def test_both_package_manifests_stop_before_exclusive_migration(self):
+        from memhub.models import HubError
+        from memhub.updates import stage_local_update
+        source = self.paths.sandbox / "MemoBridge-portable.zip"
+        for kwargs in (dict(inner=dict(schema_version=6)), dict(outer=dict(exclusive_migration=True)),
+                       dict(inner=dict(archive_schema_version=2)), dict(schema=6, exclusive=True)):
+            with self.subTest(kwargs=kwargs):
+                self.prepare(**kwargs)
+                source.write_bytes(self.payload)
+                with self.assertRaisesRegex(HubError, "独占.*Setup.*恢复点") as error:
+                    stage_local_update(self.paths, str(source))
+                self.assertEqual(error.exception.code, "SCHEMA_MISMATCH")
+                self.assertEqual(self.calls, [])
+                self.assertFalse(list((self.install.parents[1] / "staging").iterdir()))
+        for value in (0, "false", None):
+            self.prepare(outer=dict(exclusive_migration=value))
+            source.write_bytes(self.payload)
+            with self.assertRaises(HubError) as error:
+                stage_local_update(self.paths, str(source))
+            self.assertEqual(error.exception.code, "SCHEMA_MISMATCH")
 
     def test_local_package_rejects_wrong_hash_bad_manifest_and_downgrade(self):
         from memhub.models import HubError

@@ -1,22 +1,21 @@
 """命令行入口。只有 mcp 子命令导入第三方 SDK。"""
-import argparse
-import importlib.metadata
-import json
-import logging
 import os
-from pathlib import Path
-import sqlite3
 import sys
 
-from .config import generate, runtime
-from .context_pack import PRESETS
-from .local_state import SOURCE_TYPES
-from .models import HubError, KINDS, compact
-from .service import Service
 
+def parser(json_errors=False, *, mcp_only=False, ipc=False):
+    import argparse
+    import json
+    from pathlib import Path
+    from .models import HubError, KINDS
+    pet = None
 
-def parser(json_errors=False):
     class Parser(argparse.ArgumentParser):
+        def print_help(self, file=None):
+            if ipc:
+                raise HubError("INVALID_ARGUMENT", "预热管道只接受 MCP 会话")
+            super().print_help(file)
+
         def parse_known_args(self, args=None, namespace=None):
             nonlocal pet
             if self is pet:
@@ -47,6 +46,23 @@ def parser(json_errors=False):
                     "brief", "search", "note"):
             p.add_argument("--workspace-path", help="用于解析作用域的工作区绝对目录")
         return p
+
+    p = command("mcp", "启动 stdio 服务")
+    p.add_argument("--agent", default="user", help="默认操作者")
+    p.add_argument("--tool-profile", "--profile", choices=("full", "daily", "slim", "read"), default="full",
+                   help="工具公告范围：完整管理、日常可信或精简读取（slim/read），不增加宿主权限")
+    p.add_argument("--host-platform", help="本地宿主平台 ID，独立于操作者名称")
+    p.add_argument("--host-surface", choices=("desktop", "cli"), help="标题写回绑定的宿主来源")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
+    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交分级审批提案")
+    mode.add_argument("--work", action="store_true", help="仅开放受邀 Work 个人席位的领取和回复")
+    p.add_argument("--warm", action="store_true", help="尝试本机预热服务，不可用时独立启动")
+    if mcp_only:
+        return cli
+    command("mcp-worker", "仅预载 SDK，需与 mcp --warm 共享一次性环境密钥 MEMHUB_MCP_WARM_KEY（64 位十六进制），关闭 stdin 停止监听")
+    from .context_pack import PRESETS
+    from .local_state import SOURCE_TYPES
 
     command("preflight", "只读检查安装与数据目录")
     command("meta", "查询作用域、类型和槽位").add_argument("--scope")
@@ -85,16 +101,6 @@ def parser(json_errors=False):
     targets = p.add_mutually_exclusive_group()
     targets.add_argument("--platform", dest="platform_ids", action="append")
     targets.add_argument("--all", dest="all_platforms", action="store_true")
-    p = command("mcp", "启动 stdio 服务")
-    p.add_argument("--agent", default="user", help="默认操作者")
-    p.add_argument("--tool-profile", "--profile", choices=("full", "daily", "slim", "read"), default="full",
-                   help="工具公告范围：完整管理、日常可信或精简读取（slim/read），不增加宿主权限")
-    p.add_argument("--host-platform", help="本地宿主平台 ID，独立于操作者名称")
-    p.add_argument("--host-surface", choices=("desktop", "cli"), help="标题写回绑定的宿主来源")
-    mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
-    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交分级审批提案")
-    mode.add_argument("--work", action="store_true", help="仅开放受邀 Work 个人席位的领取和回复")
     p = command("work", "本机管理 Work 个人席位的逐会邀请")
     p.add_argument("operation", choices=("invite", "revoke"))
     p.add_argument("meeting_id")
@@ -364,6 +370,8 @@ def parser(json_errors=False):
 
 
 def environment_report():
+    import importlib.metadata
+    import sqlite3
     try:
         sdk = importlib.metadata.version("mcp")
     except importlib.metadata.PackageNotFoundError:
@@ -388,10 +396,15 @@ def doctor(hub):
 
 
 def dispatch(command, root, *, isolated=False, local_app_data=None, **params):
+    from .config import runtime
+    from .models import HubError
     from .coordination import access, control
     from .installation import check_start, preflight, upgrade_installed
 
     paths = runtime(root, isolated=isolated, local_app_data=local_app_data)
+    if command == "mcp-worker":
+        from .mcp_server import prewarm
+        return prewarm(paths)
     if command == "preflight":
         root = paths.user_root
         parent = next(p for p in (root, *root.parents) if p.exists())
@@ -458,6 +471,10 @@ def dispatch(command, root, *, isolated=False, local_app_data=None, **params):
 
 
 def _dispatch(command, paths, params):
+    import argparse
+    from .config import generate
+    from .models import HubError
+    from .service import Service
     if command == "pet":
         from addons.pet.cli import handle_cli
         try:
@@ -579,11 +596,11 @@ def _dispatch(command, paths, params):
     if command == "mcp":
         from .mcp_server import run, run_participant
         if params.get("work"):
-            return run_participant(hub)
+            return run_participant(hub, transport=params.get("_transport"))
         return run(hub, agent=params["agent"], profile=params.get("tool_profile", "full"),
                    readonly=params.get("readonly", False),
                    propose_only=params.get("propose_only", False), host_platform=params.get("host_platform"),
-                   host_surface=params.get("host_surface"))
+                   host_surface=params.get("host_surface"), transport=params.get("_transport"))
     if command == "doctor":
         return doctor(hub)
     if command == "init":
@@ -597,12 +614,149 @@ def _dispatch(command, paths, params):
     return getattr(hub, command.replace("-", "_"))(**params)
 
 
+def _warm_endpoint():
+    """匹配同一解释器、工作目录和宿主环境（含 Work 身份），数据根由服务端另行核验。"""
+    import hmac
+    from .version import VERSION
+
+    secret = os.environ.pop("MEMHUB_MCP_WARM_KEY", "")
+    if len(secret) != 64 or any(c not in "0123456789abcdefABCDEF" for c in secret):
+        raise ValueError("需要宿主生成的 MEMHUB_MCP_WARM_KEY（32 个随机字节的十六进制）")
+    context = repr([VERSION, sys.executable, __file__, os.getcwd(), sorted(os.environ.items())])
+    key = hmac.digest(bytes.fromhex(secret), context.encode(), "sha256")
+    return r"\\.\pipe\MemoBridge-" + hmac.digest(key, b"endpoint", "sha256").hex(), key
+
+
+def _connect_warm(argv):
+    """只在接管 stdio 前允许回退，绝不重放已提交的请求。"""
+    import _thread
+    import _overlapped
+    import _winapi as win
+    import hmac
+
+    # 转发进程仅需消息管道。直接使用 CPython 的 Windows 异步 I/O，
+    # 避免为每次连接导入 multiprocessing、pickle、socket 和 subprocess。
+    def finish(op, pending):
+        if pending == win.ERROR_IO_PENDING:
+            # 同时等待转发线程的失败信号，覆盖先报错、后提交读取的竞态。
+            result = win.WaitForMultipleObjects([failed, op.event], False, win.INFINITE if started else 3000)
+            if result != win.WAIT_OBJECT_0 + 1:
+                op.cancel()
+                op.GetOverlappedResult(True)
+                if started:
+                    raise OSError("标准输入转发中断")
+                raise TimeoutError("预热连接超时")
+        return op.GetOverlappedResult(True)
+
+    def send(data):
+        size, error = finish(*win.WriteFile(handle, data, overlapped=True))
+        if error or size != len(data):
+            raise OSError("预热管道写入不完整")
+
+    def receive():
+        block, pending = win.ReadFile(handle, 65536 if started else 4096, overlapped=True)
+        _, error = finish(block, pending)
+        data = block.getbuffer()
+        if error == win.ERROR_MORE_DATA and started:
+            left = win.PeekNamedPipe(handle)[1]
+            tail, pending = win.ReadFile(handle, left, overlapped=True)
+            size, error = finish(tail, pending)
+            if size != left:
+                raise OSError("预热管道消息不完整")
+            data += tail.getbuffer()
+        if error:
+            raise OSError("预热管道读取失败")
+        return data
+
+    def forward():
+        try:
+            with open(0, "rb", closefd=False) as source:
+                while frame := source.readline():
+                    send(frame)
+            send(b"")
+        except (OSError, ValueError):
+            with closing:
+                if handle is not None:
+                    _overlapped.SetEvent(failed)
+
+    handle = None
+    closing = _thread.allocate_lock()
+    failed = _overlapped.CreateEvent(None, True, False, None)
+    started = False
+    try:
+        address, key = _warm_endpoint()
+        # SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS，拒绝服务端模拟宿主令牌。
+        # 仅 FILE_READ_DATA、FILE_WRITE_DATA 和设置消息模式所需的 FILE_WRITE_ATTRIBUTES。
+        for attempt in range(4):
+            try:
+                handle = win.CreateFile(address, 0x103, 0, win.NULL, win.OPEN_EXISTING,
+                                        win.FILE_FLAG_OVERLAPPED | 0x100000, win.NULL)
+                break
+            except OSError as exc:
+                if exc.winerror != win.ERROR_PIPE_BUSY or attempt == 3:
+                    raise
+                win.WaitNamedPipe(address, 250)
+        win.SetNamedPipeHandleState(handle, win.PIPE_READMODE_MESSAGE, None, None)
+        challenge = receive()
+        nonce = os.urandom(32)
+        if len(challenge) != 32:
+            raise ValueError("预热挑战无效")
+        send(nonce)
+        if not hmac.compare_digest(receive(), hmac.digest(key, b"server" + challenge + nonce, "sha256")):
+            raise ValueError("预热服务身份不符")
+        # Windows argv 不能包含 NUL。仅转交原始参数，由服务端完整解析。
+        body = "\0".join(argv).encode()
+        if len(body) > 16384 - 32:
+            raise ValueError("预热连接参数过长")
+        send(hmac.digest(key, b"client" + challenge + nonce + body, "sha256") + body)
+        reply = receive()
+        if reply != b"ready":
+            raise ValueError(reply.decode("utf-8", "replace"))
+        started = True
+        _thread.start_new_thread(forward, ())
+        while response := receive():
+            sys.stdout.buffer.write(response)
+            sys.stdout.buffer.flush()
+        return 0
+    except (OSError, ValueError, RuntimeError) as exc:
+        if started:
+            print("预热会话中断，请重新连接，未自动重放请求", type(exc).__name__, file=sys.stderr)
+            return 2
+        print(f"MCP 预热不可用，回退独立冷进程 ({type(exc).__name__}) {exc}", file=sys.stderr)
+        return None
+    finally:
+        with closing:
+            if handle is not None:
+                win.CloseHandle(handle)
+                handle = None
+            win.CloseHandle(failed)
+
+
+def _mcp_only(argv):
+    # 只识别明确的 MCP 前缀，其他写法仍交给完整解析器。
+    it = iter(argv)
+    for arg in it:
+        if arg in ("--root", "--local-app-data"):
+            next(it, None)
+        elif arg not in ("--json", "--isolated") and not arg.startswith(("--root=", "--local-app-data=")):
+            return arg == "mcp"
+    return False
+
+
 def main(argv=None):
-    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     process_entry = argv is None
     argv = sys.argv[1:] if argv is None else argv
+    if process_entry and "--warm" in argv and _mcp_only(argv):
+        status = _connect_warm(argv)
+        if status is not None:
+            return status
+    import logging
+    import json
+    import sqlite3
+    from .models import HubError, compact
+    logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     try:
-        args = vars(parser("--json" in argv).parse_args(argv))
+        args = vars(parser("--json" in argv, mcp_only=_mcp_only(argv)).parse_args(argv))
         if (process_entry and "MEMHUB_TEST_HOST" in os.environ or args["isolated"]) and not os.getenv("MEMHUB_TEST_ROOT"):
             raise HubError("INVALID_ARGUMENT", "隔离命令行缺少父进程根标记")
         as_json = args.pop("json")

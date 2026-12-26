@@ -14,8 +14,11 @@ internal sealed class Setup : DpiForm
     {
         // 离线部署与验收共用安装路径；无界面模式不访问桌面、开始菜单或启动管理台。
         if (args.Length != 0) {
-            if (args.Length != 2 || args[0] != "--extract") return 2;
-            try { Extract(args[1]); return 0; }
+            args = InstallLayout.NormalizeOptions(args);
+            if (args.Length < 2 || args[0] != "--extract" || args.Length % 2 != 0) return 2;
+            for (int i = 2; i < args.Length; i += 2)
+                if (args[i] != "--root" && args[i] != "--local-app-data") return 2;
+            try { Extract(args[1], new ArraySegment<string>(args, 2, args.Length - 2)); return 0; }
             catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
         }
         Application.EnableVisualStyles();
@@ -95,9 +98,11 @@ internal sealed class Setup : DpiForm
         FormClosing += (s, e) => { e.Cancel = working; };
     }
 
-    internal static void Extract(string target)
+    internal static void Extract(string target, IList<string> options = null)
     {
         InstallLayout.Plain(target);
+        options = options ?? new string[0];
+        InstallLayout.CheckRoot(options, target);
         if (File.Exists(target)) throw new IOException("请选择安装目录。");
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         foreach (string reserved in new [] { "MemHub", "MemHub-Control", "MemoBridge", "MemoBridge-Control" })
@@ -110,24 +115,26 @@ internal sealed class Setup : DpiForm
                 zip.ExtractToDirectory(staging);
             }
             var doc = InstallLayout.Read(Path.Combine(staging, "active.json"));
+            InstallLayout.CheckSchema(doc);
             string version = InstallLayout.Version(InstallLayout.Get(doc, "active"));
             InstallLayout.Verify(staging, version, null, true, true);
             InstallLayout.Verify(Path.Combine(staging, "versions", version), version, null, false, false);
             Directory.CreateDirectory(Path.Combine(staging, "staging"));
             if (!Directory.Exists(target)) Directory.Move(staging, target);
-            else Upgrade(staging, target, version);
+            else Upgrade(staging, target, version, options);
         } finally {
             if (Directory.Exists(staging)) Directory.Delete(staging, true);
         }
     }
 
-    static void Upgrade(string staging, string target, string version)
+    static void Upgrade(string staging, string target, string version, IList<string> options)
     {
         string pointer = InstallLayout.Plain(Path.Combine(target, "active.json"));
         string legacy = InstallLayout.Plain(Path.Combine(target, "MemoBridge.exe"));
         bool flat = !File.Exists(pointer) && File.Exists(legacy);
         if (flat) {
             var old = InstallLayout.Read(Path.Combine(target, "MANIFEST.json"));
+            InstallLayout.CheckSchema(old);
             var files = (Dictionary<string, object>)old["files"];
             foreach (string name in new[] {"MemoBridge.exe", "runtime/python.exe", "hub.py"})
                 if (InstallLayout.Get(files, name) != InstallLayout.Hash(InstallLayout.Plain(Path.Combine(target, name.Replace('/', '\\')))))
@@ -136,13 +143,17 @@ internal sealed class Setup : DpiForm
             throw new IOException("这里有其他文件，找不到可升级的忆桥。请选择空文件夹。");
         }
         using (InstallLayout.Lock(target)) {
+            var dataKey = InstallLayout.CheckRoot(options, target);
             string active = null;
             if (File.Exists(pointer)) {
-                active = InstallLayout.Version(InstallLayout.Get(InstallLayout.Recover(target), "active"));
+                // 安装器没有启动宿主时的参数，不能拿默认资料目录替未知根恢复版本。
+                var doc = InstallLayout.Recover(target, options.Count == 0 ? null : dataKey);
+                active = InstallLayout.Version(InstallLayout.Get(doc, "active"));
                 string current = InstallLayout.Plain(Path.Combine(target, "versions", active));
                 if (!File.Exists(InstallLayout.Plain(Path.Combine(current, "MANIFEST.json"))) ||
                     !File.Exists(InstallLayout.Plain(Path.Combine(current, "hub.py"))))
                     throw new IOException("找不到可升级的忆桥版本，请检查原安装位置。");
+                InstallLayout.CheckSchema(InstallLayout.Read(Path.Combine(current, "MANIFEST.json")), true);
                 if (new Version(active.Substring(1)) > new Version(version.Substring(1)))
                     throw new IOException("当前版本更新，请保留现有安装。");
             }

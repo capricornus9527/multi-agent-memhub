@@ -162,13 +162,12 @@ class DesktopTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = Path(cls.enterClassContext(tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-m4-")))
         cls.env = host_environment(cls.temp)
-        cls.build = ROOT / ".test-v11-m4"
-        if not cls.build.exists():
-            import shutil
-            cls.build = ROOT / (cls.temp.name + "-build")
-            cls.addClassCleanup(shutil.rmtree, cls.build, True)
-            subprocess.run([PYTHON, *FLAGS, "tools/build_desktop.py", "--output-dir", cls.build],
-                           cwd=ROOT, env=cls.env, check=True, timeout=600)
+        # 每轮都编译当前三个入口和 Setup，避免旧预演包使迁移保护测试假通过。
+        import shutil
+        cls.build = ROOT / (cls.temp.name + "-build")
+        cls.addClassCleanup(shutil.rmtree, cls.build, True)
+        subprocess.run([PYTHON, *FLAGS, "tools/build_desktop.py", "--output-dir", cls.build],
+                       cwd=ROOT, env=cls.env, check=True, timeout=600)
         cls.package = cls.build / "MemoBridge-portable.zip"
         cls.env.pop("MEMHUB_TEST_HOST")
         # 受控窗口替身只负责发出就绪信号。切换、超时、摘要和回退均由真实更新器执行。
@@ -309,6 +308,98 @@ class Fixture {
         self.assertFalse(cleanup_versions(Runtime(self.versions / "v1.2.0", self.user, self.base))["removed"])
         self.assertTrue((self.versions / "v1.0.0").exists())
 
+    def test_exclusive_active_cannot_fall_back_or_be_replaced_by_setup(self):
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeMcp.exe", self.home)
+        old = self.versions / "v0.8.0"
+        new = self.versions / "v0.9.0"
+        sample(old, old.name, self.window, runtime=self.window)
+        sample(new, new.name, self.window)
+        path = new / "MANIFEST.json"
+        doc = json.loads(path.read_bytes())
+        for fields in (dict(data_schema_min=6, data_schema_max=6, requires_exclusive_upgrade=True),
+                       dict(schema_version=6), dict(archive_schema_version=2),
+                       dict(exclusive_migration=True), dict(requires_exclusive_upgrade=True)):
+            path.write_text(json.dumps(dict(doc, **fields)), "utf-8")
+            for pending in (False, True):
+                with self.subTest(fields=fields, pending=pending):
+                    before = dict(active=new.name, previous=old.name, pending_health=pending)
+                    self.active.write_text(json.dumps(before), "utf-8")
+                    result = self.execute(self.home / "MemoBridgeMcp.exe", code=1)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(b"EXCLUSIVE_MIGRATION", result.stderr)
+                    self.assertEqual(json.loads(self.active.read_bytes()), before)
+        result = self.execute(self.build / "MemoBridge-Setup.exe", "--extract", self.home, code=1)
+        self.assertIn(b"EXCLUSIVE_MIGRATION", result.stderr)
+        self.assertEqual(json.loads(self.active.read_bytes()), before)
+        self.assertFalse((self.versions / VERSION).exists())
+
+    def test_migration_marker_blocks_switch_and_health_rollback(self):
+        with zipfile.ZipFile(self.package) as z:
+            for entry in ("MemoBridgeUpdater.exe", "MemoBridgeMcp.exe"):
+                z.extract(entry, self.home)
+        old = self.versions / "v1.0.0"
+        live = self.versions / "v1.1.0"
+        sample(old, old.name, self.window, runtime=self.window)
+        sample(live, live.name, self.window)
+        before = dict(active=live.name, previous=old.name, pending_health=True)
+        self.active.write_text(json.dumps(before), "utf-8")
+        marker = self.user / "data/installation.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text('{"exclusive_migration":true}', "utf-8")
+        stage = self.home / "staging" / ("e" * 32) / "versions" / "v1.2.1"
+        digest = sample(stage, stage.name, self.window)
+        for command in ([self.home / "MemoBridgeMcp.exe"],
+                        [self.home / "MemoBridgeUpdater.exe", "--quiet", "--stage", stage,
+                         "--version", stage.name, "--digest", digest]):
+            result = self.execute(*command, "--root", self.user, code=1)
+            self.assertIn(b"EXCLUSIVE_MIGRATION", result.stderr)
+            self.assertEqual(json.loads(self.active.read_bytes()), before)
+            self.assertTrue(stage.exists())
+
+    def test_root_options_protect_pending_recovery_in_mcp_and_setup(self):
+        with zipfile.ZipFile(self.package) as z:
+            z.extract("MemoBridgeMcp.exe", self.home)
+        sample(self.versions / "v1.0.0", "v1.0.0", self.window, runtime=self.window)
+        sample(self.versions / "v1.1.0", "v1.1.0", self.window)
+        pending = dict(active="v1.1.0", previous="v1.0.0", pending_health=True)
+        local = self.base / "自定义 应用数据"
+        marker = local / "MemHub/data/installation.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text('{"exclusive_migration":true}', "utf-8")
+        mcp = self.home / "MemoBridgeMcp.exe"
+        setup = self.build / "MemoBridge-Setup.exe"
+        for cmd in ([mcp], [setup, "--extract", self.home]):
+            for args in ([f"--local-app-data={local}"], ["--local-app-data", local],
+                         [f"--root={local / 'MemHub'}"], ["--root", local / "MemHub"]):
+                with self.subTest(command=cmd[0].name, args=args):
+                    self.active.write_text(json.dumps(pending))
+                    result = self.execute(*cmd, *args, code=1)
+                    self.assertIn(b"EXCLUSIVE_MIGRATION", result.stderr)
+                    self.assertEqual(json.loads(self.active.read_bytes()), pending)
+        # Setup 无法推断之前由哪个自定义根发起健康检查，不能擅自恢复。
+        result = self.execute(setup, f"--extract={self.home}", code=1)
+        self.assertIn(b"DATA_ROOT_REQUIRED", result.stderr)
+        self.assertEqual(json.loads(self.active.read_bytes()), pending)
+        self.execute(mcp, "--local-app-data", code=1)
+        self.assertEqual(json.loads(self.active.read_bytes()), pending)
+        options = [f"--root={self.user}", f"--local-app-data={local}"]
+        key = sha256(os.path.normcase(str(self.user)).encode()).hexdigest()
+        for parent in (self.user.parent, local):
+            mark = parent / "MemHub-Control" / (key + ".json")
+            mark.parent.mkdir(exist_ok=True)
+            mark.write_text('{"schema_version":6}', "utf-8")
+            self.assertIn(b"EXCLUSIVE_MIGRATION", self.execute(mcp, *options, code=1).stderr)
+            self.assertEqual(json.loads(self.active.read_bytes()), pending)
+            mark.unlink()
+        pending["pending_root"] = key
+        self.active.write_text(json.dumps(pending))
+        self.assertIn(b"DATA_ROOT_REQUIRED", self.execute(mcp, code=1).stderr)
+        self.assertEqual(json.loads(self.active.read_bytes()), pending)
+        # 显式根优先于 local 下的默认根；未停写时仍能走正常恢复。
+        self.execute(mcp, *options)
+        self.assertEqual(json.loads(self.active.read_bytes()), dict(active="v1.0.0", previous=None))
+
     def test_waits_for_console_exit_before_rechecking_schema(self):
         self.home.mkdir()
         with zipfile.ZipFile(self.package) as z:
@@ -318,7 +409,8 @@ class Fixture {
         stage = self.home / "staging" / ("b" * 32) / "versions" / "v1.1.0"
         sample(stage, "v1.1.0", self.window)
         path = stage / "MANIFEST.json"
-        raw = json.dumps(dict(json.loads(path.read_bytes()), data_schema_min=6, data_schema_max=6)).encode()
+        raw = json.dumps(dict(json.loads(path.read_bytes()), data_schema_min=6, data_schema_max=6,
+                              requires_exclusive_upgrade=True)).encode()
         path.write_bytes(raw)
         with subprocess.Popen([self.temp / "Fixture.exe", "--hold"], env=self.env, cwd=self.base,
                               stdin=subprocess.PIPE) as console:
@@ -332,6 +424,7 @@ class Fixture {
                     console.stdin.close()
                 self.assertEqual(console.wait(timeout=10), 0)
                 self.assertEqual(child.wait(timeout=10), 1)
+                self.assertIn(b"EXCLUSIVE_MIGRATION", child.stderr.read())
         self.assertEqual(json.loads(self.active.read_bytes())["active"], "v1.0.0")
         self.assertTrue(stage.exists())
 

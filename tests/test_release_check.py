@@ -123,7 +123,10 @@ class ReleaseTests(unittest.TestCase):
             manifest = json.loads(archive.read("MANIFEST.json"))
             self.assertEqual((manifest["version"], manifest["channel"]), (VERSION, CHANNEL))
             self.assertEqual((manifest["data_schema_min"], manifest["data_schema_max"]), (5, 5))
+            self.assertEqual((manifest["schema_version"], manifest["archive_schema_version"]), (5, 1))
             self.assertIs(manifest["requires_exclusive_upgrade"], False)
+            self.assertNotIn("tools/bench_mcp_startup.py", manifest["files"])
+            self.assertNotIn("tests/test_mcp_startup.py", manifest["files"])
             self.assertIn("memhub/evidence.py", manifest["files"])
             self.assertFalse(any(name.endswith(".pyc") for name in manifest["files"]))
             self.assertIn("MIT License", archive.read("LICENSE").decode())
@@ -182,7 +185,7 @@ class ReleaseTests(unittest.TestCase):
         for name in release_check.FILES:
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path.suffix in (".ico", ".webp", ".svg"):
+            if path.suffix in (".ico", ".webp", ".svg") or name in ("memhub/db.py", "memhub/archive_schema.sql"):
                 path.write_bytes(release_check._local(name, workspace=True).read_bytes())
             else:
                 path.write_bytes(b"{}" if path.suffix == ".json" else b"public")
@@ -209,3 +212,11 @@ class ReleaseTests(unittest.TestCase):
             archive.writestr("views/injected.md", "oops")
         with self.assertRaises(ValueError):
             release_check.verify(output)
+
+    def test_rehearsal_rejects_schema_drift_before_packaging(self):
+        from unittest.mock import patch
+        for change in (dict(schema_version=6), dict(archive_schema_version=True),
+                       dict(data_schema_max=6), dict(requires_exclusive_upgrade=True)):
+            with self.subTest(change=change), patch.dict(release_check.COMPATIBILITY, change):
+                with self.assertRaisesRegex(ValueError, "Schema"):
+                    release_check._manifest(dict(version=release_check.VERSION, files={}))
