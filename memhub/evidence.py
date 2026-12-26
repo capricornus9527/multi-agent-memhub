@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import subprocess
 
+from .models import compact
 from .scope import normalize_workspace_path
 
 MATCH = "MATCH"
@@ -105,6 +106,63 @@ def _file(item, root):
     return MATCH
 
 
+def _session(item, revisions):
+    """旧映射只能核验会话修订。核验发言时，值须为获准读取的完整回合页。"""
+    ref = item["ref"]
+    expected = item.get("source_revision", item.get("revision", item.get("digest")))
+    if any(not isinstance(item[k], str) or not item[k].strip() or item[k] != expected
+           for k in ("revision", "source_revision", "digest") if k in item):
+        return INVALID_REFERENCE
+    seq, role = item.get("seq"), item.get("role")
+    if "role" in item and role not in ("user", "assistant"):
+        return INVALID_REFERENCE
+    if "seq" in item and (type(seq) is not int or seq < 1):
+        return INVALID_REFERENCE
+    if "snippet_hash" in item and (not isinstance(item["snippet_hash"], str)
+                                   or not _HASH.fullmatch(item["snippet_hash"])):
+        return INVALID_REFERENCE
+    if item.get("match_source", "raw") != "raw" or item.get("match_kind", "literal") != "literal":
+        return UNVERIFIABLE
+    if revisions is None or not expected:
+        return UNVERIFIABLE
+    if ref not in revisions:
+        return NOT_FOUND
+    page = revisions[ref]
+    source = page.get("conversation", page) if isinstance(page, dict) else {}
+    if not isinstance(source, dict) or ("cid" in source and source["cid"] != ref):
+        return MISMATCH
+    actual = page if isinstance(page, str) else source.get("revision")
+    if not isinstance(actual, str) or not actual:
+        return UNVERIFIABLE
+    if actual != expected:
+        return MISMATCH
+    if not any(k in item for k in ("seq", "role", "snippet_hash", "match_source")):
+        return MATCH
+    if not seq or not role or not isinstance(page, dict) or not source.get("full_text_available", True):
+        return UNVERIFIABLE
+    if "conversation" not in page or source.get("cid") != ref:
+        return UNVERIFIABLE
+    turns = page.get("turns")
+    if not isinstance(turns, list):
+        return UNVERIFIABLE
+    found = [t for t in turns if isinstance(t, dict) and type(t.get("seq")) is int and t["seq"] == seq]
+    if len(found) != 1:
+        return UNVERIFIABLE
+    turn = found[0]
+    if turn.get("role") != role:
+        return MISMATCH
+    text = turn.get("text")
+    if not isinstance(text, str) or turn.get("partial") or turn.get("text_offset"):
+        return UNVERIFIABLE
+    # 对齐 archive._index 中 turns.snippet_hash 的既有规范，原文不做 NFKC。
+    digest = sha256(compact(text).encode()).hexdigest()
+    if turn.get("snippet_hash") != digest:
+        return MISMATCH if "snippet_hash" in turn else UNVERIFIABLE
+    if "snippet_hash" in item and _HASH.fullmatch(item["snippet_hash"]).group(1).lower() != digest:
+        return MISMATCH
+    return MATCH
+
+
 def verify_evidence(item, workspace_path=None, *, session_revisions=None):
     """一次仅核验一个引用。会话只接受调用方已经获准取得的修订映射。"""
     if not isinstance(item, dict):
@@ -113,15 +171,7 @@ def verify_evidence(item, workspace_path=None, *, session_revisions=None):
     if not isinstance(ref, str) or not ref.strip() or len(ref) > 1024 or any(c in ref for c in "\0\r\n"):
         return INVALID_REFERENCE
     if kind in ("session", "session_revision"):
-        expected = item.get("revision", item.get("digest"))
-        if expected is not None and (not isinstance(expected, str) or not expected.strip()):
-            return INVALID_REFERENCE
-        if session_revisions is None or not expected:
-            return UNVERIFIABLE
-        if ref not in session_revisions:
-            return NOT_FOUND
-        actual = session_revisions[ref]
-        return UNVERIFIABLE if not actual else MATCH if actual == expected else MISMATCH
+        return _session(item, session_revisions)
     root = normalize_workspace_path(str(workspace_path))
     if kind in ("file", "lines", "snippet"):
         return _file(item, root)

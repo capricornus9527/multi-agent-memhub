@@ -7,13 +7,13 @@
 import json
 import re
 
+from .archive_index import rebuild_conversation_indexes
 from .archive import TombstoneFilter, _hash, _time
 from .config import data_path
 from .coordination import read_state, save_state
 from .db import file_lock
 from .local_state import unique_keys
 from .models import HubError, compact, diagnostic_error, invalid, normalize_runtime_errors, now
-from .search import _tokens
 
 
 KINDS = ("fact", "decision", "tentative_idea", "ai_suggestion", "experience")
@@ -139,13 +139,10 @@ def _chapter_failure(exc):
 
 
 def _index_keywords(db, chapter, title, turns, words):
-    body = "\n".join([title, *(t["text_body"] for t in turns), *words])
-    key = chapter["chid"]
-    db.execute("UPDATE chapters SET keywords_json=?, generated_by='dreaming' WHERE chid=?",
-               (compact(words), key))
-    db.execute("UPDATE archive_fts_terms SET terms=?,singles=?,identifiers=? WHERE rowid=?",
-               (*(" ".join(v) for v in _tokens(body)), key))
-    db.execute("UPDATE archive_fts_tri SET body=? WHERE rowid=?", (body.casefold(), key))
+    # 模型运行期间可能发生改名。索引使用当前事务中的标题和原话，不复用旧快照。
+    db.execute("UPDATE chapters SET keywords_json=?, generated_by='dreaming' WHERE cid=? AND seq=?",
+               (compact(words), chapter["cid"], chapter["seq"]))
+    rebuild_conversation_indexes(db, chapter["cid"], chapter["seq"])
 
 
 class Dreaming:

@@ -4,6 +4,7 @@ import json
 import re
 
 from . import history_sources
+from .archive_index import rebuild_conversation_indexes
 from .archive import _SURFACES, _limit
 from .archive_collectors import _codex_identity
 from .config import checked_path
@@ -59,17 +60,6 @@ def reconcile_host_title(db, cid, title):
         db.execute("UPDATE title_history SET writeback=? WHERE id=?",
                    ("synced" if matched else "cancelled", last["id"]))
     return matched
-
-
-def _retitle_index(db, cid, title):
-    for chapter in db.execute("SELECT * FROM chapters WHERE cid=?", (cid,)):
-        turns = db.execute("SELECT text_body FROM turns WHERE cid=? AND seq BETWEEN ? AND ? ORDER BY seq",
-                           (cid, chapter["start_seq"], chapter["end_seq"]))
-        body = "\n".join([title, *(t[0] for t in turns), *json.loads(chapter["keywords_json"])])
-        chid = chapter["chid"]
-        db.execute("UPDATE archive_fts_terms SET terms=?, singles=?, identifiers=? WHERE rowid=?",
-                   (*(" ".join(v) for v in _tokens(body)), chid))
-        db.execute("UPDATE archive_fts_tri SET body=? WHERE rowid=?", (body.casefold(), chid))
 
 
 class TitlePatrol:
@@ -238,7 +228,7 @@ class TitlePatrol:
                 db.execute("""UPDATE title_history SET writeback=? WHERE cid=? AND writeback='queued_host'""",
                            ("cancelled" if action == "undo" else "superseded", cid))
                 db.execute("UPDATE conversations SET title_display=? WHERE cid=?", (title, cid))
-                _retitle_index(db, cid, title)
+                rebuild_conversation_indexes(db, cid)
                 status = "local_only"
                 if allow_writeback:
                     status = {"codex": "pending", "antigravity": "queued_host"}.get(row["platform"], status)

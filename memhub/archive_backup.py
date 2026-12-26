@@ -557,7 +557,7 @@ def _insert(db, table, row):
 
 
 def _conversation(db, record, suppression):
-    from .search import _tokens
+    from .archive_index import rebuild_conversation_indexes
     row, = record["conversations"]
     if row["cid"] in suppression.purged:
         return False
@@ -573,13 +573,7 @@ def _conversation(db, record, suppression):
                 if suppression.blocks_dream(text, item.get("slot"), "dismiss:" + _hash(text)):
                     continue
             _insert(db, table, item)
-    for chapter in record["chapters"]:
-        turns = record["turns"][chapter["start_seq"]-1:chapter["end_seq"]]
-        words = json.loads(chapter["keywords_json"]) if chapter["generated_by"] == "dreaming" else []
-        body = "\n".join([row["title_display"], *(t["text_body"] for t in turns), *words])
-        db.execute("INSERT INTO archive_fts_terms(rowid,terms,singles,identifiers) VALUES(?,?,?,?)",
-                   (chapter["chid"], *(" ".join(v) for v in _tokens(body))))
-        db.execute("INSERT INTO archive_fts_tri(rowid,body) VALUES(?,?)", (chapter["chid"], body.casefold()))
+    rebuild_conversation_indexes(db, row["cid"])
     return True
 
 

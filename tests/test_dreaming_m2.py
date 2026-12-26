@@ -117,7 +117,14 @@ class DreamingTests(HubCase):
         self.assertEqual(self.dream.backfill()["pending"], 1)
         self.dream.resume()
         self.assertEqual(self.dream.backfill()["covered"], 1)
-        self.assertTrue(self.archive.conversation_search("云算力")["items"])
+        hit, = self.archive.conversation_search("云算力")["items"]
+        self.assertEqual((hit["match_source"], hit["match_field"]), ("generated", "keywords"))
+        with self.archive._write() as db:
+            db.execute("DELETE FROM archive_fts_tri WHERE rowid=?", (hit["chid"],))
+        calls = len(self.calls)
+        self.assertEqual(self.archive.rebuild_indexes()["different"], 1)
+        self.assertEqual(self.dream.backfill()["pending"], 0)
+        self.assertEqual(len(self.calls) - calls, 0)
         hint = self.dream.suggest(None, "已可用云算力")
         self.assertEqual(hint["condition"], "曾缺显存")
         self.dream.dismiss(hint["id"])

@@ -36,7 +36,16 @@ class MachineBackupTests(HubCase):
         prompts.set_host_root(self.root, "codex", host)
         self.hub.local_state.update(path_to_scope={str(self.root / "项目"): "sample"})
         with self.archive._write() as db:
-            db.execute("UPDATE chapters SET summary='交接摘要'")
+            db.execute("""UPDATE chapters SET summary='交接摘要', generated_by='dreaming',
+                          keywords_json='["量子桥","ＳＱＬ"]'""")
+
+        def matches(archive):
+            return [(hit["cid"], hit["chapter_seq"], hit["revision"], hit["match_source"], hit.get("match_field"))
+                    for query in ("archiveIndex", "量子桥", "SQL", "交接摘要", "编译")
+                    for hit in archive.conversation_search(query)["items"]]
+
+        original = matches(self.archive)
+        self.assertEqual([r[3] for r in original], ["raw", "generated", "generated", "generated", "title"])
         first = self.hub.record("global", "preference", "口令", "打开检查", slot="prompt.open")
         self.hub.supersede(first["mid"], expected_vuid=first["vuid"], body="打开检查新版")
         patrols.upsert_task(self.hub, name="检查", action="readonly_alert", prompt="提醒复核", enabled=True)
@@ -79,7 +88,8 @@ class MachineBackupTests(HubCase):
         result = new.archive.conversation_chapter(self.cid, 1)
         self.assertEqual(result["chapters"][0]["summary"], "交接摘要")
         self.assertEqual(result["turns"][0]["text"], "部署 archiveIndex")
-        self.assertTrue(new.archive.conversation_search("archiveIndex")["items"])
+        self.assertEqual(matches(new.archive), original)
+        self.assertEqual(new.archive.verify_indexes(), dict(checked=1, different=0, orphans=0))
         self.assertEqual(Dreaming(new).current(None), [])
         base = new.db.directory
         self.assertEqual((base / "rules/imported" / self.hub.device_id / "codex/AGENTS.md").read_bytes(), b"local rules")
