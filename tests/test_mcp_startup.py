@@ -244,7 +244,8 @@ raise SystemExit(cli.main())
                 descriptor, 1, 4, ctypes.byref(sid), None))
             try:
                 self.assertRegex(sid.value, r"^D:P\(A;;0x12019f;;;S-1-5-5-\d+-\d+\)$")
-                for access in (0x10000, 0x40000, 0x80000):  # DELETE、WRITE_DAC、WRITE_OWNER
+                # Windows 内核始终向对象创建者隐式授予 WRITE_DAC；上方 SDDL 已断言 DACL 掩码 0x12019f 不含 DELETE/WRITE_DAC/WRITE_OWNER。
+                for access in (0x10000, 0x80000):  # DELETE、WRITE_OWNER
                     with self.assertRaises(PermissionError):
                         handle = _winapi.CreateFile(listener._address, access, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
                         _winapi.CloseHandle(handle)

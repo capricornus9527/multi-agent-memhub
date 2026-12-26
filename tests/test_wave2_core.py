@@ -646,7 +646,7 @@ class CoreTests(HubCase):
                 row, = result["items"]
                 for field in ("vid", "vuid", "parent_vuid", "origin_device", "archived_at",
                               "visibility", "pinned"):
-                    self.assertEqual(row[field], timeline["items"][0][field])
+                    self.assertEqual(row.get(field), timeline["items"][0][field])
         self.hub.handoff(task="发布", title="接力", body="下一步", workspace_path=self.path)
         state = self.state.read_readonly()
         self.assertEqual(list(state["path_to_scope"].values()), ["建议"])

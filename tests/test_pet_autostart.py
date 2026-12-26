@@ -85,7 +85,7 @@ class PetAutostartTests(unittest.TestCase):
                 finished.set()
 
         with (
-            patch.object(cli, "Service") as service,
+            patch("memhub.service.Service") as service,
             patch.object(web, "make_server") as make,
             patch.object(web.launcher, "open_window") as opener,
             patch.object(web, "serve", side_effect=lambda *args, **opts: serve(*args, opener=opener, **opts)),
