@@ -56,7 +56,7 @@ _HOST_DEFAULTS = BUILTIN_PLATFORMS | {
 _DISCOVERY = {
     "codex": ("CODEX_HOME", ".codex"),
     "antigravity": ("GEMINI_HOME", ".gemini/antigravity"),
-    "workbuddy": (None, ".workbuddy"),
+    "workbuddy": ("WORKBUDDY_HOME", ".workbuddy"),
     "dsh": ("DSH_HOME", ".dsh"),
 }
 _CLI_ADAPTERS = dict(codex="codex_cli", antigravity="agy_cli", workbuddy="workbuddy_cli", dsh="dsh_cli")
@@ -410,16 +410,21 @@ def _isolated(paths):
     return paths.isolated or test_host() is not None
 
 
-def _discovery_paths(host):
+def _discovery_paths(host, *, home=None, override=None):
     variable, fallback = _DISCOVERY[host]
-    override = os.getenv(variable) if variable else None
+    include_default = home is None
+    if include_default:
+        home, override = Path.home(), os.getenv(variable)
     paths = []
     if override and Path(override).is_absolute():
         base = Path(override)
         paths.append(base)
         if host == "antigravity" and base.name.casefold() != "antigravity":
             paths.insert(0, base / "antigravity")
-    paths.append(Path.home() / fallback)
+    if not override or include_default:
+        paths.append(home / fallback)
+        if host == "antigravity":
+            paths.append(home / ".gemini")
     return dict.fromkeys(paths)
 
 
@@ -431,13 +436,45 @@ def _mcp_summary(inspected):
 
 def _discover(hub, item, registered, inspected):
     host = item["id"]
-    if host not in _DISCOVERY or _isolated(hub.runtime):
+    if host not in _DISCOVERY:
         return []
+    override = os.getenv(_DISCOVERY[host][0])
+    try:
+        home = Path.home()
+    except RuntimeError:
+        home = Path(os.getenv("HOME") or ".")
+    if _isolated(hub.runtime):
+        # 测试包把系统环境变量指向进程共用的空宿主。只接受当前夹具内的显式替身。
+        sandbox = hub.runtime.sandbox
+        if not sandbox:
+            return []
+        if override and Path(override) == test_host():
+            override = None
+        if not override and not home.is_relative_to(sandbox):
+            home = next((p for name in ("USERPROFILE", "HOME") if (raw := os.getenv(name))
+                         and (p := Path(raw)).is_relative_to(sandbox)), None)
+            if home is None:
+                return []
     candidates, files = [], set()
-    for directory in _discovery_paths(host):
+    if host == "antigravity" and override:
+        # GEMINI_HOME 也可以是包含 .gemini 的用户根，避免把整个用户根推荐为配置目录。
+        parent = Path(override)
+        if (parent.is_absolute() and ".." not in parent.parts and parent.name.casefold() != ".gemini"
+                and (not hub.runtime.isolated or parent.is_relative_to(hub.runtime.sandbox))):
+            nested = parent / ".gemini"
+            if parent == home or _inspect_host(hub, item, {host: str(nested)}).status == "unconfigured":
+                override = str(nested)
+    for directory in _discovery_paths(host, home=home, override=override):
+        if not directory.is_absolute() or ".." in directory.parts:
+            continue
+        if hub.runtime.isolated and not directory.is_relative_to(hub.runtime.sandbox):
+            continue
         source = inspected if registered and directory == Path(registered) else _inspect_host(
             hub, item, {host: str(directory)})
         if source.status == "offline":
+            continue
+        if (host == "antigravity" and source.status == "unconfigured" and source.raw is None
+                and any(Path(c["path"]) == directory / "antigravity" for c in candidates)):
             continue
         if source.raw is not None:
             if source.path in files:
@@ -484,6 +521,8 @@ def platform_overview(hub):
                 name: dict(entry, disabled=False) for name, entry in cfg.items()})
             card["format"] = "yaml_patch"
         cards[host] = dict(card, root=registered, root_status=status, candidates=candidates,
+                           recommended=bool(candidates) and not registered and status != "conflict",
+                           safe_write=host in PLATFORM_CAPABILITIES and host != "dsh",
                            mcp=_mcp_summary(inspected), config_file=inspected.relative,
                            health=health, cli=hub.platform_probes.get(host, {
                                "status": "unchecked" if host in _CLI_ADAPTERS else "unsupported"}),

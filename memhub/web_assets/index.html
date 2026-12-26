@@ -93,11 +93,11 @@
           <article id="onboardingGuide" class="plate stack onboarding-card" hidden>
             <div class="row between wrap gap-xs">
               <div>
-                <h2>3 步配好忆桥，之后长年几乎不用再打开管理台</h2>
-                <p class="hint">配好 AI 工具接入与自动整理后，合上窗口缩进托盘即可在后台静默运转。</p>
+                <h2>3 步认识忆桥</h2>
+                <p class="hint">零配置起步，先把向导复制给 AI，花 5 分钟聊聊你的习惯。草稿由你确认后再保存。</p>
               </div>
               <div class="row wrap gap-xs">
-                <button id="obCopyWizard" type="button" class="btn ghost sm">复制新手总向导</button>
+                <button id="obCopyWizard" type="button" class="btn primary sm">🌱 复制分步新手总向导给 AI</button>
                 <button id="dismissOnboarding" type="button" class="btn ghost sm">暂时隐藏</button>
               </div>
             </div>
@@ -109,12 +109,12 @@
               </div>
               <div id="obStepMemory" class="card stack-sm ob-step">
                 <strong>2. 记下 1 条你的习惯 <span id="obMemoryDone" class="tag" hidden>已完成</span></strong>
-                <p class="hint">写下常用回答风格或硬红线，下次开新对话 AI 直接记住。</p>
+                <p class="hint">写下喜欢的回答风格，方便已接入的 AI 在下次对话时查阅。</p>
                 <button id="obGoQuickAdd" type="button" class="btn ghost sm">随手记一句</button>
               </div>
               <div id="obStepSteward" class="card stack-sm ob-step">
                 <strong>3. 开启后台管家与备份（可选）</strong>
-                <p class="hint">一键选「标准推荐」节奏并绑定云盘目录，换机也不丢记忆。</p>
+                <p class="hint">先开启标准推荐。需要换机备份时，再去「工具与设置」选择云盘目录。</p>
                 <button id="obGoSteward" type="button" class="btn ghost sm">去开启管家</button>
               </div>
             </div>
@@ -169,7 +169,6 @@
             </div>
             <div class="row wrap gap-xs">
               <button id="copyCalibratePrompt" class="btn ghost sm">复制记忆校准口令</button>
-              <button id="profileAddBtn" class="btn primary sm"><svg><use href="#ic-plus"/></svg>记一条新内容</button>
             </div>
           </div>
 
@@ -196,7 +195,6 @@
               <option value="with_expired">含已过期</option>
               <option value="archived">已安静放下（归档）</option>
             </select>
-            <button id="memRecent" class="pill-btn" aria-pressed="false">近期静默整理</button>
           </div>
 
           <div class="row wrap between">
@@ -224,19 +222,9 @@
       <section id="page-steward" class="page stack" hidden>
         <p id="stewardError" class="steward-error" role="alert" hidden></p>
         <fieldset id="stewardControls" class="stack">
-          <article class="plate stack" id="stewardPanel">
-            <div class="steward-heading"><h2>整理范围与频率</h2><p class="hint">控制巡检项目与节拍</p></div>
-            <p class="hint" id="stewardNote" aria-live="polite"></p>
-            <div id="stewardSettings" class="stack"></div>
-          </article>
-          <article class="plate stack"><h2>自动记忆</h2><div id="builtinCards" class="v3-grid"></div></article>
-          <article class="plate stack"><h2>模型与用量上限</h2><div id="modelCards" class="v3-grid"></div></article>
-          <article class="plate stack">
-            <div class="row between wrap">
-              <div class="steward-heading"><h2>自定义巡查</h2><p class="hint">按周期定时提醒，不改文件</p></div>
-              <button id="newPatrolPrompt" class="btn ghost sm">复制新建提示词</button>
-            </div>
-            <div id="patrolCards" class="stack-sm"></div>
+          <article class="plate stack onboarding-card" id="stewardStart">
+            <h2>自动记忆</h2>
+            <div class="stack-sm" id="stewardQuick" aria-live="polite"></div>
           </article>
           <article class="plate stack">
             <div class="row between wrap gap-xs">
@@ -254,17 +242,34 @@
             <div id="ruleJournal" class="stack-sm"></div>
             <div id="stewardRecent" class="stack"></div>
           </article>
-          <details id="skillTrials" class="plate">
-            <summary>经验与技能试验区</summary>
-            <p class="hint">仅保存在本机。验证通过后也只供同项目、同类任务预览，不会写入记忆或宿主规则。</p>
-            <div id="skillList" class="stack-sm" aria-live="polite"></div>
+          <details id="stewardAdvanced" class="plate stack">
+            <summary>高级设置 · 整理范围、模型、额度与试验区</summary>
+            <article class="plate stack" id="stewardPanel">
+              <div class="steward-heading"><h2>整理范围与频率</h2><p class="hint">选择需要整理的项目和检查间隔</p></div>
+              <p class="hint" id="stewardNote" aria-live="polite"></p>
+              <div id="stewardSettings" class="stack"></div>
+            </article>
+            <article class="plate stack"><h2>自动记忆</h2><div id="builtinCards" class="v3-grid"></div></article>
+            <article class="plate stack"><h2>模型与用量上限</h2><div id="modelCards" class="v3-grid"></div></article>
+            <article class="plate stack">
+              <div class="row between wrap">
+                <div class="steward-heading"><h2>自定义巡查</h2><p class="hint">按周期定时提醒，不改文件</p></div>
+                <button id="newPatrolPrompt" class="btn ghost sm">复制新建提示词</button>
+              </div>
+              <div id="patrolCards" class="stack-sm"></div>
+            </article>
+            <details id="skillTrials" class="plate">
+              <summary>经验与技能试验区</summary>
+              <p class="hint">仅保存在本机。验证通过后也只供同项目、同类任务预览，不会写入记忆或宿主规则。</p>
+              <div id="skillList" class="stack-sm" aria-live="polite"></div>
+            </details>
           </details>
         </fieldset>
       </section>
       <section id="page-external" class="page stack" hidden>
         <article class="plate stack">
           <h2>外部助手</h2>
-          <p class="hint">按需开启 Dot、网页 ChatGPT 等受限外部助手，配置授权作用域与接入提示词；外部提交的提案统一汇入「记忆管家 → 待确认」。</p>
+          <p class="hint">选择允许助手读取的项目。需要你审核的修改都会出现在「记忆管家 → 待确认」。</p>
           <div id="externalRefreshStatus" role="status"></div>
           <div id="externalAgents" class="platform-grid"></div>
         </article>
@@ -275,18 +280,18 @@
             <h2>已知平台</h2>
             <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
           </div>
-          <p class="hint">登记目录后可核对本机 MCP 配置。历史访问和自动规则同步需要另行授权。</p>
+          <p class="hint">已自动查找常用配置文件夹。宿主目录指配置文件夹，不是软件安装目录。先登记，再预览接入改动。历史访问和自动规则同步需要另行授权。</p>
           <div id="platformRefreshStatus" role="status"></div>
           <div id="platformCards" class="platform-grid"></div>
         </article>
-        <article class="plate stack"><h2>MCP 服务矩阵</h2>
+        <details id="matrixPanel" class="plate stack"><summary>MCP 服务矩阵</summary>
           <div id="mcpMatrix" class="table-scroll" tabindex="0" aria-label="MCP 服务矩阵"></div>
           <div id="mcpMatrixResult" class="stack-sm" aria-live="polite"></div>
-        </article>
-        <article class="plate stack"><h2>迁移平台配置</h2>
+        </details>
+        <details id="migrationPanel" class="plate stack"><summary>跨平台迁移</summary>
           <form id="migrationForm" class="row wrap gap-xs"><label>来源<select id="migrationSource"></select></label><label>目标<select id="migrationTarget"></select></label><button class="btn sm" type="submit">扫描并预览</button></form>
           <div id="migrationResult" class="stack-sm" aria-live="polite"></div>
-        </article>
+        </details>
         <details class="plate stack platform-advanced">
           <summary>高级诊断与规则运维</summary>
           <details class="sub-box">
@@ -308,8 +313,8 @@
             <select id="relaySource" class="select-sm"></select>
             <button id="checkRelay" class="btn ghost sm">手动检查接力</button>
             <p id="relayResult" role="status"></p>
-            <label>请求编号 request_id<input id="receiptKey" autocomplete="off"></label>
-            <label>版本 vuid<input id="receiptVersion" autocomplete="off"></label>
+            <label>请求编号<input id="receiptKey" autocomplete="off"></label>
+            <label>版本标识<input id="receiptVersion" autocomplete="off"></label>
             <button id="verifyReceipt" class="btn ghost sm">核验本机写入回执</button>
             <p id="receiptResult" role="status"></p>
           </details>
@@ -364,7 +369,7 @@
               <small id="statScopeHint">正在读取…</small>
             </div>
             <div class="stat-card" id="statCardRules">
-              <span class="stat-k">📌 高权重共识</span>
+              <span class="stat-k">📌 始终遵守的置顶习惯</span>
               <strong id="statRulesCount">0 条</strong>
               <small id="statRulesHint">打包时自动置顶提醒 AI</small>
             </div>
@@ -402,7 +407,7 @@
             <div class="row wrap gap-md">
               <span class="label-muted">顺便带上：</span>
               <label class="check-pill" title="只保留硬红线和基础事实，排除旧判断、交接和个人说明书"><input type="checkbox" id="optIndependent"> 白纸冷审 / 独立探索</label>
-              <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局习惯与共识</label>
+              <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 通用习惯与约定</label>
               <label class="check-pill"><input type="checkbox" id="optCard" checked> 300 字个人说明书</label>
               <label class="check-pill"><input type="checkbox" id="optPortfolio"> 真实成果证据</label>
               <select id="optPlaybook" class="select-sm" aria-label="附加领域方法">
@@ -438,9 +443,12 @@
           <div class="preview-wrap">
             <div class="preview-head">
               <span id="packMeta" class="hint" role="status">正在准备上下文…</span>
-              <span class="hint">所见即所得 · 复制后可直接 Ctrl+V</span>
+              <span class="hint">下方为摘要，复制时会附上完整指令和版本信息</span>
             </div>
-            <pre id="packPreview" class="code-box" tabindex="0" aria-label="即将发给 AI 的内容预览"></pre>
+            <pre id="packPreview" class="code-box" tabindex="0" aria-label="发给 AI 的内容摘要"></pre>
+            <details class="sub-box"><summary>技术详情 · 查看实际复制的全文与版本标识</summary>
+              <pre id="packFull" class="code-box" tabindex="0"></pre>
+            </details>
           </div>
         </article>
 
@@ -524,7 +532,8 @@
           <div class="row wrap between">
             <div>
               <h2>本机资料架</h2>
-              <p class="hint">独立存于本机（data/catalog.sqlite3），不会混入 AI 长期记忆；搜到后可直接打开、或加入「发给 AI」参考清单</p>
+              <p class="hint">资料索引独立保存在本机，不会混入 AI 长期记忆。搜到资料后可直接打开，或加入「发给 AI」参考清单。</p>
+              <details><summary>技术详情</summary><p class="hint">本机索引文件 <code>data/catalog.sqlite3</code></p></details>
             </div>
             <div class="row wrap gap-xs">
               <button id="catalogScanBtn" class="btn primary sm"><svg><use href="#ic-sync"/></svg>更新索引</button>
@@ -628,19 +637,20 @@
 
         <article id="encryptedBackupCard" class="plate stack">
           <div>
-            <h2>加密换机备份</h2>
-            <p class="hint">推荐用于日常自动备份与换新机：只需选好云盘目录并设置口令，记忆与档案端到端加密后同步。</p>
+            <h2>云盘自动备份</h2>
+            <p class="hint">默认使用加密换机备份。选好同步目录并设置口令后，管理台运行期间每小时自动增量备份。请把恢复码另存到安全的地方。</p>
           </div>
           <div id="backupStatus" class="stack-sm" aria-live="polite"></div>
           <form id="backupForm" class="stack-sm">
-            <label>云盘目录<input name="cloud_dir" autocomplete="off" placeholder="例如：G:\我的云端硬盘\MemoBridge"></label>
+            <label>云盘目录<input id="backupDirectory" name="cloud_dir" autocomplete="off" placeholder="例如：G:\我的云端硬盘\MemoBridge"></label>
+            <div><button type="button" class="btn ghost sm" id="backupPick">选择同步目录</button></div>
             <label>换机口令或离线恢复码<input name="secret" type="password" autocomplete="off" placeholder="请牢记该口令，换新机恢复时需要"></label>
             <div class="row wrap gap-xs">
-              <button class="btn primary sm" value="set_key">设置密钥并备份</button>
+              <button class="btn primary sm" value="start_auto">开启加密自动备份</button>
               <button class="btn sm" value="backup">增量备份</button>
             </div>
             <details class="sub-box">
-              <summary>换新机恢复与演练选项（平时无需填写）</summary>
+              <summary>技术详情 · 换新机恢复与演练</summary>
               <div class="stack-sm mt-sm">
                 <label>新机恢复目标空目录<input name="target_root" autocomplete="off"></label>
                 <label>预期最低遗忘序号（选填，新机防旧备份回滚）<input name="expected_clock" type="number" min="0" max="9007199254740991" step="1"></label>
@@ -652,6 +662,49 @@
             </details>
           </form>
           <div id="backupResult" class="stack-sm" aria-live="polite"></div>
+          <details id="stab-cloud" class="sub-box stack">
+            <summary>高级维护 / 兼容快照（未加密）</summary>
+            <div class="row wrap between">
+              <div>
+                <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>普通云盘快照同步（未加密）</h2>
+                <p class="hint">活跃数据库始终留在本机，推送的是未加密的不可变快照（含私有记忆）；如需端到端加密换机，请使用上方「加密换机备份」</p>
+              </div>
+              <button id="cloudConfigBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>使用上方目录开启兼容快照</button>
+            </div>
+            <div id="cloudError" class="alert error" role="alert" hidden></div>
+            <div id="cloudBody" class="stack-sm" hidden>
+              <div class="stat-grid two">
+                <div class="stat-card">
+                  <span class="stat-k">本机备份状态</span>
+                  <strong id="cloudBackupAge">—</strong>
+                  <small id="cloudBackupHint"></small>
+                </div>
+                <div class="stat-card">
+                  <span class="stat-k">同步状态与远端设备</span>
+                  <div id="cloudStateTags" class="row wrap gap-xs"></div>
+                  <small id="cloudRemoteSummary"></small>
+                </div>
+              </div>
+              <p id="cloudCopyWarn" class="alert error" role="alert" hidden></p>
+              <p id="cloudWarn" class="alert warn" hidden></p>
+              <div class="row wrap between sub-box">
+                <span id="cloudDirText" class="hint mono"></span>
+                <div class="row wrap gap-xs">
+                  <select id="cloudRemoteSelect" class="select-sm" aria-label="拉取来源设备" hidden></select>
+                  <button id="cloudPushBtn" class="btn primary sm" disabled><svg><use href="#ic-upload"/></svg>推送快照</button>
+                  <button id="cloudPullBtn" class="btn ghost sm" disabled><svg><use href="#ic-download"/></svg>拉取合并</button>
+                </div>
+              </div>
+              <details class="sub-box" id="cloudHistory" hidden>
+                <summary>回看快照与取回单条记忆</summary>
+                <p class="hint">快照包含私人内容。选中后会在本机校验，确认取回时只为这条记忆追加新版，保留现有历史。</p>
+                <div id="historyPicker" class="row wrap gap-xs"></div>
+                <p class="hint" role="status" id="historyStatus"></p>
+                <div id="historyCompare" class="stack-sm"></div>
+              </details>
+            </div>
+            <div id="cloudConflicts" class="stack-sm" hidden></div>
+          </details>
         </article>
         <details id="updatePanel" class="sub-box" hidden>
           <summary><strong>稳定版提醒</strong> · <span id="updateStatus" role="status">读取本机设置中…</span></summary>
@@ -671,56 +724,12 @@
           </div>
         </details>
 
-        <!-- 设置 1：接入 AI 工具 -->
-        <article id="stab-cloud" class="card stack" hidden>
-          <div class="row wrap between">
-            <div>
-              <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>普通云盘快照同步（未加密）</h2>
-              <p class="hint">活跃数据库始终留在本机，推送的是未加密的不可变快照（含私有记忆）；如需端到端加密换机，请使用上方「加密换机备份」</p>
-            </div>
-            <button id="cloudConfigBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>配置云盘目录</button>
-          </div>
-          <div id="cloudError" class="alert error" role="alert" hidden></div>
-          <div id="cloudBody" class="stack-sm" hidden>
-            <div class="stat-grid two">
-              <div class="stat-card">
-                <span class="stat-k">本机备份状态</span>
-                <strong id="cloudBackupAge">—</strong>
-                <small id="cloudBackupHint"></small>
-              </div>
-              <div class="stat-card">
-                <span class="stat-k">同步状态与远端设备</span>
-                <div id="cloudStateTags" class="row wrap gap-xs"></div>
-                <small id="cloudRemoteSummary"></small>
-              </div>
-            </div>
-            <p id="cloudCopyWarn" class="alert error" role="alert" hidden></p>
-            <p id="cloudWarn" class="alert warn" hidden></p>
-            <div class="row wrap between sub-box">
-              <span id="cloudDirText" class="hint mono"></span>
-              <div class="row wrap gap-xs">
-                <select id="cloudRemoteSelect" class="select-sm" aria-label="拉取来源设备" hidden></select>
-                <button id="cloudPushBtn" class="btn primary sm" disabled><svg><use href="#ic-upload"/></svg>推送快照</button>
-                <button id="cloudPullBtn" class="btn ghost sm" disabled><svg><use href="#ic-download"/></svg>拉取合并</button>
-              </div>
-            </div>
-            <details class="sub-box" id="cloudHistory" hidden>
-              <summary>回看快照与取回单条记忆</summary>
-              <p class="hint">快照包含私人内容。选中后会在本机校验，确认取回时只为这条记忆追加新版，保留现有历史。</p>
-              <div id="historyPicker" class="row wrap gap-xs"></div>
-              <p class="hint" role="status" id="historyStatus"></p>
-              <div id="historyCompare" class="stack-sm"></div>
-            </details>
-          </div>
-          <div id="cloudConflicts" class="stack-sm" hidden></div>
-        </article>
-
         <!-- 设置 3：高级维护（Markdown 双向同步 + 合并项目） -->
         <article id="stab-advanced" class="card stack" hidden>
           <div class="sub-box row wrap between">
             <div>
               <h3>Markdown 视图双向同步</h3>
-              <p id="mdViewsPath" class="hint"></p>
+              <details><summary>技术详情</summary><p id="mdViewsPath" class="hint"></p></details>
               <small id="mdSyncSummary" class="hint"></small>
             </div>
             <div class="row wrap gap-xs">
@@ -855,8 +864,8 @@
         <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
       </label>
       <div class="form-grid">
-        <label>归属项目（全局习惯保留 global）
-          <input id="qaScope" class="input" list="qaScopeOptions" required placeholder="如：global 或 毕业设计">
+        <label>归属项目（留空表示通用习惯）
+          <input id="qaScope" class="input" list="qaScopeOptions" placeholder="通用习惯">
           <datalist id="qaScopeOptions"></datalist>
         </label>
         <label>记录类型
@@ -872,10 +881,10 @@
       <div id="qaPath" class="project-copy"></div>
       <div id="qaArchiveHint" class="hint" role="status" hidden></div>
       <details id="qaAdvancedBox" class="sub-box">
-        <summary>更多选项（槽位、可见范围、高权重与标签 · 默认已自动配置）</summary>
+        <summary>更多选项（固定标识、可见范围、置顶与标签 · 默认已自动配置）</summary>
         <div class="stack-sm mt-sm">
           <div class="form-grid" id="qaSlotRow">
-            <label id="qaSlotLabel">固定槽位 / 任务代号（留空自动生成）
+            <label id="qaSlotLabel">固定标识 / 任务代号（留空自动生成）
               <input id="qaSlot" class="input" placeholder="留空即可，系统将自动生成">
             </label>
             <label>可见范围
@@ -886,7 +895,7 @@
             </label>
           </div>
           <div class="row wrap between">
-            <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
+            <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 始终遵守的置顶习惯</label>
             <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
           </div>
         </div>

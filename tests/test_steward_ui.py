@@ -94,7 +94,8 @@ class StewardUITests(unittest.TestCase):
               await loadMemories();
               result.before = nodeText($('memDetail'));
               state.editingMid = state.selectedMid;
-              await $('memRecent').onclick();
+              $('memStatus').value = 'recent_activity';
+              await $('memStatus').onchange();
               result.failed = [$('memSplit').hidden, $('memEmpty').hidden, $('memRetry').hidden,
                 $('memEmptyInitPrompt').hidden, $('memEmptyAction').hidden, $('memCount').textContent,
                 nodeText($('memList')), nodeText($('memDetail')), state.memItems, state.selectedMid, state.editingMid];
@@ -118,7 +119,7 @@ class StewardUITests(unittest.TestCase):
         self.assertNotRegex(html + js, r"\b(?:alert|confirm|prompt)\s*\(")
         self.assertNotRegex(html + js, r"refresh_my_profile|copyProfileRefreshPrompt|settingsBadge")
         self.assertIn('value="recent_activity"', html)
-        for name in ("memRecent", "memRetry", "copyCalibratePrompt", "copyMigrationGuide", "restorePrompts",
+        for name in ("memStatus", "memRetry", "copyCalibratePrompt", "copyMigrationGuide", "restorePrompts",
                      "memEmptyInitPrompt", "pfHide", "checkConfigDiff", "configDiffResult"):
             self.assertIn(f'id="{name}"', html)
             self.assertIn(f"$('{name}')", js)
@@ -218,8 +219,10 @@ class StewardUITests(unittest.TestCase):
               this.set = (key, value) => { if (key === 'status') result.filters.push(value); };
             };
             api = async () => ({items:[], total_matched:0});
-            $('memRecent').onclick();
-            $('memRecent').onclick();
+            $('memStatus').value = 'recent_activity';
+            $('memStatus').onchange();
+            $('memStatus').value = 'active';
+            $('memStatus').onchange();
             state.selectedMid = 'm';
             state.memItems = [{mid:'m', kind:'handoff', title:'进度', actor:'ai', reason:'刚刚确认',
               scope:'domain:写作', pinned:true,
@@ -231,7 +234,7 @@ class StewardUITests(unittest.TestCase):
         """)
         self.assertEqual(result["tab"], "organizer")
         self.assertEqual(result["filters"], ["recent_activity", "active"])
-        for label in ("来源 ai · 最近依据 刚刚确认", "领域 · 写作", "📌 高权重共识"):
+        for label in ("来源 ai · 最近依据 刚刚确认", "领域 · 写作", "📌 始终遵守的置顶习惯"):
             self.assertIn(label, result["text"])
         self.assertEqual(result["sections"], ["前言\n~~~\n## 必做事项\n示例\n~~~", "必做事项校对",
                                               "可选建议（非承诺）润色", "## 记录\n<原文>"])
@@ -475,7 +478,7 @@ class PatrolWebTests(WebCase):
         self.assertIn("合成拒绝", result["before"])
         self.assertTrue(result["checked"])
         self.assertEqual(result["calls"], [["/api/steward", dict(action="dreaming_retry_failed", confirm=True)],
-                                           ["/api/steward", None]])
+                                           ["/api/steward", None], ["/api/steward?action=recommend", None]])
         self.assertNotIn("重试异常项", result["after"])
         self.assertIn("待处理 1", result["after"])
         self.assertEqual(result["closed"], "已关闭")
@@ -530,6 +533,7 @@ class PatrolWebTests(WebCase):
             const result = {};
             data.models.L2.reason = '额度查询失败：HubError。';
             data.builtin.dreaming.progress.current_error = {message:'回顾失败：TimeoutError。'};
+            $('stewardAdvanced').open = true;
             renderStewardGroups(data);
             result.models = nodeText($('modelCards').children[0]);
             result.dream = nodeText($('builtinCards').children[1]);
@@ -564,6 +568,9 @@ class PatrolWebTests(WebCase):
             };
             (async () => {
               await stewardAction();
+              result.beforeAdvanced = result.discovery.length;
+              $('stewardAdvanced').open = true;
+              $('stewardAdvanced').ontoggle();
               let settings = $('stewardSettings').children;
               result.selected = settings[0].children[0].children.filter(opt => opt.selected).length;
               settings[1].children.find(node => node.textContent === '项目').children[0].checked = true;
@@ -589,6 +596,7 @@ class PatrolWebTests(WebCase):
             })();
         """)
         self.assertEqual(result["selected"], 1)
+        self.assertEqual(result["beforeAdvanced"], 0)
         self.assertEqual(result["busy"], [True, True])
         self.assertEqual(result["ready"], [False, False])
         self.assertEqual(result["error"], [False, "CLI 缓存失效 重新核验后重试"])
@@ -685,7 +693,7 @@ class PatrolWebTests(WebCase):
               result.push([hours.min, hours.max, hours.value]);
               hours.value = '6';
               settings[0].children[0].value = 'codex';
-              settings[1].children.find(node => node.textContent === 'global').children[0].checked = true;
+              settings[1].children.find(node => node.textContent === '通用习惯').children[0].checked = true;
               await settings[4].children[0].onclick();
             })();
         """)

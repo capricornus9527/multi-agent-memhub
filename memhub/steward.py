@@ -2,7 +2,9 @@
 from datetime import datetime
 from hashlib import sha256
 from math import ceil, isfinite
+from pathlib import Path
 import json
+import os
 import sqlite3
 import subprocess
 import threading
@@ -49,10 +51,17 @@ def _load(path):
 
 def _owner(hub, host):
     device = hub.local_state.read_readonly().get("device_id")
-    platform = platforms._read(hub.root).get(host)
+    # WorkBuddy 和 DeepSeek Harness 有内建执行器，不要求新用户先创建接入模板。
+    platform = (platforms._HOST_DEFAULTS | platforms._read(hub.root)).get(host)
     if not device or not platform:
         raise HubError("NOT_CONFIGURED", "需先初始化本机并登记管家平台")
-    return _hash([device, platform, platforms.registration_revision(hub.root)])
+    return _hash([device, dict(platform), platforms.registration_revision(hub.root)])
+
+
+def _new_state(host, owner, scopes, previous):
+    upgrade = (previous or {}).get("patrol", {}).get("next_upgrade", 0)
+    return dict(enabled=True, host=host, owner=owner, scopes=scopes, nonce=uuid.uuid4().hex, seen={},
+                patrol=dict(seen={}, checks={}, proposals=[], recent=[], next_upgrade=upgrade))
 
 
 def _authorize(hub, state, host):
@@ -190,8 +199,11 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
                 if state["host"] != host:
                     raise HubError("FORBIDDEN", "请选择已启用的管家平台")
                 _update_policy(hub, state, {})
-                state["enabled"] = False
-                save_state(path, state)
+                if state.get("standard"):
+                    _disable_standard(hub, path, state)
+                else:
+                    state["enabled"] = False
+                    save_state(path, state)
             return dict(status="disabled")
         if action == "configure":
             if not isinstance(scopes, list) or not scopes:
@@ -218,12 +230,9 @@ def run(hub, action, *, host=None, scopes=None, review_id=None, items=None, conf
                     patrol.data.pop("next", None)
                 state["enabled"] = True
             else:
-                upgrade = (state or {}).get("patrol", {}).get("next_upgrade", 0)
                 if state:
                     _update_policy(hub, state, {})
-                state = dict(enabled=True, host=host, owner=owner, scopes=scopes,
-                             nonce=uuid.uuid4().hex, seen={}, patrol=dict(seen={}, checks={}, proposals=[],
-                                                                       recent=[], next_upgrade=upgrade))
+                state = _new_state(host, owner, scopes, state)
             _update_policy(hub, state, policy if policy is not None else {})
             if policy is not None:
                 if "interval_hours" in policy or "interval_days" in policy:
@@ -493,7 +502,7 @@ def _maintenance(hub, path, action, host, policy, entry_id, proposal_rev, confir
     state = _load(path)
     if not state or not state.get("enabled"):
         if action in ("status", "idle"):
-            return dict(status="disabled", host=(state or {}).get("host"), scopes=(state or {}).get("scopes", []),
+            return dict(status="disabled", standard=False, host=(state or {}).get("host"), scopes=(state or {}).get("scopes", []),
                         policy=_policy(state or {}, {}), proposals=[], recent=[], checks={})
         raise HubError("NOT_CONFIGURED", "请先选择管家和范围")
     if action == "idle":
@@ -536,7 +545,8 @@ class _Patrol:
     def report(self, status):
         checks = {mid: dict(check, title=r["title"] if r["visibility"] == "shareable" else "私有项")
                   for mid, check in self.data["checks"].items() if (r := self.rows.get(mid)) and not r["archived_at"]}
-        return dict(status=status, reason=self.reason, host=self.state["host"], scopes=self.state["scopes"], policy=self.config,
+        return dict(status=status, standard=bool(self.state.get("standard")), reason=self.reason,
+                    host=self.state["host"], scopes=self.state["scopes"], policy=self.config,
                     checks=checks, proposals=[dict(card, proposal_rev=_hash(card)) for card in self.data["proposals"]
                                               if not card.get("out_of_scope") and _in_scope(card, self.rows)],
                     recent=self.data["recent"][:50],
@@ -1049,6 +1059,9 @@ def configure_groups(hub, *, builtin=None, models=None):
                 else:
                     target.update(values)
                     saved.get("runtime", {}).pop(key, None)
+                if item != base[key]:
+                    # 单独调整过的分组交还用户控制，停用标准方案时保留。
+                    saved.get("standard_managed", {}).pop(key, None)
         if models_changed:
             saved["model_revision"] = uuid.uuid4().hex
             runtime = saved.get("runtime", {}).get("dreaming", {})
@@ -1139,6 +1152,19 @@ def _external(hub):
 
 
 class _LocalCli(_Codex):
+    def has_login_marker(self):
+        # 对没有实时账户查询的宿主只检查对应执行目录的标记，不读凭据、不发试用消息。
+        if not _external(self.hub):
+            return False
+        if self.platform == "antigravity":
+            surface = "cli" if self.route["app_data_dir"] == "antigravity-cli" else ""
+            home = _default_path(self.hub.runtime, self.platform, surface).parent
+        elif self.platform == "workbuddy":
+            home = Path(os.getenv("WORKBUDDY_HOME") or Path.home() / ".workbuddy")
+        else:
+            home = _default_path(self.hub.runtime, self.platform, "").parents[2]
+        return checked_path(home / "auth.json").stat().st_size > 0
+
     def health(self):
         result = model_catalog.local_health(self.hub, self.platform, self.route["model"])
         try:
@@ -1307,13 +1333,7 @@ def _health(hub, route, runner, policy, manual, *, refresh=False):
     return state, "ok", "该平台未提供余额接口，使用本地上限" if state == "quota_unexposed" else ""
 
 
-def probe_model(hub, level, *, refresh=False, platform=None):
-    if not hub._writable:
-        raise HubError("FORBIDDEN", "当前服务为只读")
-    _, routes, policy, _ = _settings(hub)
-    if level not in ("L2", "L3") or type(refresh) is not bool:
-        invalid("未知模型级别")
-    configured = routes[level]
+def _probe_route(configured, platform):
     route = configured.copy()
     if platform is not None and platform != configured["platform"]:
         model_catalog.validate(platform, "")
@@ -1322,6 +1342,130 @@ def probe_model(hub, level, *, refresh=False, platform=None):
         route.pop("app_data_dir", None)
         if platform == "antigravity":
             route["app_data_dir"] = "antigravity-cli"
+    return route
+
+
+_STANDARD_POLICY = dict(enabled=True, interval_hours=24, cooldown_minutes=20,
+                        min_remaining=20, auto_upgrade=True)
+
+
+def _standard_probe(hub, route):
+    try:
+        runner = _executor(hub, route)
+        if runner is None or (isinstance(runner, _LocalCli) and not runner.has_login_marker()):
+            return None
+        quota, state, reason = _health(hub, route, runner, _STANDARD_POLICY, True)
+        if state == "ok":
+            if isinstance(runner, _LocalCli):
+                reason = "检测到本机登录记录，登录是否有效以首次运行为准。" + reason
+            return dict(quota_state=quota, runtime_state=state, reason=reason, last_probe=now())
+    except (OSError, HubError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def recommend(hub):
+    """按现有授权、日常模型、其他内建平台的顺序核验，隔离实例不访问宿主。"""
+    current = _load(data_path(hub.root, "data", "steward.json")) or {}
+    route = _settings(hub, legacy=current)[1]["L2"]
+    candidates = ([current["host"]] if current.get("enabled") else
+                  [current.get("host"), route["platform"], *model_catalog.PLATFORMS])
+    hosts = platforms._HOST_DEFAULTS | platforms._read(hub.root)
+    for platform in dict.fromkeys(candidates):
+        if platform not in model_catalog.PLATFORMS or platform not in hosts:
+            continue
+        result = _standard_probe(hub, _probe_route(route, platform))
+        if result:
+            return dict(available=True, platform=platform, name=hosts[platform]["name"], reason=result["reason"])
+    return dict(available=False, platform=None, name="",
+                reason="尚未找到可用的日常模型。请先登录本机 AI 工具，或在高级设置中核对连接和额度。")
+
+
+def _save_standard(path, original, state, group_path, saved):
+    # 调用方持有两把写锁。第二份配置替换失败时撤销本次总开关变动。
+    save_state(path, state)
+    try:
+        save_state(group_path, saved)
+    except Exception:
+        if original is None:
+            path.unlink(missing_ok=True)
+        else:
+            save_state(path, original)
+        raise
+
+
+def _disable_standard(hub, path, state):
+    group_path = _group_path(hub)
+    with file_lock(group_path.with_suffix(".lock")):
+        saved = read_state(group_path) or {}
+        for key, previous in saved.pop("standard_managed", {}).items():
+            if key == "L2":
+                # 临时切换过宿主时还原此前自定义的模型、账号与开关。
+                if previous is not None:
+                    saved["models"][key] = previous
+                else:
+                    saved["models"][key]["enabled"] = False
+                saved["model_revision"] = uuid.uuid4().hex
+            else:
+                saved["builtin"][key]["enabled"] = False
+            saved.get("runtime", {}).pop(key, None)
+        _save_standard(path, state, dict(state, enabled=False, standard=False), group_path, saved)
+
+
+def enable_standard(hub, *, platform, confirm):
+    """再次核验用户确认的宿主，按巡检锁 → 分组锁顺序保存，不新增档案或规则写入授权。"""
+    from .dreaming import Dreaming
+    if not hub._writable or confirm is not True:
+        raise HubError("FORBIDDEN", "请确认开启自动记忆")
+    model_catalog.validate(platforms.validate_platform_id(platform), "")
+    path, group_path = data_path(hub.root, "data", "steward.json"), _group_path(hub)
+    original = _load(path)
+    if original and original["enabled"]:
+        _authorize(hub, original, platform)
+    owner = _owner(hub, platform)
+    configured = _settings(hub)[1]["L2"]
+    route = _probe_route(configured, platform)
+    result = _standard_probe(hub, route)
+    if not result:
+        raise HubError("NOT_CONFIGURED", "该平台暂不可用，请检查登录和额度后重试")
+    group_path.parent.mkdir(exist_ok=True, parents=True)
+    with file_lock(path.with_suffix(".lock")), file_lock(group_path.with_suffix(".lock")):
+        state = _load(path)
+        _, models, _, saved = _settings(hub)
+        if state != original or models["L2"] != configured or owner != _owner(hub, platform):
+            raise HubError("VERSION_CONFLICT", "管家设置已变化，请刷新后重新开启")
+        if not state or state["host"] != platform or state["owner"] != owner:
+            state = _new_state(platform, owner, ["global"], state)
+        state.update(enabled=True, standard=True, policy=_policy(state, _STANDARD_POLICY))
+        state.get("patrol", {}).pop("next", None)
+        managed = saved.setdefault("standard_managed", {})
+        if models["L2"]["platform"] != platform:
+            managed.setdefault("L2", models["L2"])
+        elif not models["L2"]["enabled"]:
+            managed.setdefault("L2", None)
+        saved.setdefault("models", {}).update(L2=dict(route, enabled=True), L3=models["L3"])
+        saved["model_revision"] = uuid.uuid4().hex
+        runtime = saved.setdefault("runtime", {})
+        runtime["L2"] = result
+        for key in ("timeline", "dreaming"):
+            target = saved.setdefault("builtin", {}).setdefault(key, {})
+            if not target.get("enabled"):
+                managed[key] = None
+            target["enabled"] = True
+            runtime.pop(key, None)
+        _save_standard(path, original, state, group_path, saved)
+    Dreaming(hub).invalidate_error()
+    return run(hub, "status")
+
+
+def probe_model(hub, level, *, refresh=False, platform=None):
+    if not hub._writable:
+        raise HubError("FORBIDDEN", "当前服务为只读")
+    _, routes, policy, _ = _settings(hub)
+    if level not in ("L2", "L3") or type(refresh) is not bool:
+        invalid("未知模型级别")
+    configured = routes[level]
+    route = _probe_route(configured, platform)
     runner = _executor(hub, route)
     if refresh and route["platform"] == "codex" and runner is not None:
         from .history_sources import executable

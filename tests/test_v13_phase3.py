@@ -256,7 +256,7 @@ class ExternalUITests(TestCase):
               await $('copyExternalPrompt').onclick();
             })();
         """)
-        self.assertEqual([False, "仅限个人账号", ["global", "项目甲"], ["仅只读", "读取 + 提案"]], result["defaults"])
+        self.assertEqual([False, "仅限个人账号", ["通用习惯", "项目甲"], ["仅只读", "读取 + 提案"]], result["defaults"])
         self.assertTrue(result["draftKept"])
         self.assertEqual(["configure", "check", "prompt"], [body["action"] for _, body in result["requests"]])
         self.assertTrue(all(path == PLATFORM and body["confirm"] is True and body["agent_id"] == DOT
@@ -318,7 +318,7 @@ class ExternalUITests(TestCase):
         self.assertEqual([True, False, False], result["conflict"])
         self.assertEqual(["一键采纳", "一键忽略"], result["buttons"])
         self.assertIn("请先忽略", result["preview"])
-        for term in ("来自 Dot", "修订 · global", "<img src=inject>", "<script>literal</script>", "冲突", "L3 复核建议", "合成复核意见"):
+        for term in ("来自 Dot", "修订 · 通用习惯", "<img src=inject>", "<script>literal</script>", "冲突", "L3 复核建议", "合成复核意见"):
             self.assertIn(term, result["preview"])
         self.assertIn("来自 网页 ChatGPT", result["recent"])
         self.assertEqual([

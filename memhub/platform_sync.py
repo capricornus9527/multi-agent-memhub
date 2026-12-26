@@ -1,5 +1,6 @@
 """四端 MCP 清点与首次接入。写入仅面向已登记并明确授权的宿主。"""
 from contextlib import ExitStack
+import hmac
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from .platforms import PLATFORM_CAPABILITIES as HOSTS, _unique_object
 
 
 _ERRORS = (OSError, ValueError, RecursionError, HubError)
+_PREVIEW_KEY = os.urandom(32)
 _NAME = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 _SENSITIVE = re.compile(
     r"(?i)(?:api[-_]?key|password|passwd|secret|token|credential|authorization|bearer|"
@@ -136,6 +138,8 @@ class _Host:
                 return
             if documents:
                 self.raw, self.relative = documents[0]
+            elif host == "antigravity" and self.root.name.casefold() == ".gemini":
+                self.relative = "antigravity/mcp_config.json"
             self.path = self.root / self.relative
             text = (self.raw or b"").decode("utf-8-sig")
             if host == "dsh":
@@ -442,6 +446,123 @@ def undo_migration(hub, op_id):
 def _require(authorized):
     if authorized is not True:
         raise HubError("FORBIDDEN", "需要明确授权写入目标宿主")
+
+
+def _verify_connection(hub, config):
+    """仅用本机生成的可信入口进行只读握手，绝不执行宿主文件中的命令。"""
+    import subprocess
+    from threading import Timer
+    from .roundtable.win_job import WinJobObject
+
+    env = {k: os.environ[k] for k in (
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "HOME", "APPDATA",
+        "LOCALAPPDATA", "TEMP", "TMP", "MEMHUB_TEST_HOST") if k in os.environ}
+    if hub.runtime.isolated:
+        env["MEMHUB_TEST_ROOT"] = str(hub.root)
+    argv = [config["command"], *config["args"], "--readonly"]
+    try:
+        with WinJobObject() as job, job.spawn(
+                argv, cwd=Path(argv[0]).parent, env=env, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            def send(method, seq=None, **params):
+                frame = dict(jsonrpc="2.0", method=method, params=params)
+                if seq is not None:
+                    frame["id"] = seq
+                proc.stdin.write((compact(frame) + "\n").encode())
+                proc.stdin.flush()
+                if seq is not None:
+                    reply = json.loads(proc.stdout.readline(1024 * 1024))
+                    if reply.get("id") != seq or "error" in reply:
+                        raise ValueError
+                    return reply["result"]
+
+            timer = Timer(15, job.terminate)
+            timer.start()
+            try:
+                send("initialize", 1, protocolVersion="2025-11-25", capabilities={},
+                     clientInfo=dict(name="MemoBridge", version="1"))
+                send("notifications/initialized")
+                tools = send("tools/list", 2)["tools"]
+                if not any(tool["name"] == "memory_recall" for tool in tools):
+                    raise ValueError
+            finally:
+                try:
+                    proc.stdin.close()
+                    proc.wait()
+                finally:
+                    timer.cancel()
+                    timer.join()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise HubError("UNAVAILABLE", "忆桥服务没有正常响应，请检查本机安装后重试") from exc
+    return dict(status="verified", message="忆桥服务已响应，能读取记忆工具列表。请重启宿主以加载配置。")
+
+
+def _insert_json(target, additions):
+    """只向已严格解析的对象插入新键，保留其他字段的缩进、转义和数值精度。"""
+    text = target.raw.decode("utf-8-sig")
+    start = text.index("{") + 1
+    if "mcpServers" in target.doc:
+        # 逐个跳过顶层键值对，不能误命中字符串或嵌套对象里的同名字段。
+        decoder, whitespace = json.JSONDecoder(), re.compile(r"\s*")
+        for _ in target.doc:
+            key, end = decoder.raw_decode(text, whitespace.match(text, start).end())
+            value = whitespace.match(text, text.index(":", end) + 1).end()
+            if key == "mcpServers":
+                start = value + 1
+                break
+            _, end = decoder.raw_decode(text, value)
+            start = text.index(",", end) + 1
+        payload, occupied = additions, target.servers
+    else:
+        payload, occupied = {"mcpServers": additions}, target.doc
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = json.dumps(payload, ensure_ascii=False, indent=2).split("\n")
+    fragment = newline + newline.join(lines[1:-1])
+    result = text[:start] + fragment + ("," if occupied else newline) + text[start:]
+    if _json(result) != target.doc | {"mcpServers": target.servers | additions}:
+        invalid("无法安全合并服务")
+    return rules._encode(target.raw, result)
+
+
+def connect_platform(hub, host, action, *, revision=None, confirm=False):
+    """只添加缺失的忆桥服务。预览仅展示新增行，不回传已有服务或凭据。"""
+    from . import platforms
+
+    if platforms.validate_platform_id(host) not in HOSTS or host == "dsh":
+        invalid("此平台仅支持手动合并接入片段")
+    if action not in ("preview", "apply", "verify"):
+        invalid("未知接入操作")
+    if action == "apply":
+        _require(confirm)
+    item = (platforms._HOST_DEFAULTS | platforms._read(hub.root))[host]
+    name = item["server_name"]
+    snippet = platforms.render_snippet(item, fmt="mcp_json", root=hub.runtime)[1]
+    config = json.loads(snippet)["mcpServers"][name]
+    target = _Host(hub, host, prompts.get_prompt_roots(hub.runtime)["host_roots"])
+    if target.status != "unconfigured" or target.root != _binding(hub, host):
+        invalid("请先登记可用的配置文件夹，确认配置文件可以读取")
+    existing = {name, platforms.DEFAULT_SERVER_NAME, platforms.LEGACY_SERVER_NAME} & target.servers.keys()
+    if action == "verify":
+        entry = target.servers.get(name)
+        if existing != {name} or entry not in (config, target.format_entry(config, True)):
+            invalid("配置与当前接入片段不一致，请先核对服务与启用状态")
+        return _verify_connection(hub, config)
+    if existing:
+        raise HubError("CONFLICT", "已存在忆桥或同名服务，请核对原有配置，不会覆盖")
+    additions = {name: target.format_entry(config, True)}
+    try:
+        after = (_insert_json(target, additions) if host != "codex" and target.raw
+                 else _config_edit(target, additions))
+    except (ValueError, RecursionError):
+        invalid("此配置无法安全合并，请手动核对")
+    payload = compact([host, str(target.path), _digest(target.raw), _digest(after)]).encode()
+    stamp = hmac.digest(_PREVIEW_KEY, payload, "sha256").hex()
+    if action == "preview":
+        diff = "\n".join("+ " + part for part in _snippet(host, additions).splitlines())
+        return dict(status="preview", path=str(target.path), diff=diff, revision=stamp)
+    if revision != stamp:
+        raise HubError("CONFLICT", "配置或接入片段已变更，请重新预览")
+    return _commit(hub, target, [(target.relative, target.raw, after)])
 
 
 def _manual(target, patch):

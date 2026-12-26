@@ -95,7 +95,8 @@ _LOCAL_PARAMS = {
 _UI_THEMES = ("auto", "light", "dark")
 _V12_PARAMS = {
     "conversation_archive": {"action", "q", "scope", "platform", "date_from", "date_to",
-                             "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn"},
+                             "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn",
+                             "text_offset", "max_bytes", "revision"},
     "about_me": {"mid", "cid"},
     "steward": {"action", "platform", "source_identity", "task_id", "cid", "op_id"},
     "platform_migrate": {"source", "target"},
@@ -1131,9 +1132,13 @@ def _archive_view(hub, args):
     if action == "chapter":
         seq = _query_int(args, "chapter_seq")
         turn = _query_int(args, "around_turn")
+        page = {key: _query_int(args, key) for key in ("offset", "text_offset", "max_bytes") if key in args}
+        page["limit"] = _query_int(args, "limit", 50)
+        page["revision"] = args.pop("revision", None)
         if args.keys() != {"cid"}:
             invalid("请指定档案编号")
-        return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn, include_deleted=include)
+        return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn,
+                                            include_deleted=include, **page)
     limit = _limit(_query_int(args, "limit", 30))
     offset = _query_int(args, "offset", 0)
     if action == "recent" and args.keys() <= {"scope", "platform"} and not include and not offset:
@@ -1167,10 +1172,10 @@ def _archive_view(hub, args):
 
 
 def _archive_search_page(archive, query, where, values, lower, upper, limit, offset):
+    from . import archive_index
     from .archive import _COLUMNS, _public
-    from .search import _queries
 
-    terms, tri, _, _ = _queries(line(query, "query", 512))
+    query, terms, tri = archive_index.archive_queries(line(query, "query", 512))
     if lower:
         where += " AND h.ended_at>=?"
         values.append(lower)
@@ -1180,17 +1185,23 @@ def _archive_search_page(archive, query, where, values, lower, upper, limit, off
     if not archive.path.exists():
         return []
     scores, hits = defaultdict(float), {}
+    columns = "h.chid,c.scope,c.cwd,c.title_display"
     with archive._read() as db:
         for table, match in (("archive_fts_terms", terms), ("archive_fts_tri", tri)):
             if not match:
                 continue
-            rows = db.execute(f"""SELECT h.chid,c.scope,c.cwd,c.title_display FROM {table}
+            rows = db.execute(f"""SELECT {columns} FROM {table}
                 JOIN chapters h ON h.chid={table}.rowid JOIN conversations c ON c.cid=h.cid
                 WHERE {table} MATCH ? AND {where}
                 ORDER BY bm25({table}),h.started_at DESC,h.chid""", [match, *values])
             for rank, row in enumerate(rows, 1):
                 scores[row["chid"]] += 1 / (60 + rank)
                 hits[row["chid"]] = row
+        # Web 分页不截断候选池。-1 使 SQLite LIMIT 不设上限。
+        extra = columns + ",h.generated_by,h.keywords_json,h.summary"
+        for rank, row in enumerate(archive_index.extra_hits(db, extra, where, values, query, -1), 1):
+            scores.setdefault(row["chid"], 1 / (60 + rank))
+            hits.setdefault(row["chid"], row)
         ranked = sorted(scores, key=scores.get, reverse=True)
         counts = Counter()
 
@@ -1202,12 +1213,24 @@ def _archive_search_page(archive, query, where, values, lower, upper, limit, off
 
         # 项目间轮取，完整排序后再切页。后续页沿用同一排序，避免候选池扩大导致重复。
         ranked.sort(key=project_rank)
-        page = ranked[offset:offset + limit + 1]
-        return [dict(_public(row), score=scores[row["chid"]]) for row in db.execute(f"""
-            SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,h.start_seq,h.end_seq,h.started_at,h.ended_at
-            FROM json_each(?) AS page JOIN chapters h ON h.chid=page.value
-            JOIN conversations c ON c.cid=h.cid ORDER BY page.key
-        """, (json.dumps(page),))]
+        page = []
+        for chid in ranked:
+            row = db.execute(f"""SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,
+                h.start_seq,h.end_seq,h.started_at,h.ended_at,h.generated_by,h.keywords_json,h.summary
+                FROM chapters h JOIN conversations c ON c.cid=h.cid WHERE h.chid=?""", (chid,)).fetchone()
+            basis = archive_index.match_basis(db, row, query)
+            if not basis:
+                continue
+            if offset:
+                offset -= 1
+                continue
+            item = _public(row)
+            for field in ("generated_by", "keywords_json", "summary"):
+                del item[field]
+            page.append(dict(item, score=scores[chid], **basis))
+            if len(page) > limit:
+                break
+        return page
 
 
 def _project_rules(hub, args):
@@ -1247,12 +1270,43 @@ def _about_view(hub, args):
     return _timeline(hub, value)
 
 
+def _backup_schedule(hub):
+    # Cloud.config 同时开启未加密快照。加密备份单独记住用户选择，绝不隐式开启明文推送。
+    return data_path(hub.db.directory, "encrypted_schedule.json")
+
+
+def _scheduled_backup(hub):
+    from .archive_backup import _root
+    path = _backup_schedule(hub)
+    if not path.exists():
+        return
+    with file_lock(path.with_suffix(".lock"), timeout=0):
+        schedule = read_state(path) or {}
+        if not schedule.get("enabled"):
+            return
+        stamp = now()
+        if datetime.fromisoformat(stamp) - datetime.fromisoformat(schedule["checked"]) < timedelta(hours=1):
+            return
+        try:
+            root = _root(hub, schedule["directory"])
+            if not (root / "manifest.enc").is_file():
+                raise OSError("备份目录离线或清单缺失")
+            hub.backup_machine(str(root.parent))
+        except (OSError, HubError, ValueError, KeyError, sqlite3.Error):
+            schedule.update(failed=True)
+        else:
+            schedule.update(failed=False, last_success=stamp)
+        save_state(path, dict(schedule, checked=stamp))
+
+
 def _backup_status(hub, args):
     from . import archive_backup, retention
     pending = read_state(data_path(hub.db.directory, "pending_rebind.json"))
     configured = hub.local_state.read_readonly().get("cloud_dir")
-    directory = args.get("cloud_dir") or configured
+    schedule = read_state(_backup_schedule(hub)) or {}
+    directory = args.get("cloud_dir") or schedule.get("directory") or configured
     state = dict(configured=bool(directory), directory=directory, pending_rebind=pending,
+                 automatic=schedule, legacy_directory=configured,
                  key_configured=False, backed_up=False, clock=0, retention=None)
     if directory:
         root = archive_backup._root(hub, directory)
@@ -1410,6 +1464,11 @@ def _backup_write(hub, body):
     args = _confirmed(hub, body)
     action = body.get("action")
     cloud = Cloud(hub)
+    if action == "pause_auto" and not args:
+        path = _backup_schedule(hub)
+        with file_lock(path.with_suffix(".lock")):
+            save_state(path, dict(read_state(path) or {}, enabled=False))
+        return dict(status="paused")
     if action in ("retention_enable", "retention_disable") and not args:
         if action == "retention_enable" and not retention.run(cloud)["verified_recovery"]:
             raise HubError("RETENTION_BLOCKED", "请先通过当前云盘的沙箱恢复演练")
@@ -1430,7 +1489,7 @@ def _backup_write(hub, body):
                 pending["status"] = "complete"
             save_state(path, pending)
         return dict(status=pending["status"], scope=scope, pending_rebind=pending)
-    if action not in ("set_key", "backup", "verify", "restore"):
+    if action not in ("start_auto", "set_key", "backup", "verify", "restore"):
         invalid("未知换机备份操作")
     allowed = {"cloud_dir", "secret", "target_root"}
     if action in ("verify", "restore"):
@@ -1440,7 +1499,8 @@ def _backup_write(hub, body):
     expected_clock = args.get("expected_clock", 0)
     if type(expected_clock) is not int or expected_clock < 0:
         invalid("expected_clock 必须为非负整数")
-    directory = args.get("cloud_dir", hub.local_state.read_readonly().get("cloud_dir"))
+    default = (read_state(_backup_schedule(hub)) or {}).get("directory")
+    directory = args.get("cloud_dir", default or hub.local_state.read_readonly().get("cloud_dir"))
     if not directory:
         raise HubError("NOT_CONFIGURED", "请先选择备份目录")
     directory = line(directory, "cloud_dir", 4096)
@@ -1449,6 +1509,18 @@ def _backup_write(hub, body):
             not isinstance(secret, str) or not secret.strip() or len(secret.encode("utf-8")) > 1024):
         invalid("请输入换机口令或离线恢复码")
     try:
+        if action == "start_auto":
+            path = _backup_schedule(hub)
+            with file_lock(path.with_suffix(".lock")):
+                folder = cloud._directory(dict(cloud_dir=directory))
+                report = hub.backup_machine(str(folder), secret)
+                stamp = now()
+                try:
+                    save_state(path, dict(enabled=True, directory=str(folder), checked=stamp, last_success=stamp))
+                except (OSError, HubError):
+                    # 首次生成的离线恢复码只能返回一次。
+                    report["schedule_error"] = True
+                return report
         if action in ("backup", "set_key"):
             return hub.backup_machine(directory, secret)
         if action == "verify":
@@ -1463,6 +1535,8 @@ def _steward_view(hub, args):
     from . import model_catalog, patrols, rules_writer, steward
     from .dreaming import Dreaming
     action = args.pop("action", None)
+    if action == "recommend" and not args:
+        return steward.recommend(hub)
     if action == "models" and "platform" in args and args.keys() <= {"platform", "source_identity"}:
         return model_catalog.discover(hub, **args)
     if action == "patrol_logs" and args.keys() <= {"task_id"}:
@@ -1496,7 +1570,7 @@ def _steward_view(hub, args):
                                     for item in external_agent.list_proposals(hub)],
                 external_recent=external_agent.list_recent(hub)[:20])
     data["hosts"] = [{"id": k, "name": v["name"], "models": k in model_catalog.PLATFORMS}
-                     for k, v in platforms._read(hub.root).items()]
+                     for k, v in (platforms._HOST_DEFAULTS | platforms._read(hub.root)).items()]
     return data
 
 
@@ -1532,6 +1606,15 @@ def _write(server, route, key, body):
         return _archive_write(server.hub, body)
     if route in ("platform_matrix", "platform_migrate"):
         return _platform_write(server.hub, route, body)
+    if route == "platform_connect":
+        from .platform_sync import connect_platform
+        params = _confirmed(server.hub, body)
+        action = body.get("action")
+        if ((action in ("preview", "verify") and params.keys() == {"host"})
+                or (action == "apply" and params.keys() == {"host", "revision"})):
+            return connect_platform(server.hub, platforms.validate_platform_id(params["host"]), action,
+                                    revision=params.get("revision"), confirm=True)
+        invalid("请先预览，再确认接入配置")
     if route == "platform_roots":
         return _platform_roots(server.hub, body)
     if route == "platform_external":
@@ -1588,6 +1671,8 @@ def _write(server, route, key, body):
             hub.archive.conversation_chapter(params["cid"])
             titles = TitlePatrol(hub)
             return titles.set_locked(**params) if action == "title_lock" else titles.undo(**params)
+        if action == "enable_standard" and params.keys() == {"platform"}:
+            return steward.enable_standard(hub, platform=params["platform"], confirm=True)
         if action == "configure_groups" and params and params.keys() <= {"builtin", "models"}:
             return steward.configure_groups(hub, **params)
         if (action == "discover" and "platform" in params
@@ -2006,6 +2091,10 @@ class _Server(ThreadingHTTPServer):
         while not self.steward_stop.wait(self.steward_interval):
             with suppress(HubError), self.activity():
                 try:
+                    _scheduled_backup(self.hub)
+                except Exception as exc:
+                    _log_failure("加密自动备份", exc)
+                try:
                     self.hub.steward_tick(cancel_event=self.steward_stop)
                 except Exception as exc:
                     _log_failure("后台管家节拍", exc)
@@ -2132,6 +2221,7 @@ _ROUTES = {
     "/api/platforms/external": ("platform_external", "POST"),
     "/api/platforms/tunnel": ("platform_tunnel", "GET, POST"),
     "/api/settings/tray-startup": ("tray_startup", "GET, POST"),
+    "/api/platforms/connect": ("platform_connect", "POST"),
     "/api/platforms/roots": ("platform_roots", "POST"),
     "/api/platforms/probe": ("platform_probe", "POST"),
     "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
@@ -2439,7 +2529,7 @@ class _Handler(BaseHTTPRequestHandler):
             if re.search(r"%(?![a-fA-F0-9]{2})", query):
                 invalid("查询参数编码无效")
             pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict",
-                              max_num_fields=64 if route == "context_pack" else 8)
+                              max_num_fields={"context_pack": 64, "conversation_archive": 9}.get(route, 8))
             args = _unique(pairs, repeated="playbook" if route == "context_pack" else None)
         except ValueError:
             invalid("查询参数无效")

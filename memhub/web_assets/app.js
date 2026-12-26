@@ -279,9 +279,9 @@ function builtinPrompts() {
       desc: '用 5 分钟聊聊你的习惯，再决定是否开启静默维护，最后认识管理台。',
       template:
         '请分三步带我认识忆桥，每轮等我回答，允许跳过。\n' +
-        '① 先用两句话讲清本机记忆库怎样让不同 AI 接续工作。用约 5 分钟轻访谈，每轮只聊一两件事：身份与方向（profile.identity）、常用 AI 分工（profile.ai_stack）、1~3 个核心项目（profile.projects）、沟通口味（user_card，300 字内）与高权重共识（hard_redlines，pinned=true）。\n' +
+        '① 先用两句话讲清本机记忆库怎样让不同 AI 接续工作。用约 5 分钟轻访谈，每轮只聊一两件事：身份与方向（profile.identity）、常用 AI 分工（profile.ai_stack）、1~3 个核心项目（profile.projects）、沟通口味（user_card，300 字内）与始终遵守的置顶习惯（hard_redlines，pinned=true）。\n' +
         '若我已指定并允许读取资料，先列出有出处的画像、项目绑定和常用口令候选，逐项采纳或跳过，不扫描无关目录。' +
-        '首次建档和会话提炼只交草稿，标明来源、本人陈述或待核实、适用条件和去向。通用偏好归 global，项目细节留在各自项目。由我在「平台与 MCP → 高级诊断与规则运维 → 核对私有草稿」逐项纠正、确认或跳过。不要调用 memory_record 或 memory_supersede 代存。未接入说明原因，不声称已写入。凭据不入库。\n' +
+        '首次建档和会话提炼只交草稿，标明来源、本人陈述或待核实、适用条件和去向。通用偏好归入通用习惯，项目细节留在各自项目。由我在「平台与 MCP → 高级诊断与规则运维 → 核对私有草稿」逐项纠正、确认或跳过。不要调用 memory_record 或 memory_supersede 代存。未接入说明原因，不声称已写入。凭据不入库。\n' +
         '② 展示精简规则草案：“接手先按工作区查记忆；获准且有可靠新依据才按范围静默更新，纠正误解时保留事实；临时例外不升级，助手建议不当承诺。涉及不可逆风险先问。”询问我是否写入当前平台全局规则。只有得到明确同意后才可动手，保留已有设置，无权限就给手动步骤。拒绝或跳过也继续。\n' +
         '③ 用 1 分钟给我全景地图。刚下载时以下几块默认都是空的，今天不必全配。每块只讲第一步：\n' +
         '· 项目进展 → 管理项目 → 扫描与整理，先选一个本地项目父目录，也可手动添加。\n' +
@@ -847,7 +847,12 @@ function appendProjectDetail(container, project) {
   if (detail) container.appendChild(el('span', 'project-detail', detail));
 }
 
+function friendlyScope(scope) {
+  return scope === 'global' ? '通用习惯' : scope;
+}
+
 function scopeLabel(id) {
+  if (id === 'global') return friendlyScope(id);
   const item = state.overview.scopes.find(s => s.scope === id);
   return item ? projectLabel(item) : id;
 }
@@ -948,7 +953,7 @@ function populateScopeControls() {
     opts[0].value = '';
     const choices = selId === 'memScope' ? allScopes : scopes;
     choices.forEach(function (s) {
-      const name = s.scope === 'global' ? '全局习惯 (global)' : projectLabel(s);
+      const name = s.scope === 'global' ? '通用习惯' : projectLabel(s);
       const o = el('option', '', name + (s.archived_at ? ' · 已归档' : ' · ' + s.active_count));
       o.value = s.scope;
       opts.push(o);
@@ -961,7 +966,7 @@ function populateScopeControls() {
   const pb = $('optPlaybook');
   const prevPb = pb.value;
   const domains = scopes.filter(function (s) { return s.scope.startsWith('domain:'); });
-  const pbOpts = [el('option', '', domains.length ? '不附加领域方法' : '暂无 domain:* 领域方法')];
+  const pbOpts = [el('option', '', domains.length ? '不附加领域方法' : '暂无领域方法')];
   pbOpts[0].value = '';
   domains.forEach(function (s) {
     const o = el('option', '', s.display_name || s.scope);
@@ -974,7 +979,7 @@ function populateScopeControls() {
 
   // 新建弹窗的 datalist
   const dl = $('qaScopeOptions');
-  const dlOpts = ['global'].concat(names.filter(function (n) { return n !== 'global'; })).map(function (n) {
+  const dlOpts = names.filter(function (n) { return n !== 'global'; }).map(function (n) {
     const o = el('option');
     o.value = n;
     o.label = scopeLabel(n);
@@ -1105,7 +1110,9 @@ function packRequest() {
 
 function renderPackPreview() {
   const text = state.packData ? state.packData.markdown : '';
-  $('packPreview').textContent = text;
+  $('packFull').textContent = text;
+  $('packPreview').textContent = state.packData ? state.packData.preview ||
+    '暂无可分享的内容。可以先记一条习惯，或在上方填写本次任务。' : '';
   const hasRealContent = Boolean((state.packData && state.packData.items && state.packData.items.length) || state.attachedFiles.length || $('customTaskInput').value.trim());
   $('copyPackBtn').disabled = !state.packData || !hasRealContent;
   $('airdropSubmit').disabled = !state.packData || !$('airdropTargetDir').value.trim();
@@ -1170,7 +1177,7 @@ let copiedBrief = null;
 function selectBriefScope() {
   const purpose = $('briefPurpose').value;
   $('briefScopeLabel').hidden = purpose === 'personal';
-  const first = el('option', '', purpose === 'recent' ? '全局' : '请选择项目');
+  const first = el('option', '', purpose === 'recent' ? '通用习惯' : '请选择项目');
   first.value = purpose === 'recent' ? 'global' : '';
   const choices = activeProjectScopes().map(function (s) {
     const option = el('option', '', projectLabel(s));
@@ -1248,7 +1255,8 @@ $('briefConfirm').onclick = () => showWebBrief('confirm');
 
 /* ==================== 动态快捷口令墙 ==================== */
 function appendPromptDiff(card, p) {
-  if (!p.previousTemplate && !p.customized) return;
+  // 新用户直接使用当前内置版本，只有个人覆盖版需要历史对照。
+  if (!p.customized) return;
   const current = p.customized ? p.builtinTemplate : p.template;
   const personal = p.customized && p.template !== current;
   if (!personal && !p.previousTemplate) return;
@@ -1485,7 +1493,6 @@ async function loadMemories(offset = 0) {
   const more = $('memMore');
   more.disabled = true;
   if (!offset) more.hidden = true;
-  $('memRecent').setAttribute('aria-pressed', String($('memStatus').value === 'recent_activity'));
   const params = new URLSearchParams();
   if ($('memScope').value) params.set('scope', $('memScope').value);
   if ($('memKind').value) params.set('kind', $('memKind').value);
@@ -1555,7 +1562,7 @@ async function loadMemories(offset = 0) {
 }
 
 function memoryScopeLabel(scope) {
-  if (scope === 'global') return '全局';
+  if (scope === 'global') return '通用习惯';
   if (scope.startsWith('domain:')) return '领域 · ' + scope.slice(7);
   return '单项目 · ' + scopeLabel(scope);
 }
@@ -1572,7 +1579,7 @@ function renderMemoryList() {
     const meta = el('div', 'row wrap gap-xs');
     meta.appendChild(el('span', 'tag ' + (KIND_COLOR[m.kind] || ''), KIND_LABEL[m.kind] || m.kind));
     meta.appendChild(scopeTag(m));
-    if (m.pinned) meta.appendChild(el('span', 'tag amber', '📌 高权重共识'));
+    if (m.pinned) meta.appendChild(el('span', 'tag amber', '📌 始终遵守的置顶习惯'));
     if (m.visibility === 'private') meta.appendChild(el('span', 'tag red', '🔒 仅本机'));
     if (m.archived_at) meta.appendChild(el('span', 'tag', '已归档'));
     item.appendChild(meta);
@@ -1709,7 +1716,7 @@ function renderMemoryDetail() {
   badges.appendChild(el('span', 'tag ' + (KIND_COLOR[m.kind] || ''), KIND_LABEL[m.kind] || m.kind));
   badges.appendChild(scopeTag(m));
   if (m.kind === 'handoff') badges.appendChild(pathControl(m.scope));
-  if (m.pinned) badges.appendChild(el('span', 'tag amber', '📌 高权重共识'));
+  if (m.pinned) badges.appendChild(el('span', 'tag amber', '📌 始终遵守的置顶习惯'));
   badges.appendChild(el('span', 'tag ' + (m.visibility === 'private' ? 'red' : 'green'), m.visibility === 'private' ? '🔒 仅本机可见' : '🌐 可发给网页 AI'));
   if (m.archived_at) badges.appendChild(el('span', 'tag', '已归档'));
 
@@ -1725,10 +1732,10 @@ function renderMemoryDetail() {
     actions.appendChild(btn('调整适用范围', () => openMoveScopeModal(m)));
   }
   // 旧版「设为必守规矩」对应同一个 pinned 标志，仅调整显示名称，不改写历史记录。
-  actions.appendChild(btn(m.pinned ? '取消置顶' : '设为高权重共识', async function () {
+  actions.appendChild(btn(m.pinned ? '取消置顶' : '设为始终遵守的置顶习惯', async function () {
     try {
       await api('/api/memories/' + m.mid + '/pin', { pinned: !m.pinned });
-      showToast(m.pinned ? '已取消置顶' : '✓ 已设为高权重共识');
+      showToast(m.pinned ? '已取消置顶' : '✓ 已设为始终遵守的置顶习惯');
       await refreshAll();
     } catch (err) { showToast(err.message); }
   }, 'btn ghost sm', 'ic-pin'));
@@ -1760,9 +1767,9 @@ function renderMemoryDetail() {
 
   // 折叠的高级详情与版本历史（把 vuid、Markdown 等技术项收起来不吓唬新手）
   const adv = el('details', 'sub-box');
-  adv.appendChild(el('summary', 'hint', '高级信息与修改历史（Markdown / 版本对比 / vuid）'));
+  adv.appendChild(el('summary', 'hint', '技术详情与修改历史'));
   const advInner = el('div', 'stack-sm mt-sm');
-  const techInfo = el('div', 'mono hint', 'mid=' + m.mid + ' · rev=' + m.rev + ' · vuid=' + m.vuid + (m.slot ? (' · slot=' + m.slot) : ''));
+  const techInfo = el('div', 'mono hint', 'mid=' + m.mid + ' · rev=' + m.rev + ' · vuid=' + m.vuid + (m.slot ? (' · 固定标识=' + m.slot) : ''));
   advInner.appendChild(techInfo);
   const advBtns = el('div', 'row wrap gap-xs');
   if (!m.archived_at && m.scope !== 'global' && !m.scope.startsWith('domain:')) {
@@ -1809,7 +1816,8 @@ function openQuickAdd(preset) {
   const opts = preset || {};
   qaEditItem = opts.editItem || null;
   $('quickAddTitle').textContent = qaEditItem ? '修改记忆内容' : '随手记一条给 AI';
-  $('qaScope').value = opts.scope || state.cmdScope || 'global';
+  const scope = qaEditItem ? qaEditItem.scope : opts.scope || state.cmdScope;
+  $('qaScope').value = scope && scope !== 'global' ? scope : '';
   $('qaScope').disabled = Boolean(qaEditItem);
   $('qaKind').value = opts.kind || (qaEditItem ? qaEditItem.kind : 'fact');
   $('qaKind').disabled = Boolean(qaEditItem);
@@ -1857,7 +1865,7 @@ function updateQaSlotHint() {
   const needSlot = k === 'decision' || k === 'preference' || k === 'handoff';
   $('qaSlot').required = false;
   if (k === 'handoff') $('qaSlot').placeholder = '填写简短任务代号（留空将自动生成）';
-  else if (needSlot) $('qaSlot').placeholder = '留空即可，保存时自动生成槽位名';
+  else if (needSlot) $('qaSlot').placeholder = '留空即可，保存时自动生成固定标识';
   else $('qaSlot').placeholder = '选填（留空即可）';
 }
 
@@ -1928,7 +1936,7 @@ $('quickAddForm').onsubmit = async function (e) {
       await api('/api/memories/' + qaEditItem.mid + '/pin', { pinned: pinned });
     }
     $('quickAddDialog').close();
-    showToast(scope === 'global' && state.page === 'projects' ? '✓ 已保存到「个人记忆」（全局）' : '✓ 已保存到本机记忆库');
+    showToast(scope === 'global' && state.page === 'projects' ? '✓ 已保存到「个人记忆」（通用习惯）' : '✓ 已保存到本机记忆库');
     await refreshAll();
   } catch (err) {
     $('qaError').textContent = err.message;
@@ -1987,18 +1995,17 @@ function openMoveScopeModal(m) {
 
 function openPromoteModal(m) {
   openModal('升格为全局或跨项目经验', function (box) {
-    box.appendChild(el('p', 'hint', '原项目记忆会保留，同时复制一份到全局（global）或领域方法（domain:*），方便所有项目共享。'));
+    box.appendChild(el('p', 'hint', '原项目记忆会保留，同时复制一份到通用习惯或领域方法（domain:*），方便所有项目共享。'));
     const targetInput = el('input', 'input');
-    targetInput.value = 'global';
-    targetInput.placeholder = '填 global 或 domain:名称（如 domain:playbook）';
+    targetInput.placeholder = '留空为通用习惯，或填 domain:名称';
     const L = el('label', '', '升格目标'); L.appendChild(targetInput);
     box.appendChild(L);
     return async function () {
-      const targetScope = targetInput.value.trim();
+      const targetScope = targetInput.value.trim() || 'global';
       await api('/api/memories/' + m.mid + '/promote', {
         expected_vuid: m.vuid, expected_visibility: m.visibility, target_scope: targetScope
       });
-      showToast('✓ 已升格到 ' + targetScope);
+      showToast('✓ 已升格到 ' + friendlyScope(targetScope));
       await refreshAll();
     };
   });
@@ -2424,7 +2431,7 @@ async function loadPortfolio(doCopy) {
     const cards = items.map(function (it) {
       const c = el('div', 'row-card');
       const top = el('div', 'row wrap gap-xs');
-      top.appendChild(el('span', 'tag blue', it.scope));
+      top.appendChild(el('span', 'tag blue', friendlyScope(it.scope)));
       top.appendChild(el('span', 'tag', it.slot || it.kind));
       top.appendChild(el('strong', '', it.title));
       c.appendChild(top);
@@ -2976,15 +2983,15 @@ function openPrivateDraft() {
   openModal('核对私有草稿', box => {
     box.appendChild(el('p', 'hint', '仅保存本人确认的结论，勿粘贴原始会话或凭据。private 不进分享包，仍可进入私人快照、本机 MCP 和相连云端模型。取消即跳过。'));
     const inputs = {};
-    for (const [key, label] of [['source','来源与适用条件'], ['scope','去向（global 或项目）'], ['kind','类型'],
-        ['slot','槽位或交接任务名'], ['title','标题'], ['body','确认内容及验证范围']]) {
+    for (const [key, label] of [['source','来源与适用条件'], ['scope','去向（留空为通用习惯）'], ['kind','类型'],
+        ['slot','固定标识或交接任务名'], ['title','标题'], ['body','确认内容及验证范围']]) {
       const row = el('label', '', label);
       const input = inputs[key] = el(key === 'body' ? 'textarea' : key === 'kind' ? 'select' : 'input', 'input');
       if (key === 'kind') for (const kind of ['fact','preference','decision','handoff']) {
         const option = el('option', '', KIND_LABEL[kind] || kind); option.value = kind; input.appendChild(option);
       }
-      if (key === 'scope') input.value = state.cmdScope || 'global';
-      input.required = key !== 'slot';
+      if (key === 'scope') input.value = state.cmdScope || '';
+      input.required = key !== 'slot' && key !== 'scope';
       row.appendChild(input);
       box.appendChild(row);
     }
@@ -3001,6 +3008,7 @@ function openPrivateDraft() {
     return async () => {
       const draft = {};
       for (const key of Object.keys(inputs)) draft[key] = inputs[key].value.trim();
+      if (!draft.scope) draft.scope = 'global';
       const intent = JSON.stringify(draft);
       if (intent !== last) { request = crypto.randomUUID(); last = intent; }
       if (duplicate === intent) draft.force = true;
@@ -3069,7 +3077,7 @@ function renderHostHealth(box, data) {
 
 function renderSlimming(box, data) {
   const reasons = {duplicate:'重复条款', long:'超长段落', move_down:'建议下沉'};
-  const levels = {global:'全局', domain:'领域', project:'项目'};
+  const levels = {global:'通用习惯', domain:'领域', project:'项目'};
   box.appendChild(el('p', 'hint', data.truncated ? '仅显示前 100 条建议。' : '本次分析发现 ' + data.findings.length + ' 条建议。'));
   if (data.unavailable.length || data.withheld) box.appendChild(el('p', 'hint',
     '未纳入分析的宿主 ' + data.unavailable.length + ' 个，敏感条目 ' + data.withheld + ' 条。'));
@@ -3201,7 +3209,7 @@ const cliLabels = {unchecked:'待核验', available:'可执行', unavailable:'�
   failed:'核验失败', isolated:'隔离模式', unsupported:'暂无核验方式'};
 function cliSummary(cli) {
   const info = cli || {};
-  const base = 'CLI · ' + (cliLabels[info.status] || info.status || '未知');
+  const base = '本机命令行工具 · ' + (cliLabels[info.status] || info.status || '未知');
   return info.reason ? base + '（' + info.reason + '）' : base;
 }
 const connectionLabels = {configured:'忆桥已配置，待验证连接', old_path:'忆桥配置指向旧版本',
@@ -3227,6 +3235,7 @@ function showExternalPrompt(agent, data) {
 }
 
 function renderExternalAgent(agent, scopes) {
+  const web = agent.agent_id === 'web_chatgpt_memory';
   const enabled = v3Check(agent.enabled), account = el('input', 'input');
   account.type = 'text';
   account.value = agent.account_label;
@@ -3242,7 +3251,7 @@ function renderExternalAgent(agent, scopes) {
   scopeGroup.append(el('strong', '', '授权项目'));
   const boxes = scopes.map(scope => {
     const input = v3Check(agent.allowed_scopes.includes(scope));
-    scopeGroup.append(v3Label(scope, input));
+    scopeGroup.append(v3Label(friendlyScope(scope), input));
     return [scope, input];
   });
   const status = el('p', 'hint');
@@ -3252,7 +3261,8 @@ function renderExternalAgent(agent, scopes) {
   form.append(v3Label('启用', enabled), v3Label('账号归属', account),
     el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），标签填简称即可。'),
     scopeGroup, v3Label('权限', permission), status, buttons, v3Label('入库策略', approval));
-  const card = v3Card(agent.display_name, form);
+  const card = v3Card(agent.display_name);
+  if (!web) card.append(form);
   const view = {card, status, dirty:false, busy:false};
   let savedEnabled = agent.enabled;
   form.oninput = event => {
@@ -3265,7 +3275,7 @@ function renderExternalAgent(agent, scopes) {
   }
 
   enabled.onchange = async () => {
-    if ((enabled.checked && agent.agent_id !== 'web_chatgpt_memory') || enabled.checked === savedEnabled || view.busy) return;
+    if (enabled.checked || enabled.checked === savedEnabled || view.busy) return;
     view.busy = form.disabled = true;
     const affectsTunnel = agent.agent_id === 'web_chatgpt_memory';
     if (affectsTunnel) beginTunnelWrite();
@@ -3318,8 +3328,8 @@ function renderExternalAgent(agent, scopes) {
       }
     }, cls);
   }
-  buttons.append(control('保存配置', 'configure', 'btn primary sm'), control('刷新状态', 'check'),
-    control('查看/复制接入提示词', 'prompt'));
+  buttons.append(control(web ? '保存授权设置' : '保存配置', 'configure', 'btn primary sm'), control('刷新状态', 'check'));
+  if (!web) buttons.append(control('查看/复制接入提示词', 'prompt'));
   if (agent.agent_id === 'dot') {
     const path = el('p', 'hint external-local-path');
     path.setAttribute('role', 'status');
@@ -3333,9 +3343,30 @@ function renderExternalAgent(agent, scopes) {
     }));
     form.append(path);
   }
-  if (agent.agent_id === 'web_chatgpt_memory') {
-    tunnelPanel = tunnelPanel || buildTunnelPanel();
-    card.append(tunnelPanel.root);
+  if (web) {
+    card.className += ' tunnel-guide';
+    const personal = v3Check(false);
+    const first = v3Card('① 核对账号', v3Label('仅限个人 Plus 账号（严禁用于实验室/团队 Pro）', personal));
+    const second = el('fieldset', 'card stack-sm'), third = el('fieldset', 'card stack-sm');
+    tunnelPanel = buildTunnelPanel();
+    second.append(tunnelPanel.root);
+    const debug = el('details', 'sub-box');
+    debug.append(el('summary', '', '开发者调试与完整脚本'),
+      el('p', 'hint', '手动部署时才需要这些命令。不要把密钥粘贴到聊天中。'),
+      control('查看完整脚本与配置', 'prompt'));
+    const guide = '请一步一步帮我在个人 Plus 账号的网页 ChatGPT 中接入忆桥。先确认账号与个人隧道归属，' +
+      '如果是团队、共享或实验室账号，请立即停止。请指导我选择自己的隧道并添加连接，' +
+      '不要索取密钥。先只检查忆桥能否连接，告诉我授权范围，等我确认后再读取指定内容。无法连接时请说明原因。';
+    third.append(el('h3', '', '③ 授权并复制接入引导'),
+      el('p', 'hint', '勾选启用，选好可读范围并保存。把下方引导复制给个人网页 ChatGPT。'),
+      form, btn('一键复制白话接入引导', () => copyText(guide, '已复制，请发给个人网页 ChatGPT'), 'btn primary sm'), debug);
+    personal.onchange = () => { second.disabled = third.disabled = !personal.checked; };
+    personal.onchange();
+    card.append(first, second, third);
+    if (savedEnabled) first.append(btn('停用网页接入', () => {
+      enabled.checked = false;
+      return enabled.onchange();
+    }));
   }
   return view;
 }
@@ -3397,8 +3428,12 @@ async function refreshTunnel() {
 
 function buildTunnelPanel() {
   const root = el('fieldset', 'stack-sm tunnel-controls');
-  root.append(el('legend', '', '隧道托管'),
-    el('p', 'tunnel-account', '仅限个人 Plus 账号。请勿绑定实验室 Pro 或共享账号。'));
+  const link = el('a', '', '打开 OpenAI Platform Tunnels ↗');
+  link.href = 'https://platform.openai.com/settings/organization/tunnels';
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  root.append(el('legend', '', '② 连接个人隧道'), link,
+    el('p', 'hint', '仅限个人 Plus 使用。请在个人组织新建或选择隧道，复制 Tunnel ID。创建仅有 Tunnels Read + Use 权限的运行密钥。看不到入口时请先核对权限，切勿借用团队账号。'));
   const status = el('p', 'hint'), client = el('p', 'hint external-local-path'), credential = el('p', 'hint');
   const transfer = el('p', 'hint'), feedback = el('p', 'hint');
   for (const field of [status, transfer, feedback]) field.setAttribute('role', 'status');
@@ -3455,14 +3490,10 @@ function buildTunnelPanel() {
   }), importLegacy, clear, doctor);
   download.disabled = doctor.disabled = clear.disabled = importLegacy.disabled = true;
   importLegacy.hidden = true;
-  root.append(status,
-    el('p', 'tunnel-step-title', '第 1 步：准备官方隧道客户端'),
-    client, download, transfer, detected, manualPathBox,
-    el('p', 'tunnel-step-title', '第 2 步：加密保存隧道凭据'),
-    credential, v3Label('隧道 ID', id),
-    v3Label('Runtime API Key（Tunnels Read + Use）', secret), actions,
-    el('p', 'hint', '第 3 步：保存凭据后勾选上方「启用」，忆桥将在后台自动托起并保活隧道。'),
-    feedback);
+  root.append(status, download, client, transfer, detected, manualPathBox,
+    el('p', 'hint', '安装客户端后，在本机填写这两项，加密保存后点「自检连通」。密钥不要发给 AI。'),
+    credential, v3Label('隧道编号（Tunnel ID）', id),
+    v3Label('运行密钥（Runtime Key）', secret), actions, feedback);
   return {root, status, client, credential, download, doctor, clear, transfer, importLegacy, detected, confirmClient};
 }
 
@@ -3502,6 +3533,13 @@ function renderPlatformOverview() {
     return;
   }
   if (state.page !== 'platforms') return;
+  for (const id of ['matrixPanel', 'migrationPanel']) {
+    const panel = $(id);
+    if (!panel.dataset.initialized) {
+      panel.open = state.registeredPlatforms >= 2;
+      panel.dataset.initialized = 'true';
+    }
+  }
   const cards = $('platformCards'), matrix = $('mcpMatrix');
   const focused = document.activeElement;
   const editing = focused && focused.matches('input, select, textarea, [contenteditable]');
@@ -3587,12 +3625,58 @@ async function changePlatformRoot(platform, action, path) {
   }
 }
 
+function connectionControls(platform, view) {
+  const group = el('div', 'stack-sm'), row = el('div', 'row wrap gap-xs');
+  const feedback = el('p', 'hint', view.feedback || '');
+  feedback.setAttribute('role', 'status');
+  const request = (action, fields) => v3Post('/api/platforms/connect', action,
+    Object.assign({host:platform.id}, fields));
+  const report = text => { feedback.textContent = view.feedback = text; };
+  const verify = btn('一键连通验证', async () => {
+    verify.disabled = true;
+    report('正在检查配置并连接本机忆桥…');
+    try { report((await request('verify')).message); }
+    catch (err) { report(err.message); }
+    finally { verify.disabled = false; }
+  });
+  if (platform.health.status === 'missing' || platform.mcp === 'unconfigured') {
+    row.append(btn('预览接入差异', async () => {
+      try {
+        const preview = await request('preview');
+        openModal('接入 ' + platform.name, box => {
+          box.append(el('p', 'platform-path', preview.path),
+            el('p', 'hint', '只添加下列服务。写入前自动备份原配置，文件如有变化将停止写入。'),
+            el('pre', 'code-box', preview.diff));
+          $('modalSubmit').textContent = '确认并一键写入';
+          return async () => {
+            const result = await request('apply', {revision:preview.revision});
+            report(result.status === 'applied' ? '已写入，请点击「一键连通验证」。' :
+              '检测到并发修改，请核对配置并重新预览。');
+            await refreshPlatforms({afterWrite:true});
+          };
+        });
+      } catch (err) { report(err.message); }
+    }, 'btn primary sm'));
+  } else row.append(verify);
+  group.append(row, feedback);
+  return group;
+}
+
 function renderPlatformCard(platform) {
-  const card = v3Card(platform.name);
+  const name = platform.id === 'dsh' ? v3Hosts.dsh : platform.name;
+  const card = v3Card(name);
+  if (platform.recommended) {
+    card.className += ' platform-recommended';
+    card.append(el('strong', 'tag green', '已发现 · 推荐接入'));
+  }
   const actions = el('div', 'row wrap gap-xs');
   const {root, candidates} = platform;
   const view = platformViews.get(platform.id) || {format:platform.format, open:false};
   platformViews.set(platform.id, view);
+  if (view.root !== root || platform.health.status === 'missing') { view.root = root; view.feedback = ''; }
+  if (platform.safe_write && root && ['registered', 'unconfigured'].includes(platform.root_status)) {
+    card.append(connectionControls(platform, view));
+  }
   card.append(el('strong', '', rootLabels[platform.root_status]),
     el('div', 'platform-path mono', root || '尚未登记宿主目录'));
   if (!root) {
@@ -3607,7 +3691,8 @@ function renderPlatformCard(platform) {
       card.append(row);
     }
   }
-  actions.append(btn('选择目录', () => openModal(platform.name + ' 宿主目录', box => {
+  actions.append(btn('选择目录', () => openModal(name + ' 宿主目录', box => {
+    box.append(el('p', 'hint', '请选择保存配置文件的文件夹，例如 .codex。'));
     const initial = root || (candidates.length === 1 ? candidates[0].path : '');
     const input = modalDirectory(box, '宿主目录', initial, true, '选择宿主目录');
     $('modalSubmit').textContent = '保存目录';
@@ -3616,8 +3701,8 @@ function renderPlatformCard(platform) {
   if (root) actions.append(btn('解除登记', () => confirmAction('解除登记', root,
     () => changePlatformRoot(platform, 'remove')), 'btn ghost sm'));
   const capability = el('p', 'hint', cliSummary(platform.cli));
-  if (platform.builtin_host) actions.append(btn('核验 CLI 与配置', async () => {
-    capability.textContent = '正在核验 CLI 与 MCP 配置…';
+  if (platform.builtin_host) actions.append(btn('检查本机工具与配置', async () => {
+    capability.textContent = '正在检查本机工具与配置…';
     try {
       const result = await api('/api/platforms/probe', {platform_id:platform.id, refresh:true});
       capability.textContent = cliSummary(result.cli);
@@ -3625,6 +3710,9 @@ function renderPlatformCard(platform) {
     } catch (err) { capability.textContent = err.message; }
   }, 'btn ghost sm'));
   const connection = connectionLabels[platform.health.status];
+  if (platform.id === 'dsh' && platform.health.status !== 'configured') {
+    card.append(el('p', 'hint', '此平台需手动合并配置，请展开下方接入片段。'));
+  }
   card.append(el('p', 'hint', 'MCP · ' + (root ? matrixLabels[platform.mcp] : '待登记')
     + (connection ? ' · ' + connection : '')), capability, actions);
 
@@ -3632,7 +3720,7 @@ function renderPlatformCard(platform) {
   details.open = view.open;
   details.ontoggle = () => { view.open = details.open; };
   const format = el('select', 'select-sm');
-  const labels = {mcp_json:'MCP JSON', mcp_toml:'MCP TOML', cli:'命令行 CLI', yaml_patch:'DSH YAML 补丁'};
+  const labels = {mcp_json:'MCP JSON', mcp_toml:'MCP TOML', cli:'命令行 CLI', yaml_patch:'DeepSeek Harness (DSH) YAML 补丁'};
   const formats = platform.id === 'dsh' ? ['yaml_patch', 'cli'] : Object.keys(platform.previews);
   for (const key of formats) {
     const option = el('option', '', labels[key]);
@@ -3656,6 +3744,7 @@ function renderPlatformCard(platform) {
   if (platform.rules_writable) {
     const rules = el('details', 'sub-box');
     rules.append(el('summary', '', '协作规则模板'),
+      el('p', 'hint', '这段说明教 AI 在接手时先查记忆，并按你的授权整理新信息。可复制给 AI 核对，确认后再加入它的规则文件。'),
       btn('复制协作规则', () => copyText(platform.rules_template), 'btn ghost sm'),
       el('pre', 'code-box sm', platform.rules_template));
     details.append(rules);
@@ -3781,7 +3870,7 @@ async function browseSnapshots(selection = {}, offset = 0) {
     data.items.forEach(function (row, i) {
       const note = row.reclaimed ? '（已回收）' : row.has_open_conflicts ? '（冲突未决）' : '';
       const text = mid ? '第 ' + row.rev + ' 版 · ' + fmtDate(row.created_at, true) + ' · ' + row.title
-        : sid ? row.scope + ' · ' + row.title + ' · ' + row.mid.slice(0, 6)
+        : sid ? friendlyScope(row.scope) + ' · ' + row.title
         : fmtDate(row.created_at, true) + ' · ' + row.memory_count + ' 条 · ' + row.snapshot_id.slice(0, 8) + note;
       const option = el('option', '', text);
       option.value = String(i);
@@ -3844,7 +3933,7 @@ function renderCloudConflicts(items) {
   if (!items.length) { box.replaceChildren(); return; }
   const nodes = items.map(function (c) {
     const card = el('div', 'row-card');
-    card.appendChild(el('strong', '', '冲突 #' + c.id + ' · ' + c.remote.scope + ' · ' + c.current.title));
+    card.appendChild(el('strong', '', '冲突 #' + c.id + ' · ' + friendlyScope(c.remote.scope) + ' · ' + c.current.title));
     const cols = el('div', 'diff-cols');
     const L = el('div', 'sub-box');
     L.appendChild(el('strong', '', c.db_advanced ? '当前主链（已更新）' : '远端版本'));
@@ -3912,7 +4001,7 @@ async function loadMdConflicts() {
     if (pending.length) {
       pBox.replaceChildren(
         el('summary', '', '待发布到 Markdown 的队列（' + pending.length + ' 条）'),
-        el('div', 'stack-sm mt-sm', pending.map(function (p) { return p.scope + ' / ' + p.title; }).join('\n'))
+        el('div', 'stack-sm mt-sm', pending.map(function (p) { return friendlyScope(p.scope) + ' / ' + p.title; }).join('\n'))
       );
     }
     const box = $('mdConflicts');
@@ -3923,7 +4012,7 @@ async function loadMdConflicts() {
     }
     const cards = items.map(function (c) {
       const card = el('div', 'row-card');
-      card.appendChild(el('strong', '', 'Markdown 冲突 #' + c.id + ' · ' + c.memory.scope + ' · ' + c.current.title));
+      card.appendChild(el('strong', '', 'Markdown 冲突 #' + c.id + ' · ' + friendlyScope(c.memory.scope) + ' · ' + c.current.title));
       if (c.db_advanced) card.appendChild(el('div', 'alert warn', '提示：冲突登记后数据库版本已更新，请核对最新差异。'));
       if (c.diff) card.appendChild(el('pre', 'code-box sm', c.diff));
       const btns = el('div', 'row wrap gap-xs'), error = el('p', 'alert error');
@@ -4793,7 +4882,7 @@ document.querySelectorAll('[data-close]').forEach(function (b) {
 
 $('refreshAll').onclick = refreshAll;
 $('openQuickAdd').onclick = function () { openQuickAdd(); };
-$('profileAddBtn').onclick = $('memEmptyAction').onclick = function () {
+$('memEmptyAction').onclick = function () {
   openQuickAdd({ scope: $('memScope').value || 'global' });
 };
 $('memEmptyInitPrompt').onclick = () => copyBuiltin('init_interview');
@@ -4891,11 +4980,6 @@ $('copyCalibratePrompt').onclick = () => copyBuiltin('steward_calibrate');
 
 // 我的画像筛选
 $('memRetry').onclick = () => loadMemories();
-$('memRecent').onclick = function () {
-  const status = $('memStatus');
-  status.value = status.value === 'recent_activity' ? 'active' : 'recent_activity';
-  return loadMemories();
-};
 ['memScope', 'memKind', 'memActor', 'memStatus'].forEach(function (id) {
   $(id).onchange = () => loadMemories();
 });
@@ -5030,17 +5114,14 @@ $('addPlatformBtn').onclick = function () {
   });
 };
 
+bindPicker($('backupPick'), $('backupDirectory'), '选择云盘同步目录', loadBackupStatus);
+$('backupDirectory').onchange = loadBackupStatus;
 $('cloudConfigBtn').onclick = function () {
-  openModal('配置私有云盘同步目录', function (box) {
-    box.appendChild(el('p', 'hint', '请填写已挂载云盘中的专用子目录（例如 G:\\我的云端硬盘\\MemoBridge），活跃数据库仍留在本机。'));
-    const dirIn = modalDirectory(box, '云盘目录绝对路径',
-      (state.cloudState && state.cloudState.cloud_dir) || '', true, '选择私有云盘同步目录');
-    dirIn.placeholder = 'G:\\我的云端硬盘\\MemoBridge';
-    return async function () {
-      await api('/api/cloud/config', { cloud_dir: dirIn.value.trim() });
-      showToast('✓ 云盘目录已保存');
-      await Promise.all([loadCloud(), loadBackupStatus()]);
-    };
+  const directory = $('backupDirectory').value.trim();
+  if (!directory) return showToast('请先在上方选择云盘目录');
+  confirmAction('开启未加密的兼容快照', '云盘可能同步含私有记忆的明文快照。确认使用 ' + directory + ' ？', async () => {
+    await api('/api/cloud/config', {cloud_dir:directory});
+    await Promise.all([loadCloud(), loadBackupStatus()]);
   });
 };
 
@@ -5166,7 +5247,7 @@ function skillCard(box, item) {
   const hint = text => el('p', 'hint', text);
   const env = Object.keys(item.environment).map(k => k + ' ' + item.environment[k]).join('、');
   box.replaceChildren(el('summary', '', item.title + ' · ' + status),
-    hint(item.scope + ' · ' + item.task_family + ' · ' + env));
+    hint(friendlyScope(item.scope) + ' · ' + item.task_family + ' · ' + env));
   const sources = el('details');
   sources.appendChild(el('summary', '', '查看来源（' + item.sources.length + '）'));
   item.sources.forEach(s => {
@@ -5240,7 +5321,7 @@ function renderExternalProposal(item) {
   const payload = item.payload, target = item.target;
   const card = v3Card(item.title);
   const info = el('div', 'row wrap gap-xs');
-  info.append(externalSource(item), el('small', 'hint', externalOperationLabels[item.operation] + ' · ' + item.scope));
+  info.append(externalSource(item), el('small', 'hint', externalOperationLabels[item.operation] + ' · ' + friendlyScope(item.scope)));
   if (item.state === 'conflict') info.append(el('span', 'tag amber', '冲突'));
   card.append(info);
   const changes = [];
@@ -5248,7 +5329,7 @@ function renderExternalProposal(item) {
   if ('tags' in payload) changes.push('标签 ' + (payload.tags.join('、') || '清空'));
   if ('importance' in payload) changes.push('权重 ' + payload.importance);
   if ('evidence' in payload) changes.push('证据 ' + (payload.evidence.map(row => row.ref).join('、') || '清空'));
-  if (payload.slot) changes.push('槽位 ' + payload.slot);
+  if (payload.slot) changes.push('固定标识 ' + payload.slot);
   if (payload.reason) changes.push('理由 ' + payload.reason);
   if (changes.length) card.append(el('pre', '', changes.join('\n')));
   if (item.operation === 'revise' && 'body' in payload && target.current_body) {
@@ -5289,6 +5370,50 @@ function filterStewardProposals() {
 
 $('stewardProposalSource').onchange = filterStewardProposals;
 
+let stewardRecommendation = 0;
+
+async function showStewardStart(data, configured) {
+  const box = $('stewardQuick'), ticket = ++stewardRecommendation;
+  const route = data.models && data.models.L2;
+  const active = configured && data.policy.enabled && route && route.enabled && route.platform === data.host
+    && data.builtin.timeline.enabled && data.builtin.dreaming.enabled;
+  const current = active ? '自动记忆已开启' : configured ?
+    (data.policy.enabled ? '管家已开启 · 使用自定义设置' : '自动巡检已暂停') : '自动记忆尚未开启';
+  const status = el('strong', '', current + (configured ? ' · ' + (v3Hosts[data.host] || data.host) : ''));
+  box.replaceChildren(status);
+  if (active) {
+    const issue = [route, data.builtin.timeline, data.builtin.dreaming].find(x => x.runtime_state && x.runtime_state !== 'ok');
+    const progress = data.builtin.dreaming.progress || {};
+    const message = issue ? stewardDiagnostic(issue.reason) || '请在高级设置中核对运行状态' :
+      progress.paused ? '深度回顾已暂停，可在高级设置中继续。' :
+      '按计划整理时间线和回顾已授权的对话。上次巡检 ' + (data.last_run ? fmtDate(data.last_run, true) : '尚未运行');
+    box.append(el('p', 'hint', message));
+    if (data.standard) box.append(btn('停用自动记忆', () => stewardAction('disable', {host:data.host})));
+    return;
+  }
+  const note = el('p', 'hint', '正在查找已登录的本机 AI 工具…');
+  const start = btn('一键开启自动记忆（标准推荐）', null, 'btn primary');
+  start.disabled = true;
+  const actions = el('div', 'row wrap gap-xs');
+  actions.append(start);
+  box.append(note, actions);
+  try {
+    const choice = await api('/api/steward?action=recommend');
+    if (ticket !== stewardRecommendation) return;
+    if (choice.available) {
+      const host = $('stewardSettings').querySelector('select');
+      if (host && !configured && !$('stewardAdvanced').open && !host.dataset.chosen) host.value = choice.platform;
+      note.textContent = '使用 ' + (v3Hosts[choice.platform] || choice.name) +
+        ' 每天巡检，开启时间线和对话回顾，可能消耗该账号额度。沿用已有授权，首次只整理通用习惯。' + (choice.reason || '');
+      start.disabled = false;
+      start.onclick = () => stewardAction('enable_standard', {platform:choice.platform});
+      return;
+    }
+    note.textContent = choice.reason;
+  } catch (err) { note.textContent = err.message; }
+  actions.append(btn('重新探测', () => showStewardStart(data, configured)));
+}
+
 async function stewardAction(action, options, onError) {
   if (stewardBusy) return false;
   stewardBusy = $('stewardControls').disabled = true;
@@ -5307,7 +5432,10 @@ async function stewardAction(action, options, onError) {
     }
     const data = await api('/api/steward');
     renderStewardNotices(data);
-    if (data.builtin && data.models) renderStewardGroups(data);
+    if (data.builtin && data.models) {
+      renderStewardGroups(data);
+      showStewardStart(data, data.status !== 'disabled' && !!data.host);
+    }
     const policy = data.policy, configured = data.status !== 'disabled' && !!data.host;
     if (response && !external) patrolReason = response.reason || (response.logs || []).map(log => log.reason).filter(Boolean).join(' · ')
       || (response.status === 'unchanged' ? '没有变化。' : '');
@@ -5315,14 +5443,15 @@ async function stewardAction(action, options, onError) {
       '每次最多 20 条'].filter(Boolean).join(' · ');
     const box = $('stewardSettings'), form = el('div','row wrap gap-xs'), scopes = el('div','row wrap gap-xs');
     scopes.appendChild(el('strong', '', '整理项目'));
-    const hosts = data.hosts.map(h => [h.id, h.name]);
+    const hosts = data.hosts.map(h => [h.id, h.id === 'dsh' ? v3Hosts.dsh : h.name]);
     const host = v3Select(hosts, data.host, el('select','select-sm'));
     host.disabled = configured;
+    host.onchange = () => { host.dataset.chosen = 'true'; };
     state.stewardConfigured = Boolean(configured);
     const scopeBoxes = [];
     const names = new Set(['global'].concat(data.scopes || [], state.overview.scopes.filter(s => !s.archived_at).map(s => s.scope)));
     names.forEach(function (s) {
-      const input = el('input'), label = el('label', '', s);
+      const input = el('input'), label = el('label', '', friendlyScope(s));
       input.type = 'checkbox';
       input.checked = (data.scopes || []).includes(s);
       label.appendChild(input);
@@ -5374,13 +5503,13 @@ async function stewardAction(action, options, onError) {
         changes[key] = input.type === 'checkbox' ? input.checked : Number(input.value);
       });
       const picked = scopeBoxes.filter(p => p[1].checked).map(p => p[0]);
-      const finalScopes = picked.length ? picked : (!configured ? scopeBoxes.map(p => p[0]) : []);
+      const finalScopes = picked.length ? picked : (!configured ? ['global'] : []);
       return stewardAction('configure', {host:host.value, scopes:finalScopes, policy:changes});
     }, 'btn primary sm'));
     if (configured) buttons.append(stewardButton('立即巡检', () => stewardAction('patrol')),
       stewardButton('停用管家', () => stewardAction('disable', {host:data.host})));
     box.replaceChildren(v3Label('授权宿主', host), scopes,
-      el('small','hint','未单独勾选项目时首次启用将默认纳入全部活跃项目；到期检查在本地完成，不消耗额度。'), advPolicy, buttons, presets);
+      el('small','hint','首次启用时未勾选项目只整理通用习惯。到期检查在本地完成，不消耗额度。'), advPolicy, buttons, presets);
     scopes.setAttribute('role', 'group');
     scopes.setAttribute('aria-label', '整理项目');
     const recent = $('stewardRecent'), cards = $('stewardCards');
@@ -5417,7 +5546,7 @@ async function stewardAction(action, options, onError) {
     data.proposals.forEach(function (item) {
       const row = el('div','stack'), choice = item.choice;
       row.appendChild(el('strong','',stewardDiagnostic(item.title) + ' · ' + actions[choice.action] + (item.reviewed ? ' · 已复核' : '')));
-      row.appendChild(el('small','hint',item.scope + ' · 当前约束 ' + item.constraint_level + ' · ' + item.excerpt));
+      row.appendChild(el('small','hint',friendlyScope(item.scope) + ' · 当前约束 ' + item.constraint_level + ' · ' + item.excerpt));
       row.appendChild(el('pre','',choice.body || choice.constraint_level || choice.target || ''));
       const tools = el('div','row wrap gap-xs');
       tools.append(control('一键采纳','accept',item), control('一键忽略','ignore',item), control('用复核模型复核','refine',item));
@@ -5446,7 +5575,7 @@ async function stewardAction(action, options, onError) {
 }
 
 /* ==================== 项目进展与个人记忆 ==================== */
-const v3Hosts = {codex:'Codex', antigravity:'Antigravity', workbuddy:'WorkBuddy', dsh:'DSH'};
+const v3Hosts = {codex:'Codex', antigravity:'Antigravity', workbuddy:'WorkBuddy', dsh:'DeepSeek Harness (DSH)'};
 const v3Platforms = Object.entries(v3Hosts);
 const archivePlatforms = v3Platforms.concat([['chatgpt', 'ChatGPT']]);
 
@@ -5558,7 +5687,7 @@ async function renderProjectHome() {
       state.allActive.slice(0, 5).forEach(function (m) {
         const row = btn('', () => { state.personal = 'memories'; navigate('profile'); }, 'card stack-sm');
         row.append(el('strong', '', m.title),
-          el('small', 'hint', (m.scope === 'global' ? '全局' : m.scope) + ' · ' + (KIND_LABEL[m.kind] || m.kind) + ' · ' + fmtDate(m.created_at, true)));
+          el('small', 'hint', (m.scope === 'global' ? '通用习惯' : m.scope) + ' · ' + (KIND_LABEL[m.kind] || m.kind) + ' · ' + fmtDate(m.created_at, true)));
         box.append(row);
       });
     } else {
@@ -5683,44 +5812,110 @@ function loadAboutMe() {
     box.replaceChildren(el('small', 'hint', '更新于 ' + fmtDate(data.updated_at, true)), el('p', '', data.overview));
     for (const section of data.sections) {
       const card = v3Card(section.heading, el('p', '', section.paragraph));
-      const details = el('details', 'stack-sm'), out = el('div', 'stack-sm');
-      details.append(el('summary', '', '查看来源'), out);
-      details.ontoggle = async () => {
-        if (!details.open) return;
-        const sections = section.sources.map(ref => {
-          const target = el('div', 'stack-sm');
-          v3Load(target, async () => {
-            const source = await v3Query('/api/about-me', ref.cid ? {cid:ref.cid} : {mid:ref.mid});
-            if (ref.cid) renderChapters(target, source, false);
-            else target.replaceChildren(...source.items.slice(0, 1).map(item => v3Card(item.title, el('p', '', item.body))));
-          });
-          return target;
-        });
-        out.replaceChildren(...sections);
-      };
-      card.append(details);
+      const memory = section.sources.find(ref => ref.mid);
+      if (memory && state.overview.writable) {
+        const edit = async remove => {
+          try {
+            const source = await v3Query('/api/about-me', {mid:memory.mid});
+            const item = source.items[0];
+            if (!remove) return openQuickAdd({editItem:item});
+            confirmAction('删除这条记忆', '将「' + item.title + '」移到已归档，之后可在全部条目中恢复。', async () => {
+              await archiveMemory(item, true);
+              await refreshAll();
+            });
+          } catch (err) { showToast(err.message); }
+        };
+        const actions = el('div', 'row gap-xs');
+        actions.append(btn('编辑', () => edit(false)), btn('删除', () => edit(true), 'btn danger sm'));
+        card.append(actions);
+      }
+      const conversations = section.sources.filter(ref => ref.cid);
+      if (conversations.length) {
+        const details = el('details', 'stack-sm'), out = el('div', 'stack-sm');
+        details.append(el('summary', '', '查看来源对话'), out);
+        details.ontoggle = () => {
+          if (!details.open) return;
+          out.replaceChildren(...conversations.map(ref => {
+            const target = el('div', 'stack-sm');
+            v3Load(target, async () => renderChapters(target, await v3Query('/api/about-me', {cid:ref.cid}), false));
+            return target;
+          }));
+        };
+        card.append(details);
+      }
       box.append(card);
     }
   });
 }
 
-function renderChapters(box, data, includeDeleted) {
-  box.replaceChildren(el('strong', '', data.conversation.title));
-  for (const chapter of data.chapters) {
+function archiveContinuation(box, params, nextPage, append) {
+  if (!nextPage) return;
+  const footer = el('div', 'row wrap gap-xs'), error = el('span', 'hint');
+  const more = btn('继续加载更多', async () => {
+    if (more.disabled) return;
+    more.disabled = true;
+    error.textContent = '正在读取…';
+    try {
+      const page = await v3Query('/api/archive', Object.assign({}, params, nextPage));
+      footer.remove();
+      append(page);
+    } catch (err) {
+      error.textContent = err.message;
+      more.disabled = false;
+    }
+  });
+  footer.append(more, error);
+  box.append(footer);
+}
+
+function renderChapters(box, data, includeDeleted, hit = null) {
+  box.replaceChildren(el('strong', '', data.conversation.title || '未命名对话'));
+  const directory = el('div', 'stack-sm');
+  const params = {action:'chapter', cid:data.conversation.cid, include_deleted:includeDeleted,
+    revision:data.conversation.revision};
+  function addChapter(chapter, matched = false) {
     const details = el('details', 'sub-box'), text = el('div', 'stack-sm');
-    details.append(el('summary', '', chapter.heading || '章节 ' + chapter.seq), text);
+    const title = (matched ? '匹配章节 · ' : '') + (chapter.heading || '章节 ' + chapter.seq);
+    details.append(el('summary', '', title), text);
+    const selection = Object.assign({chapter_seq:chapter.seq}, params);
+    let lastText, lastSeq;
+    function appendTurns(page) {
+      for (const turn of page.turns) {
+        if (turn.text_offset && turn.seq === lastSeq) {
+          lastText.textContent += turn.text;
+        } else {
+          lastSeq = turn.seq;
+          lastText = el('pre', '', turn.text);
+          text.append(v3Card(turn.role === 'user' ? '用户' : turn.role === 'assistant' ? '助手' : '提纲', lastText));
+        }
+      }
+      archiveContinuation(text, selection, page.next_page, appendTurns);
+    }
+    let loading = false;
     details.ontoggle = () => {
-      if (!details.open) return;
+      if (!details.open || loading || lastText) return;
+      loading = true;
       return v3Load(text, async () => {
-        const result = await v3Query('/api/archive', {action:'chapter', cid:data.conversation.cid,
-          chapter_seq:chapter.seq, include_deleted:includeDeleted});
-        text.replaceChildren(...result.turns.map(turn => v3Card(turn.role === 'user' ? '用户' : '助手',
-          el('pre', '', turn.text))));
-      });
+        const result = await v3Query('/api/archive', selection);
+        text.replaceChildren();
+        appendTurns(result);
+      }).then(() => { loading = false; });
     };
-    box.append(details);
+    directory.append(details);
   }
-  if (!data.chapters.length) box.append(el('p', 'hint', '这场对话暂无可读原文'));
+  function appendChapters(page) {
+    for (const chapter of page.chapters) {
+      if (!hit || chapter.seq !== hit.chapter_seq) addChapter(chapter);
+    }
+    archiveContinuation(directory, params, page.next_page, appendChapters);
+  }
+  if (data.chapters.length) {
+    box.append(directory);
+    if (hit && hit.chapter_seq) addChapter({seq:hit.chapter_seq, heading:hit.heading}, true);
+    appendChapters(data);
+  } else {
+    box.append(el('p', 'hint', '这场对话暂无可读原文'));
+  }
 }
 
 function renderArchiveList(box, items, editable, includeDeleted = false, append = false) {
@@ -5734,9 +5929,12 @@ function renderArchiveList(box, items, editable, includeDeleted = false, append 
     const platform = v3Hosts[item.platform] || (item.platform === 'chatgpt' ? 'ChatGPT' : item.platform);
     const content = el('div', 'stack-sm');
     const summary = el('summary');
+    const source = {raw:'原文', title:'标题', outline:'提纲',
+      generated:item.match_field === 'keywords' ? '生成的关键词' : '生成的摘要'}[item.match_source];
     const setTitle = title => {
       item.title = title;
       summary.textContent = [title || '未命名对话', platform, fmtDate(item.updated_at, true),
+        source ? '匹配' + source + ' · 章节 ' + item.chapter_seq : '',
         item.status === 'hidden_deleted' ? '已删除' : ''].filter(Boolean).join(' · ');
     };
     setTitle(item.title);
@@ -5744,8 +5942,10 @@ function renderArchiveList(box, items, editable, includeDeleted = false, append 
     row.ontoggle = () => {
       if (!row.open) return;
       return v3Load(content, async () => {
-        const info = await v3Query('/api/archive', {action:'chapter', cid:item.cid, include_deleted:includeDeleted});
-        renderChapters(content, info, includeDeleted);
+        const params = {action:'chapter', cid:item.cid, include_deleted:includeDeleted};
+        if (item.chapter_seq) params.revision = item.revision;
+        const info = await v3Query('/api/archive', params);
+        renderChapters(content, info, includeDeleted, item);
         if (!editable) return;
         const controls = el('div', 'row wrap gap-xs');
         for (const [action, label, message] of [['exclude', '排除', '从默认档案和接力中隐藏这场对话。'],
@@ -5826,7 +6026,7 @@ async function loadArchive(offset = 0, filters) {
   more.disabled = true;
   if (!offset) {
     more.hidden = true;
-    const scopes = [['global', '全局'], ...allProjectScopes().map(item =>
+    const scopes = [['global', '通用习惯'], ...allProjectScopes().map(item =>
       [item.scope, projectLabel(item) + (item.archived_at ? '（已归档）' : '')])];
     for (const [id, options] of [['archivePlatform', archivePlatforms], ['archiveScope', scopes]]) {
       const selector = $(id);
@@ -5955,7 +6155,7 @@ function renderModels(data, destination) {
       refreshModels.disabled = isDsh;
       if (isDsh) {
         v3Select([['default', '跟随平台默认']], 'default', models);
-        note.textContent = 'DSH 无头模式使用平台默认模型。';
+        note.textContent = 'DeepSeek Harness (DSH) 后台模式使用平台默认模型。';
         return;
       }
       note.textContent = '正在发现模型…';
@@ -6101,7 +6301,14 @@ function renderStewardGroups(data) {
     }
     builtin.append(card);
   }
-  renderModels(data.models, $('modelCards'));
+  const advanced = $('stewardAdvanced');
+  function loadModels() {
+    if (!advanced.open) return;
+    advanced.ontoggle = null;
+    renderModels(data.models, $('modelCards'));
+  }
+  advanced.ontoggle = loadModels;
+  loadModels();
   tasks.replaceChildren();
   if (!data.custom_patrols.length) tasks.append(el('p', 'hint', '暂无自定义巡查'));
   for (const item of data.custom_patrols) {
@@ -6114,7 +6321,7 @@ function renderStewardGroups(data) {
     platform.onchange = () => {
       model.disabled = usesDsh();
       if (model.disabled) model.value = '';
-      model.placeholder = model.disabled ? '跟随 DSH 默认模型' : '';
+      model.placeholder = model.disabled ? '跟随 DeepSeek Harness (DSH) 默认模型' : '';
     };
     platform.onchange();
     const prompt = el('details', 'sub-box');
@@ -6303,9 +6510,23 @@ async function loadBackupStatus() {
     if (input && !directory && input.value.trim() === value) {
       input.value = form.dataset.defaultCloudDir = data.directory || '';
     }
+    const auto = data.automatic || {};
+    const technical = el('details', 'sub-box');
+    technical.append(el('summary', '', '技术详情'), el('p', 'hint', '当前已记录的遗忘序号 ' + data.clock));
     box.replaceChildren(el('p', '', !data.configured ? '请选择云盘目录' : data.backed_up
-      ? '已有加密备份' : '尚无加密备份'),
-      el('p', 'hint', '当前已记录的遗忘序号 ' + data.clock));
+      ? '已有加密备份' : '尚无加密备份'), technical);
+    if (auto.directory && !auto.enabled) box.append(el('p', 'hint', '加密自动备份已暂停，输入口令即可重新开启。'));
+    if (auto.enabled) {
+      box.append(el('p', 'hint', '自动备份已开启 · 上次成功 ' + fmtDate(auto.last_success, true) +
+        (auto.directory === data.directory ? '' : ' · 仍在使用 ' + auto.directory)),
+        btn('暂停加密自动备份', async () => {
+          try { await v3Post('/api/archive-backup', 'pause_auto'); await loadBackupStatus(); }
+          catch (err) { showToast(err.message); }
+        }));
+      if (auto.failed) box.append(el('p', 'alert warn', '上次自动备份失败，请核对目录和解锁状态。'));
+    }
+    if (data.legacy_directory) box.append(el('p', 'alert warn',
+      '已另行配置未加密的兼容快照，可能包含私有记忆。目录为 ' + data.legacy_directory));
     if (data.retention) {
       const retention = data.retention;
       const label = retention.enabled ? '关闭旧快照瘦身' : '开启旧快照瘦身';
@@ -6339,6 +6560,7 @@ $('backupForm').onsubmit = event => {
   const secret = form.elements.secret;
   const opts = {};
   if (form.elements.cloud_dir.value.trim()) opts.cloud_dir = form.elements.cloud_dir.value.trim();
+  if (!opts.cloud_dir && action === 'start_auto') return showToast('请先选择云盘目录');
   if (secret.value) opts.secret = secret.value;
   if (action === 'verify' || action === 'restore') {
     const floor = form.elements.expected_clock.value.trim();
@@ -6353,11 +6575,13 @@ $('backupForm').onsubmit = event => {
       return;
     }
   }
-  const names = {set_key:'设置密钥并备份', backup:'增量备份', verify:'沙箱恢复演练', restore:'恢复到空目录'};
+  const names = {start_auto:'开启加密自动备份', backup:'增量备份', verify:'沙箱恢复演练', restore:'恢复到空目录'};
   confirmAction(names[action], action === 'restore' ? '恢复位置 ' + opts.target_root : '开始' + names[action] + '。', async () => {
     const report = await v3Post('/api/archive-backup', action, opts);
+    if (action === 'start_auto' && opts.cloud_dir && !report.schedule_error) form.dataset.defaultCloudDir = opts.cloud_dir;
     if (report.ok !== false && secret.value === (opts.secret || '')) secret.value = '';
     box.replaceChildren(el('p', '', report.ok === false ? report.message : names[action] + '已完成'));
+    if (report.schedule_error) box.replaceChildren(el('p', 'alert warn', '加密备份已保存，自动备份未能开启。请保管好恢复码。'));
     if (report.recovery_code) box.append(el('strong', '', '请离线保管恢复码'), el('pre', '', report.recovery_code),
       btn('收起恢复码', () => box.replaceChildren(), 'btn ghost sm'));
     if (action === 'restore' && report.ok) box.append(el('p', '', '使用恢复目录启动管理台后，可在此处重绑项目。'));

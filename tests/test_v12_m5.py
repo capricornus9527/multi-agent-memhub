@@ -352,7 +352,8 @@ class V12WebTests(WebCase):
             self.assertRegex(controls[1], rf"\b{prop}:")
         self.assertRegex(css, r"(?s)\.stack > \.btn.*?\.card > \.btn\s*\{[^}]*align-self: flex-start")
         self.assertRegex(css, r"(?s)#archiveSearch > label.*?#backupForm > label\s*\{[^}]*gap:")
-        self.assertRegex(html, r'(?s)<div class="row wrap gap-xs">\s*<button id="copyCalibratePrompt"[^>]*>[^<]+</button>\s*<button id="profileAddBtn"')
+        self.assertRegex(html, r'(?s)<div class="row wrap gap-xs">\s*<button id="copyCalibratePrompt"[^>]*>[^<]+</button>')
+        self.assertNotIn('id="profileAddBtn"', html)
         self.assertNotIn('id="profileCards"', html)
 
     def test_archive_filters_source_authorization_and_tombstone(self):
