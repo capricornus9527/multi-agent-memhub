@@ -3,22 +3,23 @@ import re
 
 from ..models import HubError, invalid, line
 from .engine import RoundtableEngine
-from .protocol import build_context_snapshot
-from .store import RoundtableStore
+from .store import GATE_ADAPTERS, RoundtableStore
 
 _WEBP_KEYS = ("antigravity", "web_gemini", "codex", "web_chatgpt", "claude", "claude_saint",
               "deepseek", "qwen", "kimi", "grok", "glm", "doubao", "minimax", "hunyuan", "wenxin",
               "host_raiden", "host_cyrene", "host_stelle", "host_march7th")
+AVATAR_FILES = frozenset(f"rt_avatars/{style}_{key}.webp"
+                         for style in ("storybook", "sticker") for key in _WEBP_KEYS)
 STATIC_TYPES = {
     "roundtable.css": "text/css; charset=utf-8",
     "roundtable.js": "text/javascript; charset=utf-8",
     "rt_avatars.json": "application/json; charset=utf-8",
-    **{f"rt_avatars/{style}_{key}.webp": "image/webp"
-       for style in ("storybook", "sticker") for key in _WEBP_KEYS},
+    **dict.fromkeys(AVATAR_FILES, "image/webp"),
 }
 
 _CREATE = ("title", "topic", "seat_ids")
-_OPTIONS = ("scope", "effort", "max_rounds", "workspace_path", "enable_round_gate")
+_OPTIONS = ("scope", "effort", "max_rounds", "workspace_path", "enable_round_gate",
+            "coordinator", "gate_seat", "include_context", "expected_seat_modes", "expected_context")
 _PAGE = ("after_msg_id", "limit", "include_full", "max_chars")
 
 
@@ -40,11 +41,11 @@ def _fields(args, required=(), optional=()):
 def _query(args):
     result = {}
     for key, value in args.items():
-        if key in ("meeting_id", "for_seat_id"):
+        if key in ("meeting_id", "for_seat_id", "scope"):
             result[key] = line(value, key)
-        elif key == "include_full":
+        elif key in ("include_full", "independent"):
             if value not in ("0", "1", "true", "false"):
-                invalid("include_full 须为布尔值")
+                invalid(f"{key} 须为布尔值")
             result[key] = value in ("1", "true")
         elif not re.fullmatch(r"-?[0-9]{1,19}", value):
             invalid(f"{key} 需要整数")
@@ -67,7 +68,9 @@ def get(server, route, args):
     if route == "rt_appearance":
         return store.get_appearance()
     if route == "rt_seats":
-        return {"items": store.list_seats()}
+        return {"items": store.list_seats(), "gate_adapters": GATE_ADAPTERS}
+    if route == "rt_context":
+        return engine.preview_context(**_query(_fields(args, optional=("scope", "independent"))))
     if route == "rt_meetings":
         params = _query(_fields(args, optional=("limit",)))
         return {"items": store.list_meetings(**params)}
@@ -82,13 +85,9 @@ def get(server, route, args):
     invalid("未知圆桌查询")
 
 
-def _create(engine, body):
-    params = _fields(body, ("request_id", *_CREATE), (*_OPTIONS, "expected_seat_modes"))
-    if "enable_round_gate" not in params and "expected_seat_modes" not in params:
-        return engine.create_meeting(**params)
-    context, seq = build_context_snapshot(engine.hub, params.get("scope"))
-    result = engine.store.create_meeting(**params, context_snapshot=context, source_change_seq=seq)
-    return engine._notify_relay(result, select=True)
+def _create(engine, body, *, initiator="manual"):
+    options = (*_OPTIONS, "independent") if initiator == "manual" else _OPTIONS
+    return engine.create_meeting(initiator=initiator, **_fields(body, ("request_id", *_CREATE), options))
 
 
 def write(server, route, key, body):
@@ -111,7 +110,7 @@ def write(server, route, key, body):
         return _create(engine, body)
     if route == "rt_ingest":
         return engine.ingest_web_reply(key, **_fields(body, ("request_id", "raw_text"),
-                                                      ("forced_seat_id", "forced_task_id")))
+                                                      ("forced_seat_id", "forced_task_id", "forced_receipt")))
     if route == "rt_interject":
         return engine.host_interject(key, **_fields(body, ("request_id", "text")))
     action = line(body.get("action"), "action")
@@ -121,6 +120,10 @@ def write(server, route, key, body):
                        answer_gate=engine.store.answer_gate, skip_gate=engine.store.skip_gate,
                        ready_finalize=engine.mark_ready_to_finalize, archive=engine.archive)
     elif route == "rt_task_action":
+        if action == "prompt":
+            params = _fields({k: v for k, v in body.items() if k != "action"},
+                             ("expected_epoch", "expected_attempt", "expected_rev"))
+            return dict(prompt_text=engine.store.web_prompt(key, **params))
         actions = dict(copied=engine.mark_copied, retry=engine.retry_task, skip=engine.skip_task,
                        fallback_web=engine.store.fallback_web)
     else:
@@ -130,10 +133,9 @@ def write(server, route, key, body):
     params = {k: v for k, v in body.items() if k != "action"}
     optional = {"count"} if action == "add_rounds" else set()
     if action == "copied":
+        # 兼容已经成功的无修订旧回执。新请求在事务入口验证三项修订。
         optional.update(("expected_epoch", "expected_attempt", "expected_rev"))
-        if any(type(params[k]) is not int for k in optional & params.keys()):
-            invalid("复制回执需要整数")
-    if action in ("cancel", "skip", "retry", "ready_finalize", "add_rounds"):
+    if action in ("cancel", "skip", "retry", "ready_finalize", "add_rounds", "archive"):
         optional.add("expected_state_version")
     required = ["request_id"]
     if action in ("fallback_web", "answer_gate", "skip_gate"):
@@ -148,8 +150,8 @@ def write(server, route, key, body):
     return result
 
 
-def invoke_mcp(hub, name, *, action, readonly=False, **args):
-    store = RoundtableStore(hub.root)
+def invoke_mcp(hub, name, *, action, readonly=False, agent="mcp", **args):
+    store = RoundtableStore(hub.runtime)
     engine = RoundtableEngine(hub, store)
     if name == "roundtable_read":
         if action == "list":
@@ -165,14 +167,14 @@ def invoke_mcp(hub, name, *, action, readonly=False, **args):
         if wait_s:
             mid = args["meeting_id"]
             # 首次等待前复用详情的完整参数及参会校验，不能因预检而认领。
-            view = store.read_detail(**args, readonly=True)
+            view = store.read_detail(**args, readonly=readonly or "for_task_id" in args)
             if version is None:
                 version = view["meeting"]["state_version"]
             if readonly:
                 engine.wait_for_update(mid, after_state_version=version, wait_s=wait_s, heartbeat=False)
                 return store.read_detail(**args, readonly=True)
             while wait_s > 0:
-                store.touch_mcp_heartbeat(mid, for_task_id=args.get("for_task_id"))
+                store.touch_mcp_heartbeat(mid, for_task_id=args.get("for_task_id"), for_seat_id=args.get("for_seat_id"))
                 span = min(5, wait_s)
                 state = engine.wait_for_update(mid, after_state_version=version, wait_s=span)
                 if state["state_version"] != version:
@@ -182,14 +184,18 @@ def invoke_mcp(hub, name, *, action, readonly=False, **args):
     if readonly:
         raise HubError("UNKNOWN_TOOL", "未注册的工具")
     if action == "create":
-        return _create(engine, args)
+        # 只有启动连接给定的标识可用作发起方，不接受会议信息里的身份声明。
+        origin = agent if re.fullmatch("[a-z0-9][a-z0-9_-]{0,47}", agent) and agent not in ("manual", "user") else "mcp"
+        return _create(engine, args, initiator=origin)
     if action == "post":
-        return engine.submit_mcp_reply(**_fields(args, ("request_id", "task_id", "generation_epoch", "raw_text")))
+        return engine.submit_mcp_reply(**_fields(args, ("request_id", "task_id", "generation_epoch", "raw_text"),
+                                                 ("attempt_no", "prompt_rev")))
     if action == "ready_finalize":
         return engine.mark_ready_to_finalize(**_fields(args, ("request_id", "meeting_id"), ("expected_state_version",)))
     if action == "save_finalize_plan":
-        return engine.save_finalize_plan(**_fields(args, ("request_id", "meeting_id", "finalize_plan_json")))
+        return engine.save_finalize_plan(**_fields(args, ("request_id", "meeting_id", "finalize_plan_json"),
+                                                   ("expected_state_version", "finalize_token", "takeover")))
     if action == "finalize":
         return engine.finalize(**_fields(args, ("request_id", "meeting_id", "final_summary", "linked_memory_ids"),
-                                         ("export_path",)))
+                                         ("export_path", "expected_state_version", "finalize_token")))
     invalid("未知圆桌动作")

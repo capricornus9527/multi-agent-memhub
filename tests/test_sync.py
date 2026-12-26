@@ -9,11 +9,11 @@ from unittest.mock import patch
 from memhub import models
 from memhub.models import HubError
 from memhub.service import Service
-from tests.common import HubCase, PYTHON, FLAGS, environment
+from tests.common import HubCase, PYTHON, FLAGS, environment, worker_root
 
 
 def _sync_worker():
-    hub = Service(sys.argv[1], initialize=False)
+    hub = Service(worker_root(sys.argv[1]), initialize=False)
     print("ready")
     input()
     print(json.dumps(hub.sync()))

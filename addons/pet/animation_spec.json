@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "animations": {
+    "idle": {"type": "static", "frames": ["idle"]},
+    "writing": {"type": "loop", "frames": ["writing", "writing-2"], "fps": 3.6},
+    "sprint_sweat": {"type": "loop", "frames": ["sprint_sweat", "sprint_sweat-2"], "fps": 10.4},
+    "hectic": {"type": "loop", "frames": ["hectic", "hectic-2"], "fps": 7.6},
+    "relief": {"type": "loop", "frames": ["relief", "relief-2"], "fps": 2.2},
+    "walk": {"type": "loop", "numbered_prefix": "walk-", "fps": 6.5}
+  },
+  "legacy_pair_fps": 4.0,
+  "action_map": {
+    "idle": "idle", "default": "idle", "offline": "idle", "move": "walk",
+    "raised": "surprised", "supervise": "delegating", "working": "thinking",
+    "waiting_input": "asking", "done": "proud", "error": "oops", "touch_head": "pat",
+    "coaxed-2": "forgiven"
+  },
+  "fallbacks": {
+    "default": ["idle", "idle-2", "avatar"],
+    "walk": ["running"], "working": ["working", "swamped", "writing", "thinking", "running"],
+    "swamped": ["writing", "working", "thinking"], "sprint_sweat": ["running", "writing"],
+    "hectic": ["running", "swamped", "thinking"], "relief": ["sleeping", "tired"],
+    "overload_dizzy": ["tired", "thinking", "running"], "overload_tired": ["dizzy", "thinking", "running"],
+    "done": ["happy", "stretch"], "tired": ["stretch", "yawn"], "happy": ["stretch", "proud"],
+    "sulk": ["annoyed", "puffed", "surprised"], "redhot": ["annoyed", "surprised"],
+    "puffed": ["annoyed", "surprised"], "annoyed": ["puffed", "surprised"],
+    "dizzy": ["puffed", "surprised"], "surprised": ["oops"], "oops": ["surprised"],
+    "forgiven": ["coaxed-2", "happy", "pat"], "coaxed": ["pat"], "pat": ["happy"]
+  },
+  "reserved_assets": ["mini", "qa_*"],
+  "tiers": {
+    "L1": {
+      "required": ["idle", "thinking", "asking", "proud", "oops", "pat", "surprised", "running"],
+      "recommended": ["idle-blink", "writing"]
+    },
+    "L2": {
+      "base": ["annoyed", "asking", "coaxed", "delegating", "dizzy", "edge_left", "edge_left_peek",
+        "edge_right", "edge_right_peek", "forgiven", "happy", "idle-blink", "idle", "oops", "pat",
+        "proud", "puffed", "reading", "redhot", "running", "searching", "sleeping", "sulk", "surprised",
+        "thinking", "tired", "walk-1", "walk-2", "walk-3", "walk-4", "writing"],
+      "additional": ["writing-2", "sprint_sweat", "sprint_sweat-2", "hectic", "hectic-2", "relief", "relief-2"]
+    },
+    "L3": ["+tools", "+mini", "+greetings", "+rest", "+idle_variants", "+custom_loops", "+custom_actions", "+vpet3"]
+  },
+  "capabilities": {
+    "+tools": ["delegating", "searching", "writing", "reading", "running", "drawing"],
+    "+mini": {"asset": "mini.webp", "width": 2720, "height": 148},
+    "+greetings": ["greet_dawn", "greet_morning", "greet_noon", "greet_afternoon", "greet_evening", "greet_night"],
+    "+rest": ["sleeping", "tired"], "+idle_variants": ["idle-2", "idle-3", "stretch", "yawn", "hum", "drink"],
+    "+custom_loops": ["loop"], "+custom_actions": ["static", "loop", "oneshot"], "+vpet3": {"platform": "web"}
+  },
+  "tool_rules": [
+    {"pattern": "invoke_subagent|codex_|run_workflow|spawn|delegat|agent_task|派单", "pose": "delegating"},
+    {"pattern": "image|draw|绘图", "pose": "drawing"},
+    {"pattern": "search|grep|browse|web|read_url_content|搜索", "pose": "searching"},
+    {"pattern": "patch|edit|write|replace_file_content|写入", "pose": "writing"},
+    {"pattern": "read|list|view|find_by_name|读取", "pose": "reading"},
+    {"pattern": "exec|command|shell|terminal|bash|运行", "pose": "running"}
+  ],
+  "workload": {
+    "relief_duration_ms": 5500,
+    "overload_interval_ms": 3500,
+    "line_cooldown_ms": 45000,
+    "relief_min_peak_tasks": 2,
+    "max_level": 4,
+    "level_poses": {"2": "sprint_sweat", "3": "hectic"},
+    "overload_poses": ["dizzy", "tired"],
+    "relief_pose": "relief"
+  }
+}

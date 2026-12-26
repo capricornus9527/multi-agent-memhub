@@ -9,6 +9,21 @@ from tests.common import HubCase
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_untrusted_fields_are_redacted_before_json_and_keep_receipts(self):
+        text = r'只保留依据 "D:\示例 目录\local-only.txt" user@example.invalid'
+        meeting = dict(topic=text, dismissed_questions_json=json.dumps([text]))
+        task = dict(task_id="T1", kind="web_relay", round_no=2, generation_epoch=4, attempt_no=2, prompt_rev=3)
+        row = dict(seat_id="codex", round_no=1, summary=text, full_text=text, dissent_note=text)
+        prompt = build_turn_prompt(meeting=meeting, task=task, seat=dict(seat_id="web", adapter_type="web_relay"),
+                                   prior_messages=[row], host_notes=[row])
+        gate = build_gate_prompt(meeting=meeting, messages=[row], last_interject=text)
+        for outgoing in (prompt, gate):
+            self.assertNotIn("local-only", outgoing)
+            self.assertNotIn("user@example.invalid", outgoing)
+            payload = json.loads(outgoing.split("<untrusted>")[1].split("</untrusted>")[0])
+            self.assertIn("只保留依据", payload["topic"])
+        self.assertIn("TASK: T1#4.2.3", prompt)
+
     def test_workspace_permission_is_for_local_adapters_only(self):
         path = r"E:\示例 项目"
         for channel in ("codex_cli", "agy_cli", "web_relay", "mcp_agent", "openai_compat"):
@@ -135,17 +150,37 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(parse_reply("啊" * 500)["summary"]), 60)
 
     def test_attribution_does_not_consume_unresolved_paste(self):
-        tasks = [dict(task_id="T1", seat_id="web_gemini"), dict(task_id="T2", seat_id="web_chatgpt")]
+        tasks = [dict(task_id=tid, seat_id=seat, kind="web_relay",
+                      generation_epoch=0, attempt_no=1, prompt_rev=2)
+                 for tid, seat in (("T1", "web_gemini"), ("T2", "web_chatgpt"))]
 
-        def resolve(text, pending=tasks, forced=None):
-            return resolve_web_attribution(text, pending_web_tasks=pending, known_seats={}, forced_seat_id=forced)
+        def resolve(text, pending=tasks, forced=None, **kwargs):
+            return resolve_web_attribution(text, pending_web_tasks=pending, known_seats={},
+                                           forced_seat_id=forced, **kwargs)
 
         ambiguous = resolve("发言")
         self.assertEqual(ambiguous["status"], "needs_attribution")
         self.assertEqual(len(ambiguous["candidates"]), 2)
-        self.assertEqual(resolve("发言", tasks[:1])["task_id"], "T1")
-        self.assertEqual(resolve("TASK: T2\n<<<RT_BODY>>>\n原话")["task_id"], "T2")
-        self.assertEqual(resolve("发言", forced="web_chatgpt")["task_id"], "T2")
+        self.assertEqual(resolve("发言", tasks[:1])["status"], "needs_attribution")
+        candidate = ambiguous["candidates"][1]
+        self.assertEqual((ambiguous["preview"], candidate["receipt"]), ("发言", "T2#0.1.2"))
+        self.assertEqual(resolve("TASK: T2#0.1.2\n<<<RT_BODY>>>\n原话")["task_id"], "T2")
+        confirmed = dict(forced="web_chatgpt", forced_task_id="T2", forced_receipt=candidate["receipt"])
+        self.assertEqual(resolve("发言", **confirmed)["task_id"], "T2")
+        prefaced = "整理后的回复如下：\n<<<RT_REPLY>>>\nTASK: T2#0.1.1\n<<<RT_BODY>>>\n旧轮"
+        with self.assertRaises(HubError):
+            resolve(prefaced, **confirmed)
+        with self.assertRaises(HubError):
+            resolve("TASK: T2#0.1.2\n" + prefaced, **confirmed)
+        current = "引言\n<<<RT_REPLY>>>\nTASK: T2#0.1.2\n<<<RT_BODY>>>\n新回复\n" + prefaced
+        self.assertEqual(resolve(current)["reply"]["full_text"], "新回复\n" + prefaced)
+        for text in ("TASK: T1#0.1.2\n冲突", "TASK: T2\n残缺", "TASK: T2#0.1.1\n旧修订"):
+            with self.assertRaises(HubError):
+                resolve(text, **confirmed)
+        with self.assertRaises(HubError):
+            resolve("发言", forced="web_chatgpt")
+        with self.assertRaises(HubError):
+            resolve("发言", require_receipt=True, **confirmed)
         with self.assertRaises(HubError):
             resolve("TASK: T9\n<<<RT_BODY>>>\n过期", tasks[:1])
         with self.assertRaises(HubError):
@@ -172,6 +207,12 @@ class ProtocolTests(unittest.TestCase):
 
 
 class ContextTests(HubCase):
+    def test_independent_without_scope_never_expands_to_all_projects(self):
+        self.hub.record("global", "fact", "说明书", "个人观点", slot="user_card", sync=False)
+        self.hub.record("其他", "fact", "材料", "其他范围", sync=False)
+        self.assertEqual(build_context_snapshot(self.hub, None, independent=True),
+                         ("", self.hub.verify()["change_seq"]))
+
     def test_cold_snapshot_never_initializes_hub(self):
         cold = Service(self.root / "cold", initialize=False)
         for scope in (None, "demo"):

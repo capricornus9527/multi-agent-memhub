@@ -1,5 +1,5 @@
 """独立 WAL、写入幂等与圆桌状态迁移。锁内只处理本库和纯内存计算。"""
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from functools import partial, wraps
 import hashlib
 import json
@@ -11,14 +11,15 @@ import sqlite3
 from time import time
 import uuid
 
-from ..config import WAL_LIMIT, project_path
-from ..db import Database, _setup, file_lock
+from ..config import WAL_LIMIT, checked_path, data_path, runtime
+from ..db import Database, _setup, check_database, file_lock
 from ..models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, flag, invalid,
                       is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
+from ..receipts import confirmed_mid, lookup, request_digest, reservation as reserved_request
 from ..service import Service
 from .adapters import validate_adapter_config, validate_workspace_path
-from .protocol import (WORK_WARNING, build_gate_prompt, build_turn_prompt, parse_reply, reject_prompt,
-                       resolve_web_attribution)
+from .protocol import (WORK_WARNING, context_sources, build_gate_prompt, build_turn_prompt, parse_reply, reject_prompt,
+                       delivery_prompt, local_workspace, redact_discussion, resolve_web_attribution)
 
 ROUNDTABLE_SCHEMA_VERSION = 6
 
@@ -106,6 +107,7 @@ _SEATS = (
 )
 _KINDS = {"codex_cli": "auto_turn", "agy_cli": "auto_turn", "openai_compat": "auto_turn",
           "mcp_agent": "mcp_turn", "web_relay": "web_relay"}
+GATE_ADAPTERS = ("codex_cli", "agy_cli")
 _PENDING = """SELECT t.* FROM rt_task t JOIN rt_meeting m USING(meeting_id)
     WHERE t.status='pending' AND (
         (t.kind IN ('auto_turn','round_gate') AND m.status='active') OR
@@ -115,8 +117,8 @@ _PENDING = """SELECT t.* FROM rt_task t JOIN rt_meeting m USING(meeting_id)
 
 
 class EngineLease:
-    def __init__(self, lock_path: Path):
-        self.path = project_path(lock_path)
+    def __init__(self, root):
+        self.path = data_path(runtime(root).user_root, "data", "roundtable_engine.lock")
         self._lock = None
 
     @property
@@ -126,6 +128,7 @@ class EngineLease:
     def try_acquire(self):
         if self.is_leader:
             return True
+        checked_path(self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Windows 字节锁会拒绝其他句柄读取被锁字节。预置一字节供只读在线探测。
         try:
@@ -147,7 +150,7 @@ class EngineLease:
         if self.is_leader:
             return True
         try:
-            with self.path.open("rb", buffering=0) as f:
+            with checked_path(self.path).open("rb", buffering=0) as f:
                 f.read(1)
         except FileNotFoundError:
             return False
@@ -159,6 +162,16 @@ class EngineLease:
         if self._lock:
             lock, self._lock = self._lock, None
             lock.__exit__(None, None, None)
+
+
+def _receipt(result):
+    # 旧回执可能带提示正文或历史提问。回执仅证明动作已完成，不能重新授予材料。
+    result.pop("prompt_text", None)
+    if "gate_questions_json" in result:
+        result["gate_questions_json"] = None
+    if "dismissed_questions_json" in result:
+        result["dismissed_questions_json"] = "[]"
+    return result
 
 
 def _mutation(method=None, *, prepare=None):
@@ -181,7 +194,7 @@ def _mutation(method=None, *, prepare=None):
             if row:
                 if row["op"] != method.__name__ or row["args_hash"] != digest:
                     raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他操作或参数")
-                return json.loads(row["response_json"])
+                return _receipt(json.loads(row["response_json"]))
 
         if prepare and not self.path.is_file():
             raise HubError("NOT_FOUND", "会议不存在")
@@ -192,16 +205,22 @@ def _mutation(method=None, *, prepare=None):
                     return cached
         if "workspace_path" in kwargs:
             # 逐级检查真实目录可能涉及慢盘，不能占用圆桌写锁。
-            kwargs["workspace_path"] = validate_workspace_path(kwargs["workspace_path"], self.directory)
+            kwargs["workspace_path"] = validate_workspace_path(kwargs["workspace_path"], self.runtime)
         if prepare:
             kwargs["snapshot"] = prepare(self, *args, **kwargs)
-        with self._write() as db:
+        if method.__name__ in ("save_finalize_plan", "archive_meeting"):
+            kwargs["commit"] = (rid, digest)
+        guard = (file_lock(self.directory / "finalize.lock")
+                 if method.__name__ in ("save_finalize_plan", "finalize_meeting", "archive_meeting") else nullcontext())
+        with guard, self._write() as db:
             if (cached := replay(db)) is not None:
                 return cached
-            result = method(self, db, *args, **kwargs)
+            result = _receipt(method(self, db, *args, **kwargs))
             if result.get("status") != "needs_attribution":
+                # 令牌只返回给本次成功认领的主聊；回执重放不得再次授予执行权。
+                receipt = {k: v for k, v in result.items() if k != "finalize_token"}
                 db.execute("INSERT INTO rt_idempotency VALUES(?,?,?,?,?)",
-                           (rid, method.__name__, digest, compact(result), now()))
+                           (rid, method.__name__, digest, compact(receipt), now()))
             return result
     return write
 
@@ -223,6 +242,17 @@ def _integer(value, key, lo=0, hi=2**63 - 1):
     return value
 
 
+def context_revision(scope, text):
+    return hashlib.sha256(compact([scope, text]).encode()).hexdigest()
+
+
+def _roles(db, mid):
+    if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        return {}
+    row = db.execute("SELECT value_json FROM rt_prefs WHERE key=?", ("meeting_roles:" + mid,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
 def _meeting(db, mid, *, mutable=False, expected_state_version=None):
     row = db.execute("SELECT * FROM rt_meeting WHERE meeting_id=?", (line(mid, "meeting_id"),)).fetchone()
     if not row:
@@ -232,8 +262,14 @@ def _meeting(db, mid, *, mutable=False, expected_state_version=None):
             raise HubError("VERSION_CONFLICT", "会议已变化，请刷新后重试")
     if mutable:
         _check(row["status"] in ("active", "paused") and row["pause_reason"] != "ready_to_finalize")
-    return {"workspace_path": None, "enable_round_gate": 1, "gate_questions_json": None,
-            "dismissed_questions_json": "[]", **row}
+    m = {"workspace_path": None, "enable_round_gate": 1, "gate_questions_json": None,
+         "dismissed_questions_json": "[]", **row}
+    roles = _roles(db, row["meeting_id"])
+    # v6 及以前的旧会仍沿用原席位，不重派在途任务。
+    m.update(initiator=roles.get("initiator", "manual"), coordinator=roles.get("coordinator"),
+             gate_seat=roles.get("gate_seat", "antigravity" if m["enable_round_gate"] else None),
+             include_context=roles.get("include_context", True))
+    return m
 
 
 def _task(db, task_id):
@@ -320,6 +356,7 @@ def _save(db, m):
 def _state(m):
     return {k: m[k] for k in ("meeting_id", "status", "pause_reason", "current_round", "max_rounds",
                               "state_version", "generation_epoch", "last_interject_msg_id",
+                              "initiator", "coordinator", "gate_seat", "include_context",
                               "enable_round_gate", "gate_questions_json", "dismissed_questions_json")}
 
 
@@ -450,7 +487,11 @@ def _advance(db, m):
             gate = _gate(db, m)
             if gate is None:
                 _check_review(db, m)
-                _new_task(db, m, "antigravity", "round_gate")
+                if m["gate_seat"]:
+                    _new_task(db, m, m["gate_seat"], "round_gate")
+                else:
+                    m["gate_questions_json"] = compact(["本轮发言已齐，请决定要补充什么，或跳过进入下一轮。"])
+                    _pause(m, "need_host")
                 return
             if gate["status"] not in ("completed", "skipped", "cancelled"):
                 return
@@ -532,9 +573,9 @@ def _rebuild_v6(db):
 
 def _upgrade_turns(db):
     # 旧库可能还没建齐席位，或已经生成了含本轮发言的网页包。只重发有变化的包。
-    for row in db.execute("""SELECT * FROM rt_meeting WHERE current_round>1
+    for row in db.execute("""SELECT meeting_id FROM rt_meeting WHERE current_round>1
             AND status IN ('active','paused') AND pause_reason IS NOT 'ready_to_finalize'""").fetchall():
-        m = dict(row)
+        m = _meeting(db, row["meeting_id"])
         key = (m["meeting_id"], m["current_round"])
         tasks = db.execute("""SELECT * FROM rt_task WHERE meeting_id=? AND round_no=?
             AND kind IN ('mcp_turn','auto_turn','web_relay')""", key).fetchall()
@@ -561,7 +602,25 @@ def _upgrade_turns(db):
             _save(db, m)
 
 
+def check_roundtable_tables(db, version):
+    """迁出预检和写时升级共用实际重建投影，防止错标版本丢弃未复制的字段。"""
+    tables = {r[0] for r in db.execute("SELECT name FROM pragma_table_list WHERE schema='main' AND type='table'")}
+    for name, _, columns in _REBUILD:
+        expected = {field.strip() for field in columns.split(",")} - {"rowid"}
+        if version < 2:
+            expected.discard("prompt_rev")
+        if version < 5:
+            expected.discard("workspace_path")
+        if version >= 6 and name == "rt_meeting":
+            expected.update(("enable_round_gate", "gate_questions_json", "dismissed_questions_json"))
+        actual = {r[0] for r in db.execute("SELECT name FROM pragma_table_xinfo(?)", (name,))}
+        if name not in tables or not expected <= actual or (version < 6 and actual != expected):
+            raise HubError("SCHEMA_MISMATCH", f"{name} 字段与圆桌版本不符，已停止升级")
+
+
 def _upgrade(db, version):
+    if version:
+        check_roundtable_tables(db, version)
     if 0 < version < 5:
         with _transaction(db):
             _upgrade_to_v5(db, version)
@@ -589,8 +648,7 @@ def _heartbeat_path(directory, meeting_id):
     # 调用者必须已在只读快照中验证该会议存在。
     if not isinstance(meeting_id, str) or not re.fullmatch("[0-9a-f]{32}", meeting_id):
         return None
-    path = directory / "rt_mcp_hb" / (meeting_id + ".json")
-    return path if path.resolve() == path else None
+    return data_path(directory, "rt_mcp_hb", meeting_id + ".json")
 
 
 def _heartbeat_data(path):
@@ -602,10 +660,10 @@ def _heartbeat_data(path):
 
 
 def _claim_key(task):
-    return f"{task['task_id']}#{task['generation_epoch']}.{task['attempt_no']}"
+    return f"{task['task_id']}#{task['generation_epoch']}.{task['attempt_no']}.{task['prompt_rev']}"
 
 
-def _write_heartbeat(directory, mid, task=None):
+def _write_heartbeat(directory, mid, task=None, *, claim=True):
     try:
         path = _heartbeat_path(directory, mid)
         if path is None:
@@ -616,15 +674,24 @@ def _write_heartbeat(directory, mid, task=None):
             data = _heartbeat_data(path)
             data["last_seen_at"] = time()
             if task is not None:
+                seen = data.get("seen")
+                if not isinstance(seen, dict):
+                    seen = {}
+                seen[_claim_key(task)] = data["last_seen_at"]
+                data["seen"] = seen
+            if task is not None and claim:
                 claims = data.get("claims")
                 if not isinstance(claims, dict):
                     claims = {}
                 claimed = claims.setdefault(_claim_key(task), data["last_seen_at"])
                 data.update(claims=claims, claimed_at=claimed, task_id=task["task_id"],
-                            generation_epoch=task["generation_epoch"], attempt_no=task["attempt_no"])
+                            generation_epoch=task["generation_epoch"], attempt_no=task["attempt_no"],
+                            prompt_rev=task["prompt_rev"], seat_id=task["seat_id"])
             temp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+            handle = temp.open("x", encoding="utf-8")
             try:
-                temp.write_text(compact(data), encoding="utf-8")
+                with handle:
+                    handle.write(compact(data))
                 os.replace(temp, path)
             finally:
                 temp.unlink(missing_ok=True)
@@ -635,7 +702,7 @@ def _write_heartbeat(directory, mid, task=None):
 def _mcp_health(db, directory, m):
     if m["status"] != "active":
         return None
-    tasks = db.execute("""SELECT task_id,seat_id,kind,status,generation_epoch,attempt_no FROM rt_task
+    tasks = db.execute("""SELECT task_id,seat_id,kind,status,generation_epoch,attempt_no,prompt_rev FROM rt_task
         WHERE meeting_id=? AND round_no=? AND kind IN ('auto_turn','mcp_turn')
         AND status NOT IN ('completed','skipped') ORDER BY seat_id='web_chatgpt' DESC,rowid""",
         (m["meeting_id"], m["current_round"])).fetchall()
@@ -648,21 +715,24 @@ def _mcp_health(db, directory, m):
     try:
         path = _heartbeat_path(directory, m["meeting_id"])
         data = _heartbeat_data(path) if path else {}
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, HubError):
         data = {}
     current = time()
-    last = data.get("last_seen_at")
+    seen = data.get("seen")
     claims = data.get("claims")
-    offline = type(last) not in (int, float) or current - last > 40
+    offline = None
     for task in pending:
+        last = seen.get(_claim_key(task)) if isinstance(seen, dict) else None
+        if offline is None and (type(last) not in (int, float) or current - last > 40):
+            offline = task
         claimed = claims.get(_claim_key(task)) if isinstance(claims, dict) else None
-        if all(data.get(k) == task[k] for k in ("task_id", "generation_epoch", "attempt_no")):
+        if all(data.get(k) == task[k] for k in ("task_id", "generation_epoch", "attempt_no", "prompt_rev")):
             claimed = data.get("claimed_at")
         if type(claimed) in (int, float) and current - claimed > 150:
             status, suffix = "thinking_timeout", "思考超时"
             break
     else:
-        task = pending[0]
+        task = offline or pending[0]
         status, suffix = ("offline", "暂未连线") if offline else ("online", "")
     sid = task["seat_id"]
     label = "ChatGPT Work" if sid == "web_chatgpt" else _participants(m)[sid]["display_name"]
@@ -670,16 +740,17 @@ def _mcp_health(db, directory, m):
 
 
 class RoundtableStore:
-    def __init__(self, root: Path):
-        self.root = project_path(root)
-        self.directory = project_path(self.root / "data")
-        self.path = project_path(self.directory / "roundtable.sqlite3")
-        self.lock = project_path(self.directory / "roundtable.lock")
-        for suffix in ("-wal", "-shm", "-journal"):
-            project_path(str(self.path) + suffix)
+    def __init__(self, root):
+        self.runtime = runtime(root)
+        self.root = self.runtime.user_root
+        self.directory = data_path(self.root, "data")
+        self.path = self.directory / "roundtable.sqlite3"
+        self.lock = data_path(self.directory, "roundtable.lock")
+        check_database(self.path)
 
     @contextmanager
     def _write(self):
+        check_database(self.path)
         self.directory.mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock), closing(sqlite3.connect(self.path, autocommit=True)) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -703,6 +774,7 @@ class RoundtableStore:
 
     @contextmanager
     def read(self):
+        check_database(self.path)
         with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, autocommit=True)) as db:
             _setup(db, readonly=True)
             db.execute("BEGIN")
@@ -801,15 +873,25 @@ class RoundtableStore:
     @_mutation
     def create_meeting(self, db, *, title, topic, seat_ids, scope=None, effort="balanced", max_rounds=5,
                        context_snapshot="", source_change_seq=0, workspace_path=None, enable_round_gate=True,
-                       expected_seat_modes=None):
+                       expected_seat_modes=None, initiator="manual", coordinator=None, gate_seat=None,
+                       include_context=True, expected_context=None, independent=False):
         title = line(title, "title")
         _text(topic, "topic")
         if scope is not None:
             scope = line(scope, "scope")
+        if expected_context is not None and expected_context != context_revision(scope, context_snapshot):
+            raise HubError("VERSION_CONFLICT", "共享背景已变化，请核对后再建会")
+        if not include_context and context_snapshot:
+            invalid("不附背景的会议不能写入共享材料")
+        if independent and context_snapshot:
+            from ..context_pack import INDEPENDENT_HEADING
+            if context_snapshot.partition("\n")[0] != INDEPENDENT_HEADING:
+                invalid("独立探索需要白纸冷审材料")
         _integer(max_rounds, "max_rounds", 2, 8)
         if effort not in ("fast", "balanced", "deep"):
             invalid("思考力度无效")
-        seats = {r["seat_id"]: dict(r) for r in db.execute("SELECT * FROM rt_seat WHERE enabled=1")}
+        seats = {r["seat_id"]: dict(r) for r in db.execute(
+            "SELECT * FROM rt_seat WHERE enabled=1 ORDER BY sort_order,seat_id")}
         if (not isinstance(seat_ids, list) or not seat_ids
                 or any(not isinstance(s, str) or s not in seats for s in seat_ids)
                 or len(set(seat_ids)) != len(seat_ids)):
@@ -821,7 +903,25 @@ class RoundtableStore:
                 invalid("席位通道预期须与参会名单对应")
             if any(seats[sid]["adapter_type"] != mode for sid, mode in expected_seat_modes.items()):
                 raise HubError("VERSION_CONFLICT", "席位通道已变化，请核对后再建会")
+        if coordinator is not None:
+            coordinator = line(coordinator, "coordinator", 64)
+            if coordinator not in seats:
+                invalid("请选择已启用的统筹席")
+        if gate_seat is not None:
+            gate_seat = line(gate_seat, "gate_seat", 64)
+        capable = {sid for sid, s in seats.items() if s["adapter_type"] in GATE_ADAPTERS}
+        if gate_seat not in (None, "manual") and (not enable_round_gate or gate_seat not in capable):
+            invalid("请选择已启用且支持轮末提问的席位")
+        if not enable_round_gate or gate_seat == "manual":
+            gate_seat = None
+        elif gate_seat is None:
+            defaults = [sid for sid, seat in seats.items() if seat["is_default_selected"]]
+            origin = None if initiator in ("manual", "mcp") else initiator
+            gate_seat = next((sid for sid in (origin, coordinator, *defaults, *seat_ids) if sid in capable), None)
         mid, stamp = uuid.uuid4().hex, now()
+        roles = dict(initiator=initiator, coordinator=coordinator, gate_seat=gate_seat,
+                     include_context=include_context, gate=seats.get(gate_seat))
+        db.execute("INSERT INTO rt_prefs VALUES(?,?,?)", ("meeting_roles:" + mid, compact(roles), stamp))
         db.execute("""INSERT INTO rt_meeting(meeting_id,title,topic,scope,effort,max_rounds,current_round,
             status,participants_snapshot_json,context_snapshot,source_change_seq,created_at,updated_at,workspace_path,
             enable_round_gate) VALUES(?,?,?,?,?,?,1,'active',?,?,?,?,?,?,?)""",
@@ -853,20 +953,39 @@ class RoundtableStore:
         with self.read() as db:
             return _meeting(db, meeting_id)
 
-    def touch_mcp_heartbeat(self, meeting_id, *, for_task_id=None):
+    def _deliverable(self, meeting):
+        frozen = meeting["context_snapshot"]
+        if not frozen:
+            return True
+        try:
+            hub = Service(self.runtime, initialize=False)
+            with hub.db.read_strict() as db:
+                context_sources(hub, db, meeting)
+            return True
+        except (HubError, OSError, sqlite3.Error):
+            return False
+
+    def check_delivery(self, meeting):
+        """旧提示还会引用先前讨论，不能从缓存里单独删除已撤回的条目。"""
+        _check(self._deliverable(meeting), "圆桌材料已变化或失去共享授权，请重新选材建会")
+
+    def touch_mcp_heartbeat(self, meeting_id, *, for_task_id=None, for_seat_id=None, claim=False):
         """长轮询续租。只读核验归属，不在等待循环内开始计时认领。"""
         if not isinstance(meeting_id, str) or not re.fullmatch("[0-9a-f]{32}", meeting_id):
             return
         try:
             with self.read() as db:
-                _meeting(db, meeting_id)
-                if for_task_id is not None:
-                    task = _task(db, for_task_id)
-                    if task["meeting_id"] != meeting_id or task["kind"] != "mcp_turn":
-                        return
+                meeting = _meeting(db, meeting_id)
+                waiting = [t for t in self._tasks(db, meeting)
+                           if t["kind"] == "mcp_turn" and t["status"] == "waiting_external"
+                           and (not for_task_id or t["task_id"] == for_task_id)
+                           and (not for_seat_id or t["seat_id"] == for_seat_id)]
+                if not waiting and (for_task_id or for_seat_id):
+                    return
         except (OSError, sqlite3.Error, HubError):
             return
-        _write_heartbeat(self.directory, meeting_id)
+        task = waiting[0] if (for_task_id or for_seat_id) and len(waiting) == 1 else None
+        _write_heartbeat(self.directory, meeting_id, task, claim=claim)
 
     @staticmethod
     def _tasks(db, m, *, relay=False):
@@ -890,6 +1009,10 @@ class RoundtableStore:
             for task in tasks:
                 if task["kind"] == "web_relay":
                     task.update(prompt_text="", stale=1)
+        if relay:
+            for task in tasks:
+                if task.get("prompt_text"):
+                    task["prompt_text"] = delivery_prompt(task["prompt_text"])
         return tasks
 
     def poll_meeting(self, meeting_id, *, after_id=0, state_version=-1):
@@ -906,7 +1029,13 @@ class RoundtableStore:
                 tasks = self._tasks(db, m, relay=True)
                 result.update(_state(m), active_tasks=tasks,
                               running_seat_ids=[t["seat_id"] for t in tasks if t["status"] == "running"])
-            return result
+        # 本机管理台仍可暂停、终止和接替收尾，不再提供失效的转发正文。
+        if not self._deliverable(m):
+            for task in result.get("active_tasks", ()):
+                if "prompt_text" in task:
+                    task["prompt_text"] = ""
+            result["delivery_blocked"] = True
+        return result
 
     def read_detail(self, meeting_id, *, after_msg_id=0, limit=100, include_full=False, max_chars=24000,
                     for_task_id=None, for_seat_id=None, readonly=False):
@@ -935,14 +1064,11 @@ class RoundtableStore:
                 if t["kind"] == "mcp_turn" and t["seat_id"] == "web_chatgpt":
                     prompt = "".join(line_ for line_ in prompt.splitlines(keepends=True)
                                      if line_.rstrip("\r\n") != WORK_WARNING)
-                extra["turn_prompt"] = prompt
-            if for_task_id is not None or for_seat_id is not None:
-                m.pop("workspace_path", None)
+                extra["turn_prompt"] = delivery_prompt(prompt)
             visibility, params = _visibility(cutoff)
             tasks = self._tasks(db, m)
             if cutoff is not None:
-                # 轮末提问、收尾草稿和任务错误也可能引用本轮发言。
-                m.update(gate_questions_json=None, finalize_plan_json=None, final_summary=None)
+                # 任务错误也可能引用本轮发言。
                 for task in tasks:
                     if task["round_no"] >= cutoff:
                         task["error_text"] = None
@@ -967,6 +1093,19 @@ class RoundtableStore:
                 messages.append(msg)
             result = dict(meeting=m, active_tasks=tasks, messages=messages, has_more=more,
                           next_after_msg_id=messages[-1]["msg_id"] if messages else after_msg_id, **extra)
+        if readonly or for_task_id is not None or for_seat_id is not None:
+            self.check_delivery(m)
+            result["messages"] = redact_discussion(messages)
+            result["active_tasks"] = redact_discussion(tasks)
+            # 席位不需要本机通道配置、导出位置、收尾计划和被忽略问题的原文。
+            result["meeting"] = redact_discussion({key: m[key] for key in (
+                "meeting_id", "title", "topic", "scope", "effort", "max_rounds", "current_round", "status",
+                "pause_reason", "state_version", "generation_epoch", "coordinator", "gate_seat",
+                "enable_round_gate", "created_at", "updated_at")})
+        elif not self._deliverable(m):
+            # 仅授权主聊与本机管理台可查看原计划、核对已完成项并恢复收尾。
+            m["context_snapshot"] = ""
+            result["delivery_blocked"] = True
         if not readonly and for_task_id is not None and t["kind"] == "mcp_turn":
             _write_heartbeat(self.directory, meeting_id, t)
         return result
@@ -988,14 +1127,23 @@ class RoundtableStore:
             stamp = now()
             db.execute("""UPDATE rt_task SET status='running',started_at=?,updated_at=?
                           WHERE task_id=? AND status='pending'""", (stamp, stamp, t["task_id"]))
-            _save(db, m)
             if t["kind"] == "round_gate":
-                seat = dict(db.execute("SELECT * FROM rt_seat WHERE seat_id='antigravity'").fetchone())
+                live = db.execute("SELECT * FROM rt_seat WHERE seat_id=? AND enabled=1", (t["seat_id"],)).fetchone()
+                seat = _roles(db, m["meeting_id"]).get("gate") or (dict(live) if live else None)
+                if (not live or live["adapter_type"] not in GATE_ADAPTERS
+                        or live["adapter_type"] != seat["adapter_type"] or seat["seat_id"] != t["seat_id"]):
+                    db.execute("UPDATE rt_task SET status='failed',finished_at=?,error_text=? WHERE task_id=?",
+                               (stamp, "提问席已停用或通道改变，请人工判断", t["task_id"]))
+                    _pause(m, "gate_failed")
+                    _save(db, m)
+                    return None
                 m = dict(m, effort="fast", workspace_path=None)
             elif t["kind"] == "claude_review":
                 seat = _review_seat(db)
             else:
                 seat = _participants(m)[t["seat_id"]]
+            _save(db, m)
+            t["prompt_text"] = delivery_prompt(t["prompt_text"], local=bool(local_workspace(m, seat)))
             return dict(t, status="running", started_at=stamp, updated_at=stamp,
                         meeting=m, seat=seat)
 
@@ -1082,20 +1230,27 @@ class RoundtableStore:
         return self._auto_result(task_id, generation_epoch, attempt_no, None, error_text[:2000])
 
     @_mutation
-    def submit_mcp_reply(self, db, task_id, *, generation_epoch, raw_text):
+    def submit_mcp_reply(self, db, task_id, *, generation_epoch, raw_text, attempt_no=None, prompt_rev=None,
+                         invitation=None):
         t = _task(db, task_id)
         m = _meeting(db, t["meeting_id"], mutable=True)
         _integer(generation_epoch, "generation_epoch")
         _check(t["kind"] in ("mcp_turn", "claude_review") and t["status"] == "waiting_external",
                "目标不是待回复的窗口席位")
-        if t["generation_epoch"] != generation_epoch or m["generation_epoch"] != generation_epoch:
-            raise HubError("VERSION_CONFLICT", "任务代次已变化")
+        if (t["generation_epoch"] != generation_epoch or m["generation_epoch"] != generation_epoch
+                or t["round_no"] != m["current_round"] or type(attempt_no) is not int
+                or type(prompt_rev) is not int or (t["attempt_no"], t["prompt_rev"]) != (attempt_no, prompt_rev)):
+            raise HubError("VERSION_CONFLICT", "任务修订已变化或不完整，请重新领取提示")
+        if invitation is not None:
+            _check(m["status"] == "active" and t["kind"] == "mcp_turn"
+                   and t["meeting_id"] == invitation["meeting_id"] and t["seat_id"] == invitation["seat_id"]
+                   and time() < invitation["expires"], "参会许可已失效")
         reply = parse_reply(raw_text, expected_task_id=task_id, known_seats=_participants(m))
         return self._finish(db, m, t, reply, "completed")
 
     @_mutation
     def ingest_web_reply(self, db, meeting_id, *, raw_text, forced_seat_id=None, forced_task_id=None,
-                         require_active=False):
+                         forced_receipt=None, require_active=False):
         m = _meeting(db, meeting_id, mutable=True)
         if require_active:
             _check(m["status"] == "active", "自动回贴只允许在讨论中进行")
@@ -1104,7 +1259,8 @@ class RoundtableStore:
             AND kind='web_relay' AND status='waiting_external' AND prompt_text<>'' AND round_no=? AND generation_epoch=?""",
             (meeting_id, m["current_round"], m["generation_epoch"]))]
         result = resolve_web_attribution(raw_text, pending_web_tasks=pending, known_seats=_participants(m),
-                                         forced_seat_id=forced_seat_id, forced_task_id=forced_task_id)
+                                         forced_seat_id=forced_seat_id, forced_task_id=forced_task_id,
+                                         forced_receipt=forced_receipt, require_receipt=require_active)
         if result["status"] == "needs_attribution":
             return result
         return self._finish(db, m, _task(db, result["task_id"]), result["reply"], "completed")
@@ -1156,7 +1312,10 @@ class RoundtableStore:
         m = _meeting(db, meeting_id, mutable=True,
                      expected_state_version=_integer(expected_state_version, "expected_state_version"))
         _check_review(db, m)
-        _check(m["pause_reason"] == "need_host" and m["gate_questions_json"])
+        if m["pause_reason"] == "gate_failed":
+            self._cancel_open(db, m)
+        else:
+            _check(m["pause_reason"] == "need_host" and m["gate_questions_json"])
         _host_message(db, m, text)
         m["gate_questions_json"] = None
         _next_round(db, m)
@@ -1168,12 +1327,12 @@ class RoundtableStore:
                      expected_state_version=_integer(expected_state_version, "expected_state_version"))
         _check_review(db, m)
         gate = _gate(db, m)
-        _check(gate and (m["pause_reason"] in ("need_host", "gate_failed") or gate["status"] in ("pending", "running")))
+        _check(m["pause_reason"] in ("need_host", "gate_failed") or gate and gate["status"] in ("pending", "running"))
         if m["gate_questions_json"]:
             dismissed = json.loads(m["dismissed_questions_json"]) + json.loads(m["gate_questions_json"])
             m["dismissed_questions_json"] = compact(list(dict.fromkeys(dismissed))[-20:])
             m["gate_questions_json"] = None
-        if gate["status"] != "completed":
+        if gate and gate["status"] != "completed":
             self._cancel_open(db, m)
         _next_round(db, m)
         return _save(db, m)
@@ -1229,8 +1388,8 @@ class RoundtableStore:
             _refresh_prompt(db, m, _task(db, task_id))
         return dict(_save(db, m), task_id=task_id)
 
-    @_mutation
-    def mark_copied(self, db, task_id, *, expected_epoch=None, expected_attempt=None, expected_rev=None,
+    @staticmethod
+    def _web_target(db, task_id, *, expected_epoch=None, expected_attempt=None, expected_rev=None,
                     require_active=False):
         t = _task(db, task_id)
         m = _meeting(db, t["meeting_id"], mutable=True)
@@ -1238,12 +1397,25 @@ class RoundtableStore:
             _check(m["status"] == "active", "会议已暂停，无法自动确认复制")
         _check(t["status"] == "waiting_external" and t["kind"] == "web_relay" and t["prompt_text"])
         token = (expected_epoch, expected_attempt, expected_rev)
-        if any(value is not None for value in token):
-            if (not all(type(value) is int for value in token)
-                    or token != (t["generation_epoch"], t["attempt_no"], t["prompt_rev"])):
-                raise HubError("VERSION_CONFLICT", "网页提示词已变化，请重新复制")
+        # _mutation 在此之前已查过旧回执。只有新提交必须证明复制了哪个修订。
+        if not all(type(value) is int for value in token):
+            invalid("复制前须提供完整的任务修订")
+        if token != (t["generation_epoch"], t["attempt_no"], t["prompt_rev"]):
+            raise HubError("VERSION_CONFLICT", "网页提示词已变化，请重新复制")
+        return m, t
+
+    def web_prompt(self, task_id, **conditions):
+        with self.read() as db:
+            meeting, task = self._web_target(db, task_id, **conditions)
+        self.check_delivery(meeting)
+        return delivery_prompt(task["prompt_text"])
+
+    @_mutation(prepare=web_prompt)
+    def mark_copied(self, db, task_id, *, snapshot, **conditions):
+        m, t = self._web_target(db, task_id, **conditions)
+        _check(snapshot == delivery_prompt(t["prompt_text"]), "网页提示词已变化，请重新复制")
         db.execute("UPDATE rt_task SET stale=0,updated_at=? WHERE task_id=?", (now(), task_id))
-        return dict(_save(db, m), prompt_text=t["prompt_text"])
+        return _save(db, m)
 
     @_mutation
     def append_host_interject(self, db, meeting_id, *, text):
@@ -1256,7 +1428,8 @@ class RoundtableStore:
             return dict(_save(db, m), msg_id=m["last_interject_msg_id"])
         key = (meeting_id, m["current_round"])
         db.execute("""UPDATE rt_task SET stale=1,prompt_rev=prompt_rev+1,updated_at=? WHERE meeting_id=? AND round_no=?
-            AND kind='web_relay' AND prompt_text<>'' AND status NOT IN ('completed','skipped')""", (now(), *key))
+            AND kind IN ('web_relay','mcp_turn','claude_review') AND prompt_text<>''
+            AND status NOT IN ('completed','skipped','cancelled')""", (now(), *key))
         for t in db.execute("""SELECT * FROM rt_task WHERE meeting_id=? AND round_no=?
                 AND status IN ('pending','waiting_external') AND kind!='finalize'
                 AND NOT (kind='web_relay' AND prompt_text='')""", key).fetchall():
@@ -1274,7 +1447,8 @@ class RoundtableStore:
         if m["status"] == "active":
             _pause(m, "manual")
         task_id = _new_task(db, m, "claude", "claude_review")
-        return dict(_save(db, m), task_id=task_id)
+        task = _task(db, task_id)
+        return dict(_save(db, m), task_id=task_id, attempt_no=task["attempt_no"], prompt_rev=task["prompt_rev"])
 
     @_mutation
     def mark_ready_to_finalize(self, db, meeting_id, *, expected_state_version=None):
@@ -1282,57 +1456,104 @@ class RoundtableStore:
         self._cancel_open(db, m)
         m["gate_questions_json"] = None
         _pause(m, "ready_to_finalize")
-        task_id = _new_task(db, m, "antigravity", "finalize")
+        seat = db.execute("""SELECT seat_id FROM rt_seat ORDER BY
+            seat_id IS ? DESC, seat_id IS ? DESC, seat_id IS ? DESC, enabled DESC, sort_order LIMIT 1""",
+            (m["coordinator"], m["initiator"], next(iter(_participants(m))))).fetchone()
+        task_id = _new_task(db, m, seat[0], "finalize")
         return dict(_save(db, m), task_id=task_id)
 
-    def _plan_receipts(self, meeting_id, **_):
+    def _plan_receipts(self, meeting_id, *, takeover=False, **_):
         # 两个读快照依次关闭后，才进入 _mutation 的圆桌写锁。
-        raw = self.get_meeting(meeting_id)["finalize_plan_json"]
-        plan = json.loads(raw) if raw else []
+        with self.read() as db:
+            meeting = _meeting(db, meeting_id)
+            claim = _claim(db, meeting["meeting_id"])
+        raw = meeting["finalize_plan_json"]
+        plan = _validate_plan(raw) if raw else []
         receipts = {}
         if plan:
-            hub = Service(self.root, initialize=False)
+            hub = Service(self.runtime, initialize=False)
             if hub.db.path.is_file():
                 with hub.db.read() as db:
+                    legacy_tail = False
                     for item in plan:
-                        rid = item["args"]["request_id"].strip()
-                        row = db.execute("""SELECT r.payload_hash,v.mid FROM request_log r
-                            JOIN version v ON v.vid=json_extract(r.result_json,'$.vid')
-                            AND v.mid=json_extract(r.result_json,'$.mid') WHERE r.request_id=?""",
-                                         (rid,)).fetchone()
-                        if row and row["payload_hash"] == _memory_digest(item):
-                            receipts[rid] = row["mid"]
-        return raw, plan, receipts
+                        args = item["args"]
+                        rid = args["request_id"].strip()
+                        digest = request_digest(item["tool"].removeprefix("memory_"), args, args.get("workspace_path"))
+                        if mid := confirmed_mid(db, rid, digest):
+                            if legacy_tail:
+                                raise HubError("RECEIPT_UNVERIFIED", "旧计划回执不连续，请核对原写入结果")
+                            receipts[rid] = mid
+                        elif not claim:
+                            # 旧 v6 没有预留。只有已核实连续前缀、其余请求未被占用的原计划可显式接替。
+                            if not takeover or not receipts or db.execute("""SELECT 1 FROM request_log
+                                    WHERE request_id=? AND payload_hash!='reserved'""", (rid,)).fetchone():
+                                raise HubError("RECEIPT_UNVERIFIED", "旧计划缺少可核实的执行依据")
+                            legacy_tail = True
+                        elif not reserved_request(db, rid):
+                            raise HubError("RECEIPT_UNVERIFIED", "收尾项未找到可信回执或原预留，请先核对原写入结果")
+                    if legacy_tail and (data_path(hub.db.directory, "backups/hub.sqlite3.pre_pull.bak").exists()
+                                        or db.execute("SELECT 1 FROM hub_meta WHERE key='pending_pull'").fetchone()):
+                        raise HubError("RECEIPT_UNVERIFIED", "原主库可能已经替换，请先核对恢复点中的回执")
+            else:
+                raise HubError("RECEIPT_UNVERIFIED", "主库不可用，无法核对收尾项")
+        return (raw, meeting["state_version"], claim), plan, receipts
 
     @_mutation(prepare=_plan_receipts)
-    def save_finalize_plan(self, db, meeting_id, *, finalize_plan_json, snapshot):
-        m = _meeting(db, meeting_id)
+    def save_finalize_plan(self, db, meeting_id, *, finalize_plan_json, snapshot, commit,
+                           expected_state_version=None, finalize_token=None, takeover=False):
+        m = _meeting(db, meeting_id, expected_state_version=expected_state_version)
         _check(m["pause_reason"] == "ready_to_finalize", "请先结束讨论")
+        meeting_id = m["meeting_id"]
         old, plan, receipts = snapshot
-        _check_plan_version(m, old)
+        claim = _check_plan_version(db, m, old)
         revised = _validate_plan(finalize_plan_json)
+        if type(takeover) is not bool:
+            invalid("takeover 须为布尔值")
+        if old[0] is not None:
+            _check(expected_state_version is not None, "改计划或接替前请核对最新会议版本")
+            if takeover:
+                _check(finalize_token is None and revised == plan, "接替时须保留原计划，认领后再修改")
+            else:
+                _authorize_claim(claim, m, finalize_token)
+        else:
+            _check(not takeover and finalize_token is None, "首次保存无需接替或令牌")
+        flight = claim.get("writing")
         for index, item in enumerate(plan):
-            if item["args"]["request_id"].strip() in receipts:
+            key = item["args"]["request_id"].strip()
+            if key in receipts or key == flight:
                 _check(index < len(revised) and json.dumps(item, sort_keys=True) ==
-                       json.dumps(revised[index], sort_keys=True), "已成功写入的草稿项不能删除、移动或改写")
+                       json.dumps(revised[index], sort_keys=True), "已写入或在途的草稿项不能删除、移动或改写")
         m["finalize_plan_json"] = finalize_plan_json
-        return _save(db, m)
+        result = _save(db, m)
+        token = uuid.uuid4().hex
+        owner = dict(version=m["state_version"], token=hashlib.sha256(token.encode()).hexdigest(),
+                     require_token=bool(revised) or old[0] is not None,
+                     writing=flight if flight not in receipts else None)
+        _save_claim(db, meeting_id, owner)
+        pending = [item["args"]["request_id"].strip() for item in revised
+                   if item["args"]["request_id"].strip() not in receipts]
+        if pending:
+            _reserve(self, db, meeting_id, pending, commit)
+        return dict(result, finalize_token=token, completed=receipts, pending=pending)
 
     def _verify_finalization(self, meeting_id, *, linked_memory_ids, **_):
         if (not isinstance(linked_memory_ids, list)
                 or any(not isinstance(v, str) or not re.fullmatch("[0-9a-f]{32}", v) for v in linked_memory_ids)):
             invalid("linked_memory_ids 需要记忆 mid 列表")
         old, plan, receipts = self._plan_receipts(meeting_id)
-        _check(old is not None, "请先保存收尾草稿")
+        _check(old[0] is not None, "请先保存收尾草稿")
         _check(len(receipts) == len(plan), "草稿尚未全部写入主库或回执原参不匹配")
         _check(set(linked_memory_ids) == set(receipts.values()), "关联记忆与主库回执不一致")
         return old
 
     @_mutation(prepare=_verify_finalization)
-    def finalize_meeting(self, db, meeting_id, *, final_summary, linked_memory_ids, snapshot, export_path=None):
-        m = _meeting(db, meeting_id)
-        _check_plan_version(m, snapshot)
+    def finalize_meeting(self, db, meeting_id, *, final_summary, linked_memory_ids, snapshot, export_path=None,
+                         finalize_token=None, expected_state_version=None):
+        m = _meeting(db, meeting_id, expected_state_version=expected_state_version)
+        claim = _check_plan_version(db, m, snapshot)
         _check(m["pause_reason"] == "ready_to_finalize", "请先结束讨论")
+        if claim.get("require_token") or linked_memory_ids or finalize_token is not None:
+            _authorize_claim(claim, m, finalize_token)
         _text(final_summary, "final_summary")
         if export_path is not None:
             line(export_path, "export_path", 4096)
@@ -1344,43 +1565,126 @@ class RoundtableStore:
         return _save(db, m)
 
     @_mutation
-    def archive_meeting(self, db, meeting_id):
-        m = _meeting(db, meeting_id)
+    def archive_meeting(self, db, meeting_id, *, commit, expected_state_version=None):
+        m = _meeting(db, meeting_id, expected_state_version=expected_state_version)
         _check(m["status"] in ("finalized", "paused") or _gate_open(db, m), "请先暂停或定案")
+        if m["pause_reason"] == "ready_to_finalize" and m["finalize_plan_json"]:
+            _check(expected_state_version is not None, "终止收尾前请先确认当前会议版本")
+            claim = _claim(db, m["meeting_id"])
+            _check(not claim.get("writing"), "仍有在途项，请先核对或接替")
+            if not claim:
+                keys = [i["args"]["request_id"].strip() for i in _validate_plan(m["finalize_plan_json"])]
+                if keys:
+                    _reserve(self, db, m["meeting_id"], keys, commit, closing=True)
         self._cancel_open(db, m)
         m.update(status="archived", pause_reason=None, gate_questions_json=None)
         return _save(db, m)
 
 
-def _check_plan_version(m, old):
-    if m["finalize_plan_json"] != old:
+def _claim(db, meeting_id):
+    if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+        return {}
+    row = db.execute("SELECT value_json FROM rt_prefs WHERE key=?", ("finalize:" + meeting_id,)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _save_claim(db, meeting_id, claim):
+    db.execute("INSERT OR REPLACE INTO rt_prefs VALUES(?,?,?)", ("finalize:" + meeting_id, compact(claim), now()))
+
+
+def _authorize_claim(claim, meeting, token):
+    if (not isinstance(token, str) or claim.get("token") != hashlib.sha256(token.encode()).hexdigest()
+            or claim.get("version") != meeting["state_version"] or meeting["pause_reason"] != "ready_to_finalize"):
+        raise HubError("FORBIDDEN", "收尾执行资格缺失或已过期，请核对当前主聊与计划")
+
+
+def _check_plan_version(db, m, old):
+    claim = _claim(db, m["meeting_id"])
+    if (m["finalize_plan_json"], m["state_version"], claim) != old:
         raise HubError("VERSION_CONFLICT", "核验回执期间收尾草稿已变化，请重新读取")
+    return claim
 
 
-def _memory_digest(item):
-    """与 Service.record/supersede 传给 _write 的字段顺序和缺省值保持一致。"""
-    args = item["args"]
-    op = item["tool"].removeprefix("memory_")
-    if op == "record":
-        payload = dict(scope=args.get("scope"), kind=args["kind"], title=args["title"], body=args["body"],
-                       slot=args.get("slot"), tags=args.get("tags"), importance=args.get("importance", 0.5))
-    else:
-        payload = dict(mid=args["mid"], expected_vid=args.get("expected_vid"), title=args.get("title"),
-                       body=args.get("body"), tags=args.get("tags"))
-    payload.update(actor=args["actor"], reason=args.get("reason", ""))
-    if op == "supersede":
-        payload["importance"] = args.get("importance")
-    payload["expires_at"] = args.get("expires_at")
-    if op == "record":
-        if args.get("visibility") == "private":
-            payload["visibility"] = "private"
-        if args.get("pinned"):
-            payload["pinned"] = 1
-        if payload["scope"] is None:
-            payload["workspace_path"] = args.get("workspace_path")
-    elif "expected_vuid" in args:
-        payload["expected_vuid"] = args["expected_vuid"]
-    return hashlib.sha256(compact([op, payload]).encode()).hexdigest()
+def _issued(db, reservation):
+    # 主库先预留，圆桌事务提交才生效。保存中断留下的无主预留不可永久占用普通请求。
+    return db.execute("""SELECT 1 FROM rt_idempotency WHERE op IN ('save_finalize_plan','archive_meeting')
+        AND request_id=? AND args_hash=?""", (reservation["save_id"], reservation["signature"])).fetchone()
+
+
+def _reserve(store, db, meeting_id, pending, commit, *, closing=False):
+    hub = Service(store.runtime, initialize=False)
+    _check(hub.db.path.is_file(), "主库未就绪，无法预留收尾请求")
+    marker = compact(dict(_reserved=meeting_id, save_id=commit[0], signature=commit[1]))
+    with hub.db.write() as live:
+        for rid in pending:
+            row = live.execute("SELECT payload_hash,result_json FROM request_log WHERE request_id=?", (rid,)).fetchone()
+            if row:
+                if row["payload_hash"] != "reserved":
+                    if closing:
+                        continue  # 保留原回执，禁止终止时覆盖已写结果。
+                    raise HubError("IDEMPOTENCY_CONFLICT", "草稿请求标识已被其他操作使用")
+                previous = json.loads(row["result_json"])
+                if _issued(db, previous):
+                    _check(previous["_reserved"] == meeting_id, "草稿请求已被另一会议预留")
+                    continue
+            live.execute("INSERT OR REPLACE INTO request_log VALUES(?,'reserved',?,?)", (rid, marker, now()))
+
+
+def _approved_sources(db, plan):
+    """只认同一计划中已落库的续写回执。未执行的预留不能证明背景版本推进。"""
+    for item in plan:
+        if item["tool"] != "memory_supersede":
+            continue
+        args = item["args"]
+        key = args["request_id"].strip()
+        if not reserved_request(db, key):
+            saved = lookup(db, key, request_digest("supersede", args, args.get("workspace_path")))
+            if saved and saved.get("_effects"):
+                yield {(ref["mid"], ref["vuid"]) for ref in saved["_effects"]}
+
+
+@contextmanager
+def claim_memory(hub, rid, digest, force, token):
+    """调用方持有请求锁。圆桌认领、主库提交、释放在途标记依次完成，最后才允许视图同步。"""
+    with file_lock(hub.db.directory / "finalize.lock"):
+        with hub.db.read_strict() as live:
+            row = reserved_request(live, rid)
+            if not row and token is not None:
+                _check(lookup(live, rid, digest) is not None, "没有匹配该请求的收尾计划")
+        if not row:
+            with hub.db.write() as live:
+                yield live, None
+            return
+        reservation = json.loads(row[0])
+        meeting_id = reservation["_reserved"]
+        store = RoundtableStore(hub.runtime)
+        _check(store.path.is_file(), "收尾计划暂不可用")
+        with store._write() as db:
+            issued = _issued(db, reservation)
+            if issued:
+                m = _meeting(db, meeting_id)
+                claim = _claim(db, meeting_id)
+                _authorize_claim(claim, m, token)
+                plan = _validate_plan(m["finalize_plan_json"])
+                item = next((i for i in plan if i["args"]["request_id"].strip() == rid), None)
+                _check(item is not None and claim.get("writing") in (None, rid), "请求已撤回或仍有未核实的在途项")
+                args = item["args"]
+                expected = request_digest(item["tool"].removeprefix("memory_"), args, args.get("workspace_path"))
+                if digest != expected or force != args.get("force", False):
+                    raise HubError("IDEMPOTENCY_CONFLICT", "执行参数与收尾计划不一致")
+                claim.update(writing=rid, attempt=uuid.uuid4().hex)
+                _save_claim(db, meeting_id, claim)
+            else:
+                _meeting(db, meeting_id)
+                _check(token is None, "计划尚未成功保存")
+        try:
+            # 非空计划与无主预留均需在写入时替换预留回执，只有前者可能引用背景。
+            with hub.db.write() as live:
+                yield live, context_sources(hub, live, m, _approved_sources(live, plan)) if issued else ()
+        finally:
+            if issued:
+                with store._write() as db:
+                    _save_claim(db, meeting_id, dict(claim, writing=None))
 
 
 def _unique(pairs):

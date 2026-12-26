@@ -1,19 +1,21 @@
 """所有人工和自动写入共用的事务边界。"""
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
+from collections import OrderedDict
 import hashlib
 import json
 import logging
-from pathlib import Path
 import re
 import sqlite3
+import threading
 import unicodedata
 import uuid
 
-from .config import ROOT, project_path
+from . import lineage, receipts
+from .config import checked_path, overlaps, runtime
 from .db import SCHEMA_VERSION, Database, file_lock, invalid_parents
 from .local_state import LocalState, project_binding, project_stamp
-from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, fault, flag,
-                     invalid, is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
+from .models import (KINDS, LEVELS, REQUIRED_SLOT, STATES, HubError, compact, diagnostic_error, evidence_json, expiration, fault, flag,
+                     invalid, is_uuid4, line, meta_revision, now, validate_body, validate_tags, visibility_value, weight)
 from .scope import is_reserved_scope, project_path_key, resolve_scope, validate_project_path
 
 
@@ -133,10 +135,10 @@ def _require_project(conn, snapshot, scope):
         raise HubError("NOT_FOUND", "项目不存在")
 
 
-def _binding_check(conn, snapshot, scope, path):
+def _binding_check(conn, snapshot, scope, path, paths):
     if path is None:
         return None
-    result = resolve_scope(conn, snapshot, explicit_scope=scope, workspace_path=path, binding_check=True)
+    result = resolve_scope(conn, snapshot, explicit_scope=scope, workspace_path=path, binding_check=True, paths=paths)
     if result["alignment"]:
         raise HubError("CONFLICT", f"目录与 {result['alignment']['source']} 的项目归属冲突")
     if result["workspace_dir"] != path or snapshot["path_to_scope"].get(path) not in (None, scope):
@@ -179,14 +181,97 @@ def _removal_state(conn, scope):
 
 
 class Service:
-    def __init__(self, root=ROOT, *, initialize=True):
-        self.root = project_path(root)
-        self.db = Database(self.root)
-        self.local_state = LocalState(self.root)
+    def __init__(self, root=None, *, initialize=True, writable=None):
+        self.runtime = runtime(root)
+        self.root = self.runtime.user_root
+        self.db = Database(self.runtime)
+        self.local_state = LocalState(self.root, paths=self.runtime)
         self._device_id = None
+        self._writable = initialize if writable is None else bool(writable)
+        self._sessions = OrderedDict()
+        self._pending_sessions = {}
+        self._session_lock = threading.Lock()
+        self._steward_lock = threading.Lock()
+        self.platform_probes = {}
         if initialize:
-            self.db.initialize()
+            from .installation import create_layout, read_layout, upgrade_installed
+
+            layout = read_layout(self.root)
+            installed_v4 = False
+            if layout and layout.get("has_main", True):
+                if not self.db.path.is_file() or not self.db.path.stat().st_size:
+                    raise HubError("RECOVERY_REQUIRED", "缺少现有主库，不能重新初始化")
+                # 直接嵌入 Service 的宿主也必须走同一独占升级入口。
+                with self.db.read() as conn:
+                    installed_v4 = conn.execute("PRAGMA user_version").fetchone()[0] == 4
+            if installed_v4:
+                upgrade_installed(self.runtime)
+            else:
+                self.db.initialize()
+            if not layout or not layout.get("has_main", True):
+                from .coordination import save_state
+                from .installation import layout_path
+
+                with file_lock(self.db.lock):
+                    layout = read_layout(self.root)
+                    if not layout:
+                        create_layout(self.root)
+                    elif not layout.get("has_main", True):
+                        save_state(layout_path(self.root), dict(layout, has_main=True))
             self._device_id = self.local_state.read()["device_id"]
+
+    @property
+    def archive(self):
+        from .archive import Archive
+        if not hasattr(self, "_conversation_archive"):
+            self._conversation_archive = Archive(self)
+        return self._conversation_archive
+
+    def backup_machine(self, cloud_dir, passphrase=None):
+        from .archive_backup import backup_machine
+        return backup_machine(self, cloud_dir, passphrase)
+
+    def verify_recovery(self, cloud_dir, passphrase_or_code, *, expected_clock=0, device_id=None):
+        from .archive_backup import verify_recovery
+        return verify_recovery(cloud_dir, passphrase_or_code, hub=self, expected_clock=expected_clock,
+                               device_id=device_id)
+
+    def restore_machine(self, cloud_dir, passphrase_or_code, *, target_root=None, expected_clock=0, device_id=None):
+        from .archive_backup import restore_machine
+        return restore_machine(cloud_dir, passphrase_or_code, target_root=target_root or self.root,
+                               hub=self, expected_clock=expected_clock, device_id=device_id)
+
+    def mcp_matrix(self):
+        from .platform_sync import mcp_matrix
+        return mcp_matrix(self)
+
+    def platform_overview(self):
+        from .platforms import platform_overview
+        return platform_overview(self)
+
+    def probe_platform(self, platform_id, *, refresh=False):
+        from .platforms import probe_platform
+        return probe_platform(self, platform_id, refresh=refresh)
+
+    def set_mcp_enabled(self, host_id, server, enabled, *, authorized=False):
+        from .platform_sync import set_mcp_enabled
+        return set_mcp_enabled(self, host_id, server, enabled, authorized=authorized)
+
+    def sync_mcp(self, source, target, servers, *, authorized=False):
+        from .platform_sync import sync_mcp
+        return sync_mcp(self, source, target, servers, authorized=authorized)
+
+    def migration_preview(self, source, target, *, servers=None):
+        from .platform_sync import migration_preview
+        return migration_preview(self, source, target, servers=servers)
+
+    def apply_migration(self, source, target, *, authorized=False, servers=None, revision=None):
+        from .platform_sync import apply_migration
+        return apply_migration(self, source, target, authorized=authorized, servers=servers, revision=revision)
+
+    def undo_migration(self, op_id):
+        from .platform_sync import undo_migration
+        return undo_migration(self, op_id)
 
     @property
     def device_id(self):
@@ -197,32 +282,38 @@ class Service:
 
     def record(self, scope=None, kind=None, title=None, body=None, *, slot=None, tags=None, importance=0.5,
                actor="user", reason="", expires_at=None, request_id=None, sync=True,
-               visibility="shareable", pinned=0, force=False, workspace_path=None):
+               visibility="shareable", pinned=0, force=False, workspace_path=None, finalize_token=None,
+               constraint_level=None, state=None, review_after=None, evidence=None):
         if type(force) is not bool:
             invalid("force 必须为布尔值")
         return self._write("record", request_id=request_id, sync=sync, scope=scope, kind=kind,
-                           force=force, workspace_path=workspace_path,
+                           force=force, workspace_path=workspace_path, finalize_token=finalize_token,
                            title=title, body=body, slot=slot, tags=tags, importance=importance,
                            actor=actor, reason=reason, expires_at=expires_at,
-                           visibility=visibility_value(visibility), pinned=flag(pinned, "pinned"))
+                           visibility=visibility_value(visibility), pinned=flag(pinned, "pinned"),
+                           constraint_level=constraint_level, state=state, review_after=review_after, evidence=evidence)
 
     def supersede(self, mid, expected_vid=None, *, title=None, body=None, tags=None, actor="user",
                   reason="", importance=None, expires_at=None, request_id=None, sync=True,
-                  expected_vuid=None, workspace_path=None, pinned=None, visibility=None):
+                  expected_vuid=None, workspace_path=None, pinned=None, visibility=None, expected_meta=None,
+                  finalize_token=None, _required_edges=None, constraint_level=None, state=None,
+                  review_after=None, evidence=None):
         if pinned is not None and type(pinned) is not bool:
             invalid("pinned 必须为布尔值")
         if visibility is not None:
             visibility_value(visibility)
-        return self._write("supersede", request_id=request_id, sync=sync, mid=mid,
+        return self._write("supersede", request_id=request_id, sync=sync, mid=mid, _required_edges=_required_edges,
                            expected_vid=expected_vid, title=title, body=body, tags=tags,
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
                            expected_vuid=expected_vuid, workspace_path=workspace_path,
-                           pinned=pinned, visibility=visibility)
+                           pinned=pinned, visibility=visibility, expected_meta=expected_meta, finalize_token=finalize_token,
+                           constraint_level=constraint_level, state=state, review_after=review_after, evidence=evidence)
 
     def handoff(self, scope=None, task=None, title=None, body=None, *, expected_vid=None, tags=None, actor="user",
                 reason="", importance=None, expires_at=None, request_id=None, sync=True,
                 expected_vuid=None, visibility=None, pinned=None, workspace_path=None,
-                must_do=None, optional_suggestions=None):
+                must_do=None, optional_suggestions=None, constraint_level=None, state=None,
+                review_after=None, evidence=None):
         if expected_vid is None and expected_vuid is None:
             visibility = "shareable" if visibility is None else visibility
             pinned = 0 if pinned is None else pinned
@@ -232,79 +323,136 @@ class Service:
                            actor=actor, reason=reason, importance=importance, expires_at=expires_at,
                            expected_vuid=expected_vuid, workspace_path=workspace_path,
                            visibility=visibility_value(visibility) if visibility is not None else None,
-                           pinned=flag(pinned, "pinned") if pinned is not None else None)
+                           pinned=flag(pinned, "pinned") if pinned is not None else None,
+                           constraint_level=constraint_level, state=state, review_after=review_after, evidence=evidence)
 
     def promote_memory(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
                        body=None, tags=None, importance=None, pinned=None, actor="user", reason=None,
-                       archive_source=False, request_id=None, sync=True):
+                       archive_source=False, request_id=None, sync=True, expected_visibility=None):
         item = dict(action="promote", source_mid=source_mid, expected_vuid=expected_vuid,
                     target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
                     tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
                     archive_source=archive_source)
+        if expected_visibility is not None:
+            item["expected_visibility"] = visibility_value(expected_visibility)
         return self._write("promote", item=item, request_id=request_id, sync=sync)
 
     def move_scope(self, source_mid, expected_vuid, target_scope, *, kind=None, slot=None, title=None,
                    body=None, tags=None, importance=None, pinned=None, actor="human", reason=None,
-                   archive_source=True, request_id=None, sync=True):
+                   archive_source=True, request_id=None, sync=True, expected_visibility=None):
         if pinned is not None and type(pinned) is not bool:
             invalid("pinned 必须为布尔值")
         item = dict(action="move_scope", source_mid=source_mid, expected_vuid=expected_vuid,
                     target_scope=target_scope, kind=kind, slot=slot, title=title, body=body,
                     tags=tags, importance=importance, pinned=pinned, actor=actor, reason=reason,
                     archive_source=archive_source)
+        if expected_visibility is not None:
+            item["expected_visibility"] = visibility_value(expected_visibility)
         return self._write("move_scope", item=item, request_id=request_id, sync=sync)
 
     def preview_import(self, raw_payload, **options):
         from .importer import preview_import
         return preview_import(self.db, raw_payload, **options)
 
-    def apply_import(self, items):
+    def apply_import(self, items, *, request_id=None):
         from .importer import apply_import
-        return apply_import(self, items)
+        return apply_import(self, items, request_id=request_id)
 
     def _scope(self, conn, scope, workspace_path):
         state = self.local_state.read_readonly() if workspace_path is not None else {}
-        return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+        return resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
 
     def _bind(self, resolution):
         if resolution["should_persist"]:
             self.local_state.record_scope_binding(resolution["workspace_dir"], resolution["scope"],
                                                   expected=resolution["binding_basis"])
 
-    def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, **payload):
+    @contextmanager
+    def _request_writer(self, key, digest, force, token, retractions):
+        # 普通记忆无需启动圆桌或等待它的锁。只有命中预留时才退出主库事务，再按收尾顺序取锁。
+        if token is None:
+            with self.db.write() as conn:
+                ordinary = key is None or not receipts.reservation(conn, key)
+                if ordinary:
+                    yield conn, None
+            if ordinary:
+                self._publish_retractions(retractions)
+                return
+        from .roundtable.store import claim_memory
+        with claim_memory(self, key, digest, force, token) as writer:
+            yield writer
+        self._publish_retractions(retractions)
+
+    def _publish_retractions(self, retractions):
+        if retractions and self.archive.path.exists():
+            # 主库事务已提交。副库的一次事务发布本次纠错涉及的全部指纹。
+            archive = self.archive
+            with archive._write() as db:
+                for target, fingerprint, reason in retractions:
+                    archive._stone(db, "retracted_belief", target, fingerprint, reason)
+
+    @staticmethod
+    def _before_retraction(conn, mid):
+        return conn.execute("""SELECT m.slot,m.archived_at,v.vuid,v.title,v.body FROM memory m
+            JOIN current_version v USING(mid) WHERE mid=?""", (mid,)).fetchone()
+
+    @staticmethod
+    def _retractions(conn, operation, mid, old):
+        from .archive import RETRACTED_DERIVATION, RETRACTED_VERSION, _hash
+
+        target = old["slot"] or mid
+        fingerprint = _hash(old["body"])
+        derived = (target, fingerprint, RETRACTED_DERIVATION)
+        if operation == "archive":
+            # 归档可撤销。保留对旧会话线索的撤回，恢复时仍可展示主库正文。
+            return [derived] if not old["archived_at"] else []
+        new = conn.execute("""SELECT v.title,v.body,m.state FROM current_version v
+            JOIN memory m USING(mid) WHERE mid=?""", (mid,)).fetchone()
+        if (old["title"], old["body"]) != (new["title"], new["body"]) or new["state"] in ("rejected", "deferred"):
+            return [derived, (old["vuid"], fingerprint, RETRACTED_VERSION)]
+        return []
+
+    def _write(self, operation, *, request_id, sync, workspace_path=None, force=False, expected_meta=None,
+               finalize_token=None, _required_edges=None, **payload):
         # 延迟初始化的实例也必须在写锁外取得设备身份。
         if self._device_id is None:
             self._device_id = self.local_state.read()["device_id"]
         lock = nullcontext()
+        digest = None
+        if finalize_token is not None and request_id is None:
+            invalid("执行收尾计划需要原请求标识")
         if request_id is not None:
             request_id = line(request_id, "request_id")
-            try:
-                # 未用新增参数时保持 v3 request_log 的签名与重试语义。
-                defaults = dict(expected_vuid=None, visibility="shareable", pinned=0,
-                                must_do=None, optional_suggestions=None)
-                if operation == "supersede" or (operation == "handoff" and (
-                        payload["expected_vid"] is not None or payload["expected_vuid"] is not None)):
-                    defaults.update(visibility=None, pinned=None)
-                params = {k: v for k, v in payload.items() if k not in defaults or v != defaults[k]}
-                # force 仅控制预检。工作区在隐式解析时才是写入目标的一部分。
-                if operation in ("record", "handoff") and payload["scope"] is None:
-                    params["workspace_path"] = workspace_path
-                digest = hashlib.sha256(compact([operation, params]).encode()).hexdigest()
-            except (TypeError, ValueError):
-                invalid("参数必须可编码为 JSON")
+            digest = receipts.request_digest(operation, payload, workspace_path, expected_meta=expected_meta)
             # 同一请求的并发调用等待首次同步结果。锁不占用 SQLite 写者。
             offset = int(hashlib.sha256(request_id.encode()).hexdigest()[:6], 16)
             lock = file_lock(self.db.directory / "request.lock", offset=offset)
         with lock:
-            with self.db.write() as conn:
-                if request_id is not None:
-                    replay = conn.execute("SELECT payload_hash,result_json FROM request_log "
-                                          "WHERE request_id=?", (request_id,)).fetchone()
-                    if replay:
-                        if replay[0] != digest:
-                            raise HubError("IDEMPOTENCY_CONFLICT", "request_id 已用于其他参数")
-                        return json.loads(replay[1])
+            # 与拉取、改计划、接替互斥到主库提交为止。视图同步绝不占用收尾锁。
+            retractions = []
+            with self._request_writer(request_id, digest, force, finalize_token, retractions) as (conn, sources):
+                if request_id is not None and sources is None:
+                    saved = receipts.lookup(conn, request_id, digest)
+                    if saved is not None:
+                        result = receipts.replay(conn, saved)
+                        retractions.extend(saved.get("_retractions", ()))
+                        if workspace_path and (saved.get("_alignment") or saved.get("scope_alignment")):
+                            current = conn.execute("""SELECT scope FROM memory WHERE mid=?
+                                AND archived_at IS NULL AND visibility='shareable'""", (result["mid"],)).fetchone()
+                            if current:
+                                result.update(_alignment(self._scope(conn, current[0], workspace_path)))
+                        return result
+                if expected_meta is not None:
+                    current = conn.execute("SELECT * FROM memory WHERE mid=?", (_check_mid(payload["mid"]),)).fetchone()
+                    if not current or meta_revision(current) != expected_meta:
+                        raise HubError("VERSION_CONFLICT", "记忆范围或属性已变更，请刷新后重新确认")
+                if _required_edges and not _required_edges <= lineage.source_edges(conn, payload["mid"]):
+                    raise HubError("VERSION_CONFLICT", "派生来源已变化，请先核对快照")
                 index_only = False
+                effects = None
+                old = None
+                if operation == "supersede" or (operation == "archive" and payload["archived"]):
+                    old = self._before_retraction(conn, payload["mid"])
                 if operation == "archive":
                     result, index_only = self._archive(conn, workspace_path=workspace_path, **payload)
                     resolution = None
@@ -314,22 +462,39 @@ class Service:
                     report = dict(warnings=[])
                     action, fields, archive_mid = prepare_item(conn, payload["item"], applying=True, report=report)
                     # 导入会补齐继承的可见性，不能把它误作显式调权并推进元数据时钟。
-                    if action == "supersede" and fields["visibility"] == report["current_visibility"]:
-                        del fields["visibility"]
+                    if action == "supersede":
+                        old = self._before_retraction(conn, fields["mid"])
+                        if fields["visibility"] == report["current_visibility"]:
+                            del fields["visibility"]
                     result = self._append(conn, action, **fields)
+                    effects = []
+                    if payload["item"]["action"] in ("promote", "move_scope"):
+                        effects.append(dict(mid=payload["item"]["source_mid"], vuid=payload["item"]["expected_vuid"]))
+                        lineage.link(conn, result["mid"], **effects[-1])
                     if archive_mid:
                         stamp = now()
                         conn.execute("""UPDATE memory SET archived_at=?,meta_updated_at=?,meta_device=?
                                         WHERE mid=?""", (stamp, stamp, self.device_id, archive_mid))
+                        effects[-1].update(archived_at=stamp, meta_updated_at=stamp, meta_device=self.device_id)
                     result["visibility"] = report["effective_visibility"]
                     resolution = None
                 else:
                     result, resolution = self._write_scoped(conn, operation, payload, workspace_path, force)
                 if result.get("status") == "near_duplicate":
                     return result
+                if old is not None:
+                    retractions.extend(self._retractions(conn, operation, result["mid"], old))
                 if request_id is not None:
-                    conn.execute("INSERT INTO request_log VALUES(?,?,?,?)",
-                                 (request_id, digest, compact(result), now()))
+                    if sources is not None:
+                        for mid, vuid in sources:
+                            lineage.link(conn, result["mid"], mid, vuid)
+                        if any(mid == result["mid"] for mid, _ in sources):
+                            # 计划自身续写背景后，仅允许同一组来源按本次确切的新版本继续。
+                            effects = [dict(mid=mid, vuid=result["vuid"] if mid == result["mid"] else vuid)
+                                       for mid, vuid in sources]
+                        conn.execute("DELETE FROM request_log WHERE request_id=? AND payload_hash='reserved'", (request_id,))
+                    saved = result | {"_retractions": retractions} if retractions else result
+                    receipts.save(conn, request_id, digest, saved, effects=effects)
             fault("committed")
             try:
                 if resolution:
@@ -342,8 +507,14 @@ class Service:
             if request_id is not None and ("binding_status" in result or result["sync_status"] == "synced"):
                 try:
                     with self.db.write() as conn:
-                        conn.execute("UPDATE request_log SET result_json=? WHERE request_id=?",
-                                     (compact(result), request_id))
+                        # 同步期间云盘可能重排 vid，不能把旧版号或待核状态整份覆盖。
+                        changes = {k: result[k] for k in ("binding_status", "sync_status") if k in result}
+                        row = conn.execute("""UPDATE request_log SET result_json=json_patch(result_json,?)
+                            WHERE request_id=? AND payload_hash=? AND json_extract(result_json,'$._unverified') IS NULL
+                            RETURNING json_extract(result_json,'$.vid')""",
+                                           (compact(changes), request_id, digest)).fetchone()
+                        if row:
+                            result["vid"] = row[0]
                 except (HubError, OSError, sqlite3.Error):
                     logging.exception("记忆已提交，未能更新请求回放状态")
             return result
@@ -371,7 +542,7 @@ class Service:
         else:
             scope = payload["scope"]
         state = self.local_state.project_snapshot() if operation == "handoff" or workspace_path is not None else {}
-        resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+        resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
         if operation != "supersede":
             payload["scope"] = line(resolution["scope"], "scope")
         result = self._append(conn, operation, check_duplicates=operation == "record" and not force, **payload)
@@ -382,10 +553,18 @@ class Service:
     def _append(self, conn, operation, *, title, body, tags, importance, actor, reason, expires_at,
                 scope=None, kind=None, slot=None, task=None, mid=None, expected_vid=None,
                 expected_vuid=None, visibility=None, pinned=None, archived_at=None, check_duplicates=False,
-                must_do=None, optional_suggestions=None):
+                must_do=None, optional_suggestions=None, constraint_level=None, state=None,
+                review_after=None, evidence=None):
         from .search import find_near_duplicates, index_version
 
         created = now()
+        if constraint_level is not None and constraint_level not in LEVELS:
+            invalid("未知的 constraint_level")
+        if state is not None and state not in STATES:
+            invalid("未知的 state")
+        if constraint_level is not None:
+            pinned = int(constraint_level != "none")
+        evidence_raw = evidence_json(evidence) if evidence is not None else None
         parent_vuid = None
         continuing = expected_vid is not None or expected_vuid is not None
         if operation != "supersede":
@@ -401,16 +580,25 @@ class Service:
         if operation == "supersede" or continuing:
             if operation == "supersede":
                 _check_mid(mid)
-            old = conn.execute("SELECT v.*,m.visibility,m.pinned FROM current_version v JOIN memory m USING(mid) "
+            old = conn.execute("SELECT v.*,m.visibility,m.pinned,m.constraint_level,m.state "
+                               "FROM current_version v JOIN memory m USING(mid) "
                                "WHERE mid=?", (mid,)).fetchone()
             _check_version(old, expected_vid, expected_vuid)
             expected_vid, parent_vuid = old["vid"], old["vuid"]
-            if operation == "supersede" and old["visibility"] == "private" and visibility == "shareable":
+            if old["visibility"] == "private" and visibility == "shareable":
                 invalid("续写不能将 private 放宽为 shareable")
-            if visibility is not None or pinned is not None:
+            if constraint_level is None and pinned is not None:
+                if old["constraint_level"] == "redline":
+                    pinned = None
+                else:
+                    constraint_level = "core" if pinned else "none"
+            if visibility is not None or pinned is not None or state is not None:
                 conn.execute("""UPDATE memory SET visibility=coalesce(?,visibility), pinned=coalesce(?,pinned),
+                                constraint_level=coalesce(?,constraint_level),state=coalesce(?,state),
                                 meta_updated_at=?,meta_device=? WHERE mid=?""",
-                             (visibility, pinned, created, self.device_id, mid))
+                             (visibility, pinned, constraint_level, state, created, self.device_id, mid))
+                if visibility == "private" and old["visibility"] != "private":
+                    lineage.propagate(conn)
             rev = old["rev"] + 1
             if title is None:
                 title = old["title"]
@@ -422,6 +610,10 @@ class Service:
                 importance = old["importance"]
             if expires_at is None:
                 expires_at = old["expires_at"]
+            if review_after is None:
+                review_after = old["review_after"]
+            if evidence_raw is None:
+                evidence_raw = old["evidence_json"]
         else:
             if kind not in KINDS:
                 invalid("未知的记忆类型")
@@ -443,7 +635,8 @@ class Service:
                        body=validate_body(body), tags_json=compact(validate_tags(tags)),
                        importance=weight(importance), actor=line(actor, "actor"), reason=reason,
                        created_at=created, expires_at=expiration(expires_at), vuid=str(uuid.uuid4()),
-                       parent_vuid=parent_vuid, origin_device=self.device_id)
+                       parent_vuid=parent_vuid, origin_device=self.device_id,
+                       review_after=expiration(review_after, "review_after"), evidence_json=evidence_raw or "[]")
         if rev == 1:
             if check_duplicates:
                 candidates = find_near_duplicates(conn, scope, kind, version["title"], version["body"])
@@ -452,16 +645,17 @@ class Service:
                                 hint="请核对已有记忆，确认新增可用 force=true 重试。")
             inserted = conn.execute("""
                 INSERT INTO memory(mid,scope,kind,slot,created_at,archived_at,visibility,pinned,
-                                   meta_updated_at,meta_device) VALUES(?,?,?,?,?,?,?,?,?,?)
+                                   meta_updated_at,meta_device,constraint_level,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(scope,kind,slot) WHERE archived_at IS NULL DO NOTHING
-            """, (mid, scope, kind, slot, created, archived_at, visibility, pinned, created, self.device_id))
+            """, (mid, scope, kind, slot, created, archived_at, visibility, pinned, created, self.device_id,
+                  constraint_level or ("core" if pinned else "none"), state or "active"))
             if not inserted.rowcount:
                 raise HubError("SLOT_CONFLICT", "槽位已占用，请按当前 vid 续写")
         vid = conn.execute("""
             INSERT INTO version(mid,rev,supersedes,title,body,tags_json,importance,
-                                actor,reason,created_at,expires_at,vuid,parent_vuid,origin_device)
+                                actor,reason,created_at,expires_at,vuid,parent_vuid,origin_device,review_after,evidence_json)
             VALUES(:mid,:rev,:supersedes,:title,:body,:tags_json,:importance,
-                   :actor,:reason,:created_at,:expires_at,:vuid,:parent_vuid,:origin_device)
+                   :actor,:reason,:created_at,:expires_at,:vuid,:parent_vuid,:origin_device,:review_after,:evidence_json)
             """, version).lastrowid
         fault("inserted")
         index_version(conn, dict(version, vid=vid), expected_vid)
@@ -472,7 +666,7 @@ class Service:
                     origin_device=self.device_id, sync_status="pending")
 
     def archive_memory(self, mid, archived, *, expected_vid=None, expected_vuid=None, actor="agent",
-                       reason="", workspace_path=None, request_id=None, sync=True):
+                       reason="", workspace_path=None, request_id=None, sync=True, expected_meta=None):
         _check_mid(mid)
         if type(archived) is not bool:
             invalid("archived 必须为布尔值")
@@ -481,16 +675,20 @@ class Service:
             invalid("reason 必须为文本")
         return self._write("archive", request_id=request_id, sync=sync, workspace_path=workspace_path,
                            mid=mid, archived=archived, expected_vid=expected_vid, expected_vuid=expected_vuid,
-                           actor=actor, reason=reason)
+                           actor=actor, reason=reason, expected_meta=expected_meta)
 
     def _archive(self, conn, *, mid, archived, expected_vid, expected_vuid, actor, reason, workspace_path):
-        old = conn.execute("""SELECT m.scope,m.archived_at,m.meta_updated_at,m.meta_device,
+        old = conn.execute("""SELECT m.scope,m.archived_at,m.meta_updated_at,m.meta_device,m.visibility,
+                              m.constraint_level,m.state,
                               v.vid,v.vuid,v.rev,v.parent_vuid,v.origin_device
                               FROM memory m JOIN current_version v USING(mid) WHERE mid=?""", (mid,)).fetchone()
         _check_version(old, expected_vid, expected_vuid)
         resolution = self._scope(conn, old["scope"], workspace_path)
         changed = (old["archived_at"] is not None) != archived
         result = dict(old, mid=mid, sync_status="pending", **_alignment(resolution))
+        if result.pop("visibility") == "private":
+            result.pop("scope")
+            result.pop("scope_alignment", None)
         if changed:
             stamp = now()
             result.update(archived_at=stamp if archived else None, meta_updated_at=stamp, meta_device=self.device_id)
@@ -515,29 +713,48 @@ class Service:
     def set_pinned(self, mid, pinned):
         return self._metadata(mid, "pinned", flag(pinned, "pinned"))
 
-    def set_visibility(self, mid, visibility):
-        return self._metadata(mid, "visibility", visibility_value(visibility))
+    def set_visibility(self, mid, visibility, *, expected_vuid=None, expected_meta=None):
+        visibility = visibility_value(visibility)
+        if visibility == "shareable" or expected_meta is not None or expected_vuid is not None:
+            if not is_uuid4(expected_vuid) or not isinstance(expected_meta, str) or not expected_meta:
+                invalid("更改共享需要当前正文和元数据修订，请刷新后确认")
+        return self._metadata(mid, "visibility", visibility, expected_vuid, expected_meta)
 
-    def _metadata(self, mid, column, value):
+    def _metadata(self, mid, column, value, expected_vuid=None, expected_meta=None):
         from .sync import Sync
 
         _check_mid(mid)
         device = self.device_id
         with self.db.write() as conn:
+            if expected_vuid is not None:
+                current = conn.execute("""SELECT m.*,v.vid,v.vuid FROM memory m
+                    JOIN current_version v USING(mid) WHERE m.mid=?""", (mid,)).fetchone()
+                _check_version(current, None, expected_vuid)
+                if meta_revision(current) != expected_meta:
+                    raise HubError("VERSION_CONFLICT", "可见性或其他属性已变更，请刷新后重新确认")
+                if column == "visibility" and value == "shareable":
+                    lineage.check_share(conn, mid)
             stamp = now()
             if column == "archived_at":
                 value = stamp if value else None
             try:
+                assignment = f"{column}=:value"
+                if column == "pinned":
+                    assignment = """pinned=CASE WHEN constraint_level='redline' THEN 1 ELSE :value END,
+                        constraint_level=CASE WHEN constraint_level='redline' THEN 'redline'
+                                              WHEN :value THEN 'core' ELSE 'none' END"""
                 row = conn.execute(f"""
-                    UPDATE memory SET {column}=?,meta_updated_at=?,meta_device=? WHERE mid=?
-                    RETURNING mid,archived_at,visibility,pinned,meta_updated_at,meta_device
-                """, (value, stamp, device, mid)).fetchone()
+                    UPDATE memory SET {assignment},meta_updated_at=:stamp,meta_device=:device WHERE mid=:mid
+                    RETURNING mid,archived_at,visibility,pinned,meta_updated_at,meta_device,constraint_level,state
+                """, dict(value=value, stamp=stamp, device=device, mid=mid)).fetchone()
             except sqlite3.IntegrityError as exc:
                 if column == "archived_at" and exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_UNIQUE:
                     raise HubError("SLOT_CONFLICT", "无法恢复，活跃槽位已被占用") from exc
                 raise
             if row is None:
                 raise HubError("NOT_FOUND", "记忆不存在")
+            if column == "visibility" and value == "private":
+                lineage.propagate(conn)
         # 元数据由检索时的 JOIN 读取。只刷新目录，不回写或覆盖 Markdown 手改。
         try:
             Sync(self).refresh_index()
@@ -546,30 +763,49 @@ class Service:
             return dict(row, sync_status="pending")
         return dict(row, sync_status="synced")
 
+    def _transfer_file(self, path):
+        path = checked_path(self.runtime.external(path))
+        if (not self.runtime.isolated and not path.is_relative_to(self.root)
+                or overlaps(path, self.runtime.install_root)
+                or any(path.is_relative_to(self.root / name) for name in ("data", "views", "integrations"))):
+            invalid("本机迁移文件须在用户目录内，不能写入程序或活数据区")
+        return path
+
     def export_jsonl(self, path):
         """本地迁移文件保留全部记忆的当前版，含私有、过期和归档项。"""
-        path = project_path(Path(path))
+        path = self._transfer_file(path)
         count = 0
         with self.db.read() as conn, path.open("x", encoding="utf-8", newline="\n") as stream:
             for row in conn.execute("""
                 SELECT m.scope,m.kind,m.slot,m.created_at AS memory_created_at,
-                       m.archived_at,m.visibility,m.pinned,m.meta_updated_at,m.meta_device,v.*
+                       m.archived_at,m.visibility,m.pinned,m.meta_updated_at,m.meta_device,m.constraint_level,m.state,v.*
                 FROM memory m JOIN current_version v USING(mid) ORDER BY v.vid
             """):
                 item = dict(row)
                 item["tags"] = json.loads(item.pop("tags_json"))
+                item["evidence"] = json.loads(item.pop("evidence_json"))
                 stream.write(compact(item) + "\n")
                 count += 1
         return {"exported": count, "path": str(path)}
 
-    def import_jsonl(self, path):
-        """整批提交。仅接收内容和治理字段，源库的标识和父链不参与本库写入。"""
+    def import_jsonl(self, path, *, request_id=None):
+        """整批提交。为新记录独立分配标识，旧标识仅用于核对本机来源与共享限制。"""
+        from .catalog import open_file
         from .cloud import _aliases
         from .sync import Sync
 
-        path = project_path(Path(path))
-        mids, collisions = [], []
-        with path.open("rb") as stream, self.db.write() as conn:
+        path = self._transfer_file(path)
+        mids, collisions, effects = [], [], []
+        with open_file(path) as stream, self.db.write() as conn:
+            if request_id is not None:
+                request_id = line(request_id, "request_id")
+                digest = receipts.request_digest("import_jsonl", {"sha256": hashlib.file_digest(stream, "sha256").hexdigest()})
+                stream.seek(0)
+                saved = receipts.lookup(conn, request_id, digest)
+                if saved is not None:
+                    # 回放只报告本批结果，不返回旧槽位名称或同步异常中的路径。
+                    return dict(imported=saved["imported"], slot_conflicts=[
+                        dict(line=row["line"], mid=row["mid"]) for row in saved["slot_conflicts"]])
             aliases = _aliases(conn)
             for number, raw in enumerate(stream, 1):
                 try:
@@ -581,9 +817,14 @@ class Service:
                                   title=item["title"], body=item["body"], tags=item.get("tags"),
                                   importance=item.get("importance", 0.5), actor=item.get("actor", "user"),
                                   reason=item.get("reason", ""), expires_at=item.get("expires_at"),
+                                  constraint_level=item.get("constraint_level"), state=item.get("state"),
+                                  review_after=item.get("review_after"), evidence=item.get("evidence"),
                                   archived_at=expiration(item.get("archived_at")),
                                   visibility=visibility_value(item.get("visibility", "shareable")),
                                   pinned=flag(item.get("pinned", 0), "pinned"))
+                    source = lineage.import_source(conn, item)
+                    if source == "private":
+                        params["visibility"] = "private"
                     try:
                         result = self._append(conn, "record", **params)
                     except HubError as exc:
@@ -592,11 +833,22 @@ class Service:
                         params["archived_at"] = now()
                         result = self._append(conn, "record", **params)
                         collisions.append(dict(line=number, mid=result["mid"], slot=params["slot"]))
+                    if source is not None:
+                        lineage.link(conn, result["mid"], item["mid"], item["vuid"])
                     mids.append(result["mid"])
+                    if request_id is not None:
+                        effect = dict(mid=result["mid"], vuid=result["vuid"])
+                        if params["archived_at"] is not None:
+                            effect.update(conn.execute("""SELECT archived_at,meta_updated_at,meta_device
+                                FROM memory WHERE mid=?""", (result["mid"],)).fetchone())
+                        effects.append(effect)
                 except (KeyError, ValueError, OverflowError, HubError) as exc:
                     if isinstance(exc, HubError) and exc.code != "INVALID_ARGUMENT":
                         raise
                     invalid(f"JSONL 第 {number} 行无效，{exc}")
+            if request_id is not None:
+                receipts.save(conn, request_id, digest, dict(imported=len(mids), slot_conflicts=collisions),
+                              effects=effects)
         # 只发布本批记忆，避免顺带导入目标库其他文件的未提交手改。
         report = dict(imported=len(mids), slot_conflicts=collisions)
         if mids:
@@ -630,13 +882,53 @@ class Service:
         from .context_pack import airdrop_active_brief
         return airdrop_active_brief(self.db, target_dir, **options)
 
-    def recall(self, scope=None, query="", *, workspace_path=None, **options):
+    def recall(self, scope=None, query="", *, workspace_path=None, mode="normal", detail="full",
+               session_id=None, actor_instance=None, track_usage=True, _agent=None, **options):
         from .search import recall
+        from .briefing import delivery, delivered, suggestion
+        if type(track_usage) is not bool:
+            invalid("track_usage 必须为布尔值")
+        instance = _agent if actor_instance is None else line(actor_instance, "actor_instance")
         state = self.local_state.project_snapshot()
-        with self.db.read_strict() as conn:
-            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
-            return recall(conn, resolution["scope"], query, extra_meta=_alignment(resolution),
-                          archived_scopes=state["archived_scopes"], **options)
+        tombstones = self.archive.tombstone_filter()
+        # 先通过 read_strict 的退出校验，再提交本轮下发记录。
+        with ExitStack() as stack:
+            with self.db.read_strict() as conn:
+                resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
+                                           paths=self.runtime)
+                receipt = stack.enter_context(delivery(self, instance, session_id, resolution["scope"], mode))
+                seen = receipt.get("seen", ())
+                partial = None
+                if detail == "full" and session_id is not None:
+                    partial = dict(receipt.get("partial_full", {}))
+                    seen = sorted(set(seen).difference(receipt.get("summary_only", ()), partial))
+                extra = _alignment(resolution)
+                budget = options.get("token_budget", 4096)
+                if isinstance(query, str) and type(budget) is int and budget >= 1024:
+                    hint = suggestion(self, resolution["scope"], query, mode, receipt)
+                    if hint and len(compact(hint).encode()) <= budget // 3:
+                        extra["dormant"] = hint
+                result = recall(conn, resolution["scope"], query, extra_meta=extra,
+                                archived_scopes=state["archived_scopes"], mode=mode, detail=detail,
+                                exclude_vuids=seen, tombstones=tombstones, partial_full=partial, **options)
+                if _agent and mode != "independent":
+                    self._relay_hint(conn, resolution, result, _agent)
+                if partial is not None:
+                    receipt["partial_full"] = partial
+                delivered(receipt, result, detail=detail)
+        if self._writable and track_usage and options.get("reference_time") is None and result["items"]:
+            # 查询连接已经关闭，统计失败不影响召回，也不把旧版本的命中记到新版本。
+            try:
+                with self.db.write(timeout=0.1) as conn:
+                    stamp = now()
+                    conn.executemany("""INSERT INTO memory_usage(mid,last_recalled_at,recall_count)
+                        SELECT mid,?,1 FROM current_version WHERE vuid=?
+                        ON CONFLICT(mid) DO UPDATE SET last_recalled_at=excluded.last_recalled_at,
+                                                      recall_count=recall_count+1""",
+                        ((stamp, item["vuid"]) for item in result["items"] if not item["is_superseded"]))
+            except (HubError, OSError, sqlite3.Error):
+                logging.warning("已跳过本次召回热度统计")
+        return result
 
     def browse(self, *, scope=None, workspace_path=None, query="", kinds=None, actor=None, status=None, limit=50,
                include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
@@ -644,7 +936,8 @@ class Service:
         from .search import browse
         state = self.local_state.project_snapshot()
         with (self.db.read_strict() if strict else self.db.read()) as conn:
-            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)["scope"]
+            scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
+                                  paths=self.runtime)["scope"]
             if workspace_path is not None:
                 scope = line(scope, "工作区作用域")
             return browse(conn, scope=scope, query=query, kinds=kinds, limit=limit,
@@ -673,16 +966,25 @@ class Service:
             items = []
             for row in conn.execute(f"""
                 SELECT m.scope, m.kind, m.slot, m.archived_at, m.visibility, m.pinned,
-                       m.meta_updated_at, m.meta_device, v.*, n.vid AS superseded_by_vid
+                       m.meta_updated_at, m.meta_device, m.constraint_level, m.state, v.*, n.vid AS superseded_by_vid
                 FROM version v JOIN memory m ON m.mid=v.mid
                 LEFT JOIN version n ON n.supersedes=v.vid WHERE {where}
                 ORDER BY v.vid DESC LIMIT ?
                 """, (*args, limit)):
                 item = dict(row)
+                item["meta_revision"] = meta_revision(row)
+                item["evidence"] = json.loads(item.pop("evidence_json"))
                 item["tags"] = json.loads(item.pop("tags_json"))
                 item["is_superseded"] = row["superseded_by_vid"] is not None
                 items.append(item)
         return {"items": items, **_alignment(resolution)}
+
+    def _relay_binding(self, scope, old_path=None):
+        from .history import History
+        try:
+            History(self).binding_changed(scope, old_path)
+        except (HubError, OSError, sqlite3.Error):
+            logging.warning("项目绑定已提交，接力状态待重新核验")
 
     def create_project(self, display_name, workspace_path=None):
         from .cloud import _aliases
@@ -690,7 +992,7 @@ class Service:
         name = line(display_name, "display_name")
         if is_reserved_scope(name):
             invalid("项目不能使用保留作用域名称")
-        path = validate_project_path(workspace_path) if workspace_path is not None else None
+        path = validate_project_path(workspace_path, paths=self.runtime) if workspace_path is not None else None
         device = self.device_id
         snapshot = self.local_state.project_snapshot()
         with self.db.write() as conn:
@@ -701,7 +1003,7 @@ class Service:
                 number += 1
                 suffix = f"-{number}"
                 scope = name[:256 - len(suffix)] + suffix
-            context = _binding_check(conn, snapshot, scope, path)
+            context = _binding_check(conn, snapshot, scope, path, self.runtime)
             stamp = project_stamp(snapshot)
             conn.execute("INSERT INTO scope_meta(scope,display_name,updated_at,updated_device) VALUES(?,?,?,?)",
                          (scope, name, stamp, device))
@@ -711,6 +1013,8 @@ class Service:
                                                               created_at=stamp)
         except (HubError, OSError):
             applied = False
+        if applied and path:
+            self._relay_binding(scope)
         return dict(scope=scope, receipt=receipt, status="ok" if applied else "pending")
 
     def update_project_prefs(self, scope, **changes):
@@ -733,6 +1037,10 @@ class Service:
         return dict(result, former_name=(name and name[0]) or scope, old_paths=paths, new_paths=paths.copy(),
                     actors=actors)
 
+    def _active_sql(self, conn):
+        from .search import active_sql
+        return active_sql(conn, self.archive.tombstone_filter())
+
     def active_handoffs(self, scope):
         """恢复弹窗读取整个项目的当前交接，不受首页分页限制。"""
         scope = line(scope, "scope")
@@ -740,11 +1048,10 @@ class Service:
         with self.db.read_strict() as conn:
             scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=None)["scope"]
             archived = scope in state["archived_scopes"]
-            return [dict(row, scope_archived=archived) for row in conn.execute("""
+            return [dict(row, scope_archived=archived) for row in conn.execute(f"""
                 SELECT m.mid,m.scope,m.slot,v.title,v.vuid,v.created_at
                 FROM memory m JOIN current_version v USING(mid)
-                WHERE m.scope=? AND m.kind='handoff' AND m.archived_at IS NULL
-                  AND (v.expires_at IS NULL OR v.expires_at>?)
+                WHERE m.scope=? AND m.kind='handoff' AND {self._active_sql(conn)}
                 ORDER BY v.created_at DESC,v.vid DESC
             """, (scope, now()))]
 
@@ -812,7 +1119,7 @@ class Service:
         """old_path 为空表示增绑，workspace_path 为空表示仅解绑指定路径。"""
         scope = line(scope, "scope")
         old = project_path_key(old_path) if old_path is not None else None
-        path = validate_project_path(workspace_path) if workspace_path is not None else None
+        path = validate_project_path(workspace_path, paths=self.runtime) if workspace_path is not None else None
         if not old and not path:
             invalid("须指定旧路径或新路径")
         snapshot = self.local_state.project_snapshot()
@@ -820,9 +1127,11 @@ class Service:
             raise HubError("CONFLICT", "旧目录已不属于此项目")
         with self.db.read() as conn:
             _require_project(conn, snapshot, scope)
-            context = _binding_check(conn, snapshot, scope, path)
+            context = _binding_check(conn, snapshot, scope, path, self.runtime)
         if not self.local_state.change_project_binding(scope, snapshot, old_path=old, path=path, context=context):
             raise HubError("CONFLICT", "目录归属或配置已变化")
+        if scope in snapshot["primary_workspace"] and snapshot["primary_workspace"][scope] == old:
+            self._relay_binding(scope, old)
         return dict(status="ok", scope=scope)
 
     def unbind_project(self, scope):
@@ -832,6 +1141,8 @@ class Service:
             _require_project(conn, snapshot, scope)
         if not self.local_state.change_project_binding(scope, snapshot, unbind_all=True):
             raise HubError("CONFLICT", "项目目录绑定已变化")
+        if primary := snapshot["primary_workspace"].get(scope):
+            self._relay_binding(scope, primary)
         return dict(status="ok", scope=scope)
 
     def can_remove(self, scope):
@@ -864,13 +1175,197 @@ class Service:
             applied = False
         return dict(scope=scope, status="ok" if applied else "pending")
 
-    def meta(self, *, scope=None, workspace_path=None):
+    def _relay_hint(self, conn, resolution, result, agent):
+        workspace, scope = resolution["workspace_dir"], resolution["scope"]
+        if not agent or not workspace or not scope:
+            return
+        from .history import History
+        hint = History(self).hint(workspace, scope, agent)
+        if not hint["available"]:
+            return
+        if "items" in result:
+            if result["items"] and conn.execute(f"""SELECT 1 FROM memory m JOIN current_version v USING(mid)
+                    WHERE m.scope=? AND m.kind='handoff' AND {self._active_sql(conn)}
+                    LIMIT 1""", (scope, now())).fetchone():
+                return
+        elif result["active_handoffs"]:
+            return
+        result["relay_hint"] = hint
+
+    def _compact_meta(self, conn, state, scope, workspace_path, agent, clock):
+
+        resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
+        resolution.pop("binding_basis", None)
+        name = resolution["scope"]
+        result = dict(schema_version=SCHEMA_VERSION, resolved_scope=name, scope_resolution=resolution,
+                      active_handoffs=[], constraints=[], pending_changes=[],
+                      relay_hint=dict(available=False, sources=[]), **_alignment(resolution))
+        if not name:
+            return result
+        from .search import LOCAL_SQL, tombstone_sql
+        allowed = tombstone_sql(conn, self.archive.tombstone_filter())
+        rows = conn.execute(f"""SELECT m.mid,m.kind,m.slot,m.constraint_level,m.state,v.vid,v.vuid,v.title,
+                v.review_after,v.expires_at,v.created_at
+            FROM memory m JOIN current_version v USING(mid)
+            WHERE m.scope=? AND m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)
+              AND {LOCAL_SQL} AND {allowed} AND (m.kind<>'handoff' OR m.state IN ('active','implemented'))
+              AND (m.kind='handoff' OR m.constraint_level<>'none' OR v.review_after<=?)
+            ORDER BY m.constraint_level DESC,v.created_at DESC,v.vid DESC""", (name, clock, clock))
+        for row in rows:
+            item = dict(row, scope_archived=name in state["archived_scopes"])
+            if row["kind"] == "handoff" and len(result["active_handoffs"]) < 5:
+                result["active_handoffs"].append(item)
+            if row["constraint_level"] != "none":
+                result["constraints"].append(item)
+            if row["review_after"] and row["review_after"] <= clock and len(result["pending_changes"]) < 10:
+                result["pending_changes"].append(dict(mid=row["mid"], vuid=row["vuid"], review_due=True))
+        self._relay_hint(conn, resolution, result, agent)
+        return result
+
+    def patrol_upsert_task(self, **fields):
+        from .patrols import upsert_task
+        return upsert_task(self, **fields)
+
+    def patrol_manage(self, action, *, task_id=None, changes=None):
+        from .patrols import manage
+        return manage(self, action, task_id=task_id, changes=changes)
+
+    def rule_propose_or_apply(self, **fields):
+        from .rules_writer import propose_or_apply
+        if not self._writable:
+            raise HubError("FORBIDDEN", "只读模式不能修改规则")
+        return propose_or_apply(self, **fields)
+
+    def refresh_timeline(self, *, cancel_event=None):
+        from .steward import builtin_config, builtin_result
+        if not self._writable or not builtin_config(self)["timeline"]["enabled"]:
+            return
+        try:
+            report = self.archive.refresh() if cancel_event is None else self.archive.refresh(cancel_event=cancel_event)
+        except Exception as exc:
+            builtin_result(self, "timeline", error=diagnostic_error(exc)["message"], backlog=1)
+            raise
+        if report["status"] != "cancelled":
+            failures = report["failures"]
+            reason = "；".join(f"{row['platform']}/{row['surface']}：{row['reason']}" for row in failures)
+            builtin_result(self, "timeline", error=reason or None, backlog=len(failures), failures=failures,
+                           runtime_state=report["status"])
+        return report
+
+    def steward_tick(self, *, cancel_event=None):
+        """后台空闲节拍，与手动请求共用同一入口。"""
+        if not self._writable:
+            raise HubError("FORBIDDEN", "只读模式不能执行后台任务")
+        if not self._steward_lock.acquire(blocking=False):
+            return dict(status="waiting")
+        try:
+            return self._steward_tick(cancel_event or threading.Event())
+        finally:
+            self._steward_lock.release()
+
+    def _steward_tick(self, cancel_event):
+        from . import prompts, steward
+        from .briefing import render_l0_pointer
+        from .dreaming import Dreaming
+        from .patrols import manage
+        config = steward.builtin_config(self)
+        report = {}
+        if not cancel_event.is_set() and config["timeline"]["enabled"] and self.archive.grants():
+            try:
+                report["timeline"] = self.refresh_timeline(cancel_event=cancel_event)
+            except (HubError, OSError, sqlite3.Error) as exc:
+                report["timeline"] = diagnostic_error(exc)
+        live = config["live_brief_sync"]
+        if not cancel_event.is_set() and live["enabled"]:
+            failures = []
+            report["live_brief_sync"] = {}
+            for host in live["hosts"]:
+                if cancel_event.is_set():
+                    return report
+                if prompts.resolve_host_layout(host).rules_file is None:
+                    report["live_brief_sync"][host] = "skipped_unsupported"
+                    continue
+                try:
+                    result = self.rule_propose_or_apply(host_id=host, zone="l0", change="routine",
+                        content=render_l0_pointer(self), reason="同步活跃简报导航", automatic=True)
+                    report["live_brief_sync"][host] = result["status"]
+                    if result["status"] == "proposed":
+                        failures.append(f"{host} 等待确认")
+                except (HubError, OSError, sqlite3.Error) as exc:
+                    failures.append(f"{host} {exc}")
+            steward.builtin_result(self, "live_brief_sync", error="，".join(failures) or None,
+                                   backlog=len(failures))
+        if not cancel_event.is_set() and config["dreaming"]["enabled"]:
+            from .coordination import read_state
+            dream = Dreaming(self, executor=steward.dream_executor(self, cancel_event=cancel_event))
+            failure = None
+            try:
+                state = dream.backfill(idle=lambda: not cancel_event.is_set() and steward.is_idle(self))
+            except Exception as exc:
+                state = read_state(dream.path) or {}
+                failure = diagnostic_error(exc)
+                state = dict(state, failure=failure)
+            steward.dreaming_result(self, failure=failure if "current_error" not in state else None)
+            report["dreaming"] = state
+        if not cancel_event.is_set():
+            report["custom_patrols"] = manage(self, "tick", cancel_event=cancel_event)
+        return report
+
+    def brief(self, scope=None, **options):
+        from .briefing import build_brief
+        if options.get("_agent") and "tier" not in options:
+            from .steward import builtin_config
+            live = builtin_config(self)["live_brief_sync"]
+            if live["enabled"] and options["_agent"] in live["hosts"]:
+                options["tier"] = live["tier"]
+        return build_brief(self, scope, **options)
+
+    def _pending_changes(self, scope):
+        from . import external_agent, patrols, rules_writer, steward
+
+        scopes = {"global", scope}
+        result = external_agent.pending_attention(self, scopes)
+        result.extend(steward.pending_attention(self, scopes))
+        result.extend(dict(source="patrol", proposal_id=item["entry_id"], reason="本地巡查提醒待确认")
+                      for item in patrols.manage(self, "list")["proposals"]
+                      if item.get("entry_id") and item.get("scope") in scopes | {None})
+        bindings = self.local_state.project_snapshot()["path_to_scope"]
+        result.extend(dict(source="rules", proposal_id=item["op_id"], reason="规则变更待确认")
+                      for item in rules_writer.proposals(self)
+                      if not item["workspace_path"] or bindings.get(project_path_key(item["workspace_path"])) == scope)
+        return result
+
+    def meta(self, *, scope=None, workspace_path=None, detail="full", _agent=None,
+             mode="normal", tier="compact", session_id=None, query="", actor_instance=None):
+        if detail not in ("compact", "full"):
+            invalid("未知的 meta detail")
         state = self.local_state.project_snapshot()
         clock = now()
+        if detail == "compact":
+            from .briefing import pending_once
+
+            with self.db.read_strict() as conn:
+                overview = self._compact_meta(conn, state, scope, workspace_path,
+                                              _agent if mode != "independent" else None, clock)
+            if self._writable or mode != "normal" or session_id is not None:
+                brief = self.brief(scope, workspace_path=workspace_path, mode=mode, tier=tier,
+                                   session_id=session_id, query=query, actor_instance=actor_instance, _agent=_agent)
+                versions = {item["vuid"] for item in brief["items"]}
+                for field in ("active_handoffs", "constraints", "pending_changes"):
+                    overview[field] = [r for r in overview[field] if r["vuid"] in versions]
+                overview["brief"] = brief
+            pending = overview["pending_changes"]
+            if mode != "independent":
+                pending = self._pending_changes(overview["resolved_scope"]) + pending
+            overview["pending_changes"] = pending_once(self, f"local-meta/{_agent or 'local'}", session_id, pending,
+                                                       persist=self._writable)
+            return overview
         with self.db.read_strict() as conn:
-            stats = {r["scope"]: dict(r) for r in conn.execute("""
-                SELECT m.scope, count(*) AS total,
-                       sum(m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)) AS active
+            if mode != "normal" or session_id is not None or query:
+                invalid("唤醒参数须配合 detail=compact")
+            active = self._active_sql(conn)
+            stats = {r["scope"]: dict(r) for r in conn.execute(f"""
+                SELECT m.scope, count(*) AS total, sum({active}) AS active
                 FROM memory m JOIN current_version v USING(mid) GROUP BY m.scope
             """, (clock,))}
             metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
@@ -889,24 +1384,28 @@ class Service:
                           required_slot_kinds=sorted(REQUIRED_SLOT), scopes=scopes)
             if scope is None and workspace_path is None:
                 return result
-            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path)
+            resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path, paths=self.runtime)
             resolution.pop("binding_basis", None)
             name = resolution["scope"]
             counts = dict.fromkeys(KINDS, 0)
             slots, handoffs = [], []
-            for row in conn.execute("""
-                SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at
+            for record in conn.execute(f"""
+                SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at,({active}) AS active
                 FROM memory m JOIN current_version v USING(mid)
                 WHERE m.scope=? AND m.archived_at IS NULL ORDER BY m.kind,m.slot
-            """, (name,)):
+            """, (clock, name)):
+                row = dict(record)
+                valid = row.pop("active")
                 if row["slot"] is not None:
-                    slots.append(dict(row))
-                if row["expires_at"] is None or row["expires_at"] > clock:
+                    slots.append(row)
+                if valid:
                     counts[row["kind"]] += 1
                     if row["kind"] == "handoff":
                         handoffs.append(dict(row, scope_archived=name in state["archived_scopes"]))
-            return dict(result, resolved_scope=name, scope_resolution=resolution, kind_counts=counts,
-                        active_handoffs=handoffs, slots=slots, **_alignment(resolution))
+            result.update(resolved_scope=name, scope_resolution=resolution, kind_counts=counts,
+                          active_handoffs=handoffs, slots=slots, **_alignment(resolution))
+            self._relay_hint(conn, resolution, result, _agent)
+            return result
 
     def merge_scope(self, source_scope, target_scope, *, dry_run=False):
         from .cloud import _aliases
@@ -1018,6 +1517,7 @@ class Service:
         with self.db.write() as conn:
             conn.execute("DELETE FROM fts_terms")
             conn.execute("DELETE FROM fts_tri")
+            conn.execute("DELETE FROM dedup_index")
             count = 0
             for row in conn.execute("SELECT * FROM current_version"):
                 index_version(conn, row)
@@ -1025,7 +1525,7 @@ class Service:
         return {"indexed": count}
 
     def verify(self):
-        from .search import index_differences
+        from .search import dedup_differences, index_differences
         with self.db.read_strict() as conn:
             checks = [row[0] for row in conn.execute("PRAGMA integrity_check")]
             fk = [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")]
@@ -1033,6 +1533,7 @@ class Service:
             memories = conn.execute("SELECT count(*) FROM memory").fetchone()[0]
             versions = conn.execute("SELECT count(*) FROM version").fetchone()[0]
             diff, content = index_differences(conn, current)
+            content["dedup_index"] = dedup_differences(conn)
             broken = invalid_parents(conn)
             bad_ids = sum(not is_uuid4(vuid) for vuid, in conn.execute("SELECT vuid FROM version"))
             state = conn.execute("SELECT int_val FROM hub_meta WHERE key='change_seq'").fetchone()

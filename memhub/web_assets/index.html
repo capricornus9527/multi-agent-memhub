@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MemHub · 个人 AI 记忆副驾</title>
+  <title>忆桥 MemoBridge · 个人 AI 记忆副驾</title>
   <link rel="icon" href="/assets/icon.ico">
   <link rel="stylesheet" href="/assets/app.css">
   <link rel="stylesheet" href="/assets/roundtable.css">
@@ -36,35 +36,33 @@
       <div class="brand">
         <img src="/assets/icon.ico" alt="" width="34" height="34">
         <div class="brand-text">
-          <strong>MemHub</strong>
+          <strong>忆桥 MemoBridge</strong>
           <span>个人 AI 记忆副驾</span>
         </div>
       </div>
 
       <nav class="nav" aria-label="主导航">
-        <button data-page="command" aria-current="page">
-          <svg><use href="#ic-send"/></svg>
-          <span class="nav-label"><strong>发给 AI</strong><small>打包背景与动态口令</small></span>
-        </button>
-        <button data-page="profile">
-          <svg><use href="#ic-user"/></svg>
-          <span class="nav-label"><strong>我的画像</strong><small>长期习惯与项目记忆</small></span>
-        </button>
-        <button data-page="tools">
-          <svg><use href="#ic-tools"/></svg>
-          <span class="nav-label"><strong>小工具库</strong><small>本机资料 · 桌面 · 扩展栏</small></span>
-        </button>
-        <button data-page="settings">
-          <svg><use href="#ic-settings"/></svg>
-          <span class="nav-label"><strong>设置与同步</strong><small>接入 AI · 云盘 · 维护</small></span>
-        </button>
+        <div class="nav-group nav-user">
+          <span class="nav-caption">我的内容</span>
+          <button data-page="projects" aria-current="page"><svg aria-hidden="true"><use href="#ic-folder"/></svg><strong>项目进展</strong></button>
+          <button data-page="profile"><svg aria-hidden="true"><use href="#ic-user"/></svg><strong>个人记忆</strong></button>
+        </div>
+        <div class="nav-group nav-system">
+          <span class="nav-caption">系统功能</span>
+          <button data-page="steward"><svg aria-hidden="true"><use href="#ic-spark"/></svg><strong>记忆管家</strong></button>
+          <button data-page="external"><svg aria-hidden="true"><use href="#ic-cloud"/></svg><strong>外部助手</strong></button>
+          <button data-page="platforms"><svg aria-hidden="true"><use href="#ic-tools"/></svg><strong>平台与 MCP</strong></button>
+          <button data-page="tools"><svg aria-hidden="true"><use href="#ic-settings"/></svg><strong>工具与设置</strong></button>
+        </div>
       </nav>
 
       <div class="sidebar-footer">
-        <div class="status-row">
+        <span id="sidebarVersion" class="hint"></span>
+        <button id="updateEntry" class="btn ghost sm" hidden>查看更新</button>
+        <button id="sidebarStatusBtn" type="button" class="status-row status-btn" title="查看当前运行与接入状态">
           <span id="onlineDot" class="dot"></span>
           <span id="sidebarStats">正在连接本机库…</span>
-        </div>
+        </button>
         <div class="theme-bar" role="group" aria-label="界面主题">
           <button data-theme-choice="auto" class="chip-sm">自动</button>
           <button data-theme-choice="light" class="chip-sm">浅色</button>
@@ -76,8 +74,8 @@
     <main class="workspace">
       <header class="topbar">
         <div class="topbar-title">
-          <h1 id="pageTitle">发给 AI</h1>
-          <p id="pageSub">选好这次要带的背景、习惯和共识，换个 AI 也能接着做</p>
+          <h1 id="pageTitle">项目进展</h1>
+          <p id="pageSub">查看活跃项目和近期对话</p>
         </div>
         <div class="topbar-actions">
           <button id="openQuickAdd" class="btn primary"><svg><use href="#ic-plus"/></svg>随手记一句</button>
@@ -85,8 +83,260 @@
         </div>
       </header>
 
+      <small id="oldVersionNotice" class="hint" role="status" hidden></small>
+      <div id="readonlyBanner" class="alert warn" role="alert" hidden>当前服务处于只读模式，配置修改与后台任务已暂停。如需修改设置，请以正常读写模式启动管理台。</div>
+      <section id="page-projects" class="page stack">
+        <div id="upgradeWelcome" class="banner" role="status" hidden></div>
+        <div id="projectNotices" class="banner" role="status" hidden></div>
+        <div id="projectHome" class="stack">
+          <button id="stableNotice" class="btn primary" hidden></button>
+          <article id="onboardingGuide" class="plate stack onboarding-card" hidden>
+            <div class="row between wrap gap-xs">
+              <div>
+                <h2>3 步配好忆桥，之后长年几乎不用再打开管理台</h2>
+                <p class="hint">配好 AI 工具接入与自动整理后，合上窗口缩进托盘即可在后台静默运转。</p>
+              </div>
+              <div class="row wrap gap-xs">
+                <button id="obCopyWizard" type="button" class="btn ghost sm">复制新手总向导</button>
+                <button id="dismissOnboarding" type="button" class="btn ghost sm">暂时隐藏</button>
+              </div>
+            </div>
+            <div class="v3-grid">
+              <div id="obStepPlatform" class="card stack-sm ob-step">
+                <strong>1. 接通你的 AI 工具</strong>
+                <p class="hint">自动识别本机 Codex / Antigravity 等工具，生成接入配置。</p>
+                <button id="obGoPlatforms" type="button" class="btn primary sm">去接通平台</button>
+              </div>
+              <div id="obStepMemory" class="card stack-sm ob-step">
+                <strong>2. 记下 1 条你的习惯 <span id="obMemoryDone" class="tag" hidden>已完成</span></strong>
+                <p class="hint">写下常用回答风格或硬红线，下次开新对话 AI 直接记住。</p>
+                <button id="obGoQuickAdd" type="button" class="btn ghost sm">随手记一句</button>
+              </div>
+              <div id="obStepSteward" class="card stack-sm ob-step">
+                <strong>3. 开启后台管家与备份（可选）</strong>
+                <p class="hint">一键选「标准推荐」节奏并绑定云盘目录，换机也不丢记忆。</p>
+                <button id="obGoSteward" type="button" class="btn ghost sm">去开启管家</button>
+              </div>
+            </div>
+          </article>
+          <article class="plate stack">
+            <div class="row between wrap"><h2>活跃项目</h2><button id="manageProjects" class="btn ghost sm" aria-haspopup="dialog">管理项目</button></div>
+            <div id="projectGrid" class="v3-grid"></div>
+          </article>
+          <article class="plate stack"><h2>近期记录</h2><div id="homeRecent" class="stack-sm" role="status"></div></article>
+        </div>
+        <article id="projectDrill" class="plate stack" hidden>
+          <div><button id="projectBack" class="btn ghost sm">← 返回</button></div>
+          <div id="projectDrillBody" class="stack"></div>
+        </article>
+      </section>
+      <!-- ================= 2. 我的画像（类网页端 AI 记忆库 + 记忆管理） ================= -->
+      <section id="page-profile" class="page stack" hidden>
+        <div class="seg-group wrap" role="tablist" aria-label="个人记忆">
+          <button id="personalAboutTab" role="tab" aria-controls="personalAbout" aria-selected="true" data-personal="about">关于我</button>
+          <button id="personalArchiveTab" role="tab" aria-controls="personalArchive" aria-selected="false" tabindex="-1" data-personal="archive">对话档案</button>
+          <button id="personalEntriesTab" role="tab" aria-controls="personalEntries" aria-selected="false" tabindex="-1" data-personal="entries">全部条目</button>
+        </div>
+        <article id="personalAbout" class="plate stack" role="tabpanel" aria-labelledby="personalAboutTab">
+          <p class="hint">如需纠正，可在已接入的 AI 对话里说明。</p>
+          <div id="aboutContent" class="stack" aria-live="polite"></div>
+        </article>
+        <article id="personalArchive" class="plate stack" role="tabpanel" aria-labelledby="personalArchiveTab" hidden>
+          <form id="archiveSearch" class="v3-grid">
+            <label>搜索<input name="q" type="search"></label>
+            <label>平台<select name="platform" id="archivePlatform"></select></label>
+            <label>项目<select name="scope" id="archiveScope"></select></label>
+            <div class="archive-dates">
+              <label>开始日期<input name="date_from" type="date"></label>
+              <label>结束日期<input name="date_to" type="date"></label>
+            </div>
+            <div class="row wrap gap-xs"><label><input name="include_deleted" type="checkbox">查看已删除或已排除档案</label><button class="btn primary sm" type="submit">查询</button></div>
+          </form>
+          <details class="card stack"><summary>采集与导入</summary>
+            <div id="archiveGrants" class="row wrap gap-xs"></div>
+            <button id="archiveSync" class="btn sm">同步已授权来源</button>
+            <label>ChatGPT 导出包绝对路径<input id="archiveImportPath" autocomplete="off" placeholder="例如：D:\Downloads\chatgpt-export.zip"></label>
+            <button id="archiveImport" class="btn sm">导入 ChatGPT 导出包</button>
+          </details>
+          <div id="archiveResults" class="stack-sm" aria-live="polite"></div>
+          <div><button id="archiveMore" class="btn ghost sm" type="button" hidden>加载更多</button></div>
+        </article>
+        <!-- 全部条目：直观备忘录浏览 + 页内直改 -->
+        <article id="personalEntries" class="plate stack" role="tabpanel" aria-labelledby="personalEntriesTab" hidden>
+          <div class="row wrap between">
+            <div>
+              <h2>全部条目</h2>
+            </div>
+            <div class="row wrap gap-xs">
+              <button id="copyCalibratePrompt" class="btn ghost sm">复制记忆校准口令</button>
+              <button id="profileAddBtn" class="btn primary sm"><svg><use href="#ic-plus"/></svg>记一条新内容</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-box grow">
+              <svg><use href="#ic-search"/></svg>
+              <input id="memQuery" type="text" maxlength="512" placeholder="搜标题、正文或标签…">
+              <button id="memClear" class="icon-btn" aria-label="清空搜索" hidden>×</button>
+            </div>
+            <select id="memScope" class="select-sm" aria-label="按项目筛选"><option value="">全部项目</option></select>
+            <select id="memKind" class="select-sm" aria-label="按类型筛选">
+              <option value="">全部类型</option>
+              <option value="decision">共识与决定</option>
+              <option value="handoff">当前进度</option>
+              <option value="preference">习惯偏好</option>
+              <option value="pitfall">避坑提醒</option>
+              <option value="fact">背景与事实</option>
+            </select>
+            <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
+            <select id="memStatus" class="select-sm" aria-label="按状态筛选">
+              <option value="active">当前有效</option>
+              <option value="recent_activity">近期静默整理（近 7 天，含归档）</option>
+              <option value="recent_7d">近期新增或修订（近 7 天，当前有效）</option>
+              <option value="with_expired">含已过期</option>
+              <option value="archived">已安静放下（归档）</option>
+            </select>
+            <button id="memRecent" class="pill-btn" aria-pressed="false">近期静默整理</button>
+          </div>
+
+          <div class="row wrap between">
+            <div id="memCount" class="hint"></div>
+            <button id="memMore" class="btn ghost sm" type="button" hidden>加载更多</button>
+          </div>
+
+          <div id="memSplit" class="split">
+            <div id="memList" class="mem-list" aria-label="记忆列表"></div>
+            <article id="memDetail" class="mem-detail"></article>
+          </div>
+
+          <div id="memEmpty" class="empty-card" hidden>
+            <h3 id="memEmptyTitle">还没有记下任何内容</h3>
+            <p id="memEmptyHint">把向导发给 AI，分几轮聊聊你的习惯和项目，再看看各个入口。</p>
+            <div class="row wrap gap-sm center">
+              <button id="memEmptyInitPrompt" class="btn primary">🌱 复制分步新手总向导</button>
+              <button id="memEmptyAction" class="btn ghost">手动记一条</button>
+              <button id="memRetry" class="btn primary" hidden>重试加载记忆</button>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <section id="page-steward" class="page stack" hidden>
+        <p id="stewardError" class="steward-error" role="alert" hidden></p>
+        <fieldset id="stewardControls" class="stack">
+          <article class="plate stack" id="stewardPanel">
+            <div class="steward-heading"><h2>整理范围与频率</h2><p class="hint">控制巡检项目与节拍</p></div>
+            <p class="hint" id="stewardNote" aria-live="polite"></p>
+            <div id="stewardSettings" class="stack"></div>
+          </article>
+          <article class="plate stack"><h2>自动记忆</h2><div id="builtinCards" class="v3-grid"></div></article>
+          <article class="plate stack"><h2>模型与用量上限</h2><div id="modelCards" class="v3-grid"></div></article>
+          <article class="plate stack">
+            <div class="row between wrap">
+              <div class="steward-heading"><h2>自定义巡查</h2><p class="hint">按周期定时提醒，不改文件</p></div>
+              <button id="newPatrolPrompt" class="btn ghost sm">复制新建提示词</button>
+            </div>
+            <div id="patrolCards" class="stack-sm"></div>
+          </article>
+          <article class="plate stack">
+            <div class="row between wrap gap-xs">
+              <h2 id="stewardPending">待确认</h2>
+              <button id="stewardConflicts" class="btn ghost sm" type="button" hidden></button>
+              <label>来源 <select id="stewardProposalSource" class="select-sm">
+                <option value="all">全部</option><option value="local">本地管家</option><option value="external">外部助手</option>
+              </select></label>
+            </div>
+            <div id="ruleProposals" class="stack-sm"></div>
+            <div id="stewardCards" class="stack"></div>
+            <div id="externalProposals" class="stack"></div>
+            <p id="stewardNoProposals" class="hint" hidden>暂无待确认提案</p>
+            <h2>近期整理</h2>
+            <div id="ruleJournal" class="stack-sm"></div>
+            <div id="stewardRecent" class="stack"></div>
+          </article>
+        </fieldset>
+      </section>
+      <section id="page-external" class="page stack" hidden>
+        <article class="plate stack">
+          <h2>外部助手</h2>
+          <p class="hint">按需开启 Dot、网页 ChatGPT 等受限外部助手，配置授权作用域与接入提示词；外部提交的提案统一汇入「记忆管家 → 待确认」。</p>
+          <div id="externalRefreshStatus" role="status"></div>
+          <div id="externalAgents" class="platform-grid"></div>
+        </article>
+      </section>
+      <section id="page-platforms" class="page stack" hidden>
+        <article class="plate stack">
+          <div class="row wrap between">
+            <h2>已知平台</h2>
+            <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+          </div>
+          <p class="hint">登记目录后可核对本机 MCP 配置。历史访问和自动规则同步需要另行授权。</p>
+          <div id="platformRefreshStatus" role="status"></div>
+          <div id="platformCards" class="platform-grid"></div>
+        </article>
+        <article class="plate stack"><h2>MCP 服务矩阵</h2>
+          <div id="mcpMatrix" class="table-scroll" tabindex="0" aria-label="MCP 服务矩阵"></div>
+          <div id="mcpMatrixResult" class="stack-sm" aria-live="polite"></div>
+        </article>
+        <article class="plate stack"><h2>迁移平台配置</h2>
+          <form id="migrationForm" class="row wrap gap-xs"><label>来源<select id="migrationSource"></select></label><label>目标<select id="migrationTarget"></select></label><button class="btn sm" type="submit">扫描并预览</button></form>
+          <div id="migrationResult" class="stack-sm" aria-live="polite"></div>
+        </article>
+        <details class="plate stack platform-advanced">
+          <summary>高级诊断与规则运维</summary>
+          <details class="sub-box">
+            <summary>宿主能力与接入健康矩阵</summary>
+            <p class="hint">仅读取已登记的宿主配置与本机授权状态。配置可用性仍需在宿主内验证，不会启动助手或读取对话。</p>
+            <button id="checkHostHealth" class="btn ghost sm">只读体检</button>
+            <div id="healthResults" class="stack-sm mt-sm" role="status"></div>
+          </details>
+          <details class="sub-box" id="relayPanel">
+            <summary>接力检查与写入回执</summary>
+            <div id="relaySettings" class="stack-sm"></div>
+            <details class="sub-box">
+              <summary>开发者人工核对表（仅多端逐项排查用）</summary>
+              <p class="hint mt-sm">请在宿主中调用忆桥工具，再记录实际通过的项目。下表用于本次人工核对。</p>
+              <div id="hostMatrix" class="stack-sm mt-sm"></div>
+            </details>
+            <p class="hint">开通后接手方可直接调用 memory_relay。手动授权与自动总开关独立，关闭单项目会立即阻止该项目的全部接力。</p>
+            <label>项目根绝对路径<input id="relayPath" type="text" autocomplete="off"></label>
+            <select id="relaySource" class="select-sm"></select>
+            <button id="checkRelay" class="btn ghost sm">手动检查接力</button>
+            <p id="relayResult" role="status"></p>
+            <label>请求编号 request_id<input id="receiptKey" autocomplete="off"></label>
+            <label>版本 vuid<input id="receiptVersion" autocomplete="off"></label>
+            <button id="verifyReceipt" class="btn ghost sm">核验本机写入回执</button>
+            <p id="receiptResult" role="status"></p>
+          </details>
+          <button id="reviewDraft" class="btn ghost sm">核对私有草稿</button>
+          <button id="copyMigrationGuide" class="btn ghost sm">复制跨平台习惯迁移向导</button>
+          <details class="sub-box">
+            <summary>全局 / 领域 / 项目规则瘦身</summary>
+            <p class="hint">比较已登记的全局共享规则与三层可分享的活跃约定。仅展示建议 Diff，不改动宿主文件或记忆。</p>
+            <button id="checkSlimming" class="btn ghost sm">分析规则</button>
+            <div id="slimmingResults" class="stack-sm mt-sm" role="status"></div>
+          </details>
+          <details class="sub-box config-diff">
+            <summary>跨平台规则一致性检查（只读 Diff）</summary>
+            <div class="row wrap gap-xs mt-sm">
+              <span class="hint">只在点击时读取已登记的宿主目录，不改写配置或同步基线。</span>
+              <button id="checkConfigDiff" class="btn ghost sm">检查差异</button>
+            </div>
+            <div id="configDiffResult" class="stack-sm" aria-live="polite"></div>
+          </details>
+        </details>
+
+        <!-- 设置 2：换电脑云盘同步 -->
+      </section>
+      <section id="toolsNav" class="page" aria-label="工具分类" hidden>
+        <div class="seg-group wrap">
+          <button data-tools-page="tools" aria-pressed="true">手工工具</button>
+          <button data-tools-page="command" aria-pressed="false">发给 AI · 快捷口令</button>
+          <button data-tools-page="settings" aria-pressed="false">备份与设置</button>
+        </div>
+      </section>
       <!-- ================= 1. 首页：发给 AI（总控驾驶舱） ================= -->
-      <section id="page-command" class="page stack">
+      <section id="page-command" class="page stack" hidden>
         <!-- 动态建议横幅（空库冷启动 / 日常时间感知建议） -->
         <div id="dynamicBanner" class="banner" hidden></div>
 
@@ -95,7 +345,6 @@
           <div class="row wrap between">
             <div class="row wrap gap-sm">
               <span class="label-muted">选择项目：</span>
-              <button id="manageProjects" class="btn ghost sm" aria-haspopup="dialog">管理项目</button>
               <div id="cmdScopePills" class="row wrap gap-xs" role="group" aria-label="选择当前项目"></div>
             </div>
             <button id="copyUserCardQuick" class="btn ghost sm" disabled>
@@ -147,6 +396,7 @@
             </div>
             <div class="row wrap gap-md">
               <span class="label-muted">顺便带上：</span>
+              <label class="check-pill" title="只保留硬红线和基础事实，排除旧判断、交接和个人说明书"><input type="checkbox" id="optIndependent"> 白纸冷审 / 独立探索</label>
               <label class="check-pill"><input type="checkbox" id="optGlobal" checked> 全局习惯与共识</label>
               <label class="check-pill"><input type="checkbox" id="optCard" checked> 300 字个人说明书</label>
               <label class="check-pill"><input type="checkbox" id="optPortfolio"> 真实成果证据</label>
@@ -189,11 +439,44 @@
           </div>
         </article>
 
+        <details class="card" id="webBrief">
+          <summary>网页讨论简报 · 只带个人基础、近况或一个项目的变化</summary>
+          <div class="stack-sm">
+            <p class="hint">先核对简报，复制后自行粘贴。确认已提供后，下次只列给这个平台的新变化。已发出的内容无法自动收回。</p>
+            <div class="row wrap gap-sm">
+              <label>发给
+                <select class="select-sm" id="briefRecipient">
+                  <option value="chatgpt">ChatGPT 网页</option>
+                  <option value="gemini">Gemini 网页</option>
+                  <option value="claude">Claude 网页</option>
+                </select>
+              </label>
+              <label>内容
+                <select class="select-sm" id="briefPurpose">
+                  <option value="personal">个人基础</option>
+                  <option value="recent">最近在做什么</option>
+                  <option value="project">项目变化</option>
+                </select>
+              </label>
+              <label id="briefScopeLabel" hidden>范围 <select class="select-sm" id="briefScope"></select></label>
+            </div>
+            <pre id="briefPreview" class="code-box" tabindex="0" aria-label="网页简报预览"></pre>
+            <div class="row wrap between">
+              <span id="briefStatus" class="hint" role="status"></span>
+              <div class="row wrap gap-xs">
+                <button type="button" id="briefRefresh" class="btn link sm">刷新预览</button>
+                <button type="button" id="briefCopy" class="btn primary sm" disabled>复制简报</button>
+                <button type="button" id="briefConfirm" class="btn ghost sm" disabled>确认已提供</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
         <!-- 动态快捷口令墙（Prompt-as-a-Button，支持 AI 自动维护 + 按频次排序 + 自定义） -->
         <article class="card stack">
           <div class="row wrap between">
             <div>
-              <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷派活口令（点一下复制发给 AI）</h2>
+              <h2><svg class="inline-ic"><use href="#ic-spark"/></svg>快捷口令</h2>
               <p class="hint">已接入的 AI 可在日常对话中自动为你维护常用口令（同步存于本机库）；常点的自动排前面，也可随时手动微调或新建</p>
             </div>
             <div class="row wrap gap-xs">
@@ -202,79 +485,6 @@
             </div>
           </div>
           <div id="promptGrid" class="prompt-grid"></div>
-        </article>
-      </section>
-
-      <!-- ================= 2. 我的画像（类网页端 AI 记忆库 + 记忆管理） ================= -->
-      <section id="page-profile" class="page stack" hidden>
-        <div class="info-strip">
-          <svg><use href="#ic-spark"/></svg>
-          <div>
-            <strong>本机长期记忆画像（已接入的 AI 可在对话中更新）</strong>
-            <span>这里是跨项目通用的习惯和共识。下方可以看每条记忆的依据、修改内容或缩小适用范围。</span>
-          </div>
-          <button id="copyCalibratePrompt" class="btn ghost sm push">🧭 阶段校准与演进体检</button>
-        </div>
-
-        <!-- 5 维度个人画像卡片墙 -->
-        <div id="profileCards" class="profile-grid"></div>
-
-        <!-- 全部已记住的内容：直观备忘录浏览 + 页内直改 -->
-        <article class="card stack">
-          <div class="row wrap between">
-            <div>
-              <h2>全部已记住的内容</h2>
-              <p class="hint">按范围查看进展与决定，归档的内容也可以随时捞回</p>
-            </div>
-            <div class="row wrap gap-xs">
-              <button id="profileAddBtn" class="btn primary sm"><svg><use href="#ic-plus"/></svg>记一条新内容</button>
-            </div>
-          </div>
-
-          <div class="filter-bar">
-            <div class="search-box grow">
-              <svg><use href="#ic-search"/></svg>
-              <input id="memQuery" type="text" maxlength="512" placeholder="搜标题、正文或标签…">
-              <button id="memClear" class="icon-btn" aria-label="清空搜索" hidden>×</button>
-            </div>
-            <select id="memScope" class="select-sm" aria-label="按项目筛选"><option value="">全部项目</option></select>
-            <select id="memKind" class="select-sm" aria-label="按类型筛选">
-              <option value="">全部类型</option>
-              <option value="decision">共识与决定</option>
-              <option value="handoff">当前进度</option>
-              <option value="preference">习惯偏好</option>
-              <option value="pitfall">避坑提醒</option>
-              <option value="fact">背景与事实</option>
-            </select>
-            <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
-            <select id="memStatus" class="select-sm" aria-label="按状态筛选">
-              <option value="active">当前有效</option>
-              <option value="recent_activity">近期静默整理（近 7 天，含归档）</option>
-              <option value="recent_7d">近期新增或修订（近 7 天，当前有效）</option>
-              <option value="with_expired">含已过期</option>
-              <option value="archived">已安静放下（归档）</option>
-            </select>
-            <button id="memRecent" class="pill-btn" aria-pressed="false">近期静默整理</button>
-          </div>
-
-          <div class="row wrap between">
-            <div id="memCount" class="hint"></div>
-          </div>
-
-          <div id="memSplit" class="split">
-            <div id="memList" class="mem-list" aria-label="记忆列表"></div>
-            <article id="memDetail" class="mem-detail"></article>
-          </div>
-
-          <div id="memEmpty" class="empty-card" hidden>
-            <h3 id="memEmptyTitle">还没有记下任何内容</h3>
-            <p id="memEmptyHint">把向导发给 AI，分几轮聊聊你的习惯和项目，再看看各个入口。</p>
-            <div class="row wrap gap-sm center">
-              <button id="memEmptyInitPrompt" class="btn primary">🌱 复制分步新手总向导</button>
-              <button id="memEmptyAction" class="btn ghost">手动记一条</button>
-              <button id="memRetry" class="btn primary" hidden>重试加载记忆</button>
-            </div>
-          </div>
         </article>
       </section>
 
@@ -297,7 +507,12 @@
             <strong>💬 多 AI 圆桌</strong>
             <small>多模型微信式群聊协作，一键总结沉淀</small>
           </button>
+          <button data-tool="pet" class="tool-tile" aria-selected="false">
+            <strong>🐾 AI 娘办公区</strong>
+            <small>看伙伴工作、交接任务，或去工位摸摸头</small>
+          </button>
         </div>
+        <article id="tool-pet" class="card stack" hidden></article>
 
         <!-- 工具 1：本机资料架 -->
         <article id="tool-catalog" class="card stack">
@@ -390,44 +605,73 @@
 
       <!-- ================= 4. 设置与同步（低频维护全收在这里） ================= -->
       <section id="page-settings" class="page stack" hidden>
+        <article class="plate stack">
+          <h2>常规设置</h2>
+          <p id="desktopOnly" class="hint" hidden>窗口关闭行为和开机静默启动仅在桌面安装版中可用。</p>
+          <label for="closeAction">窗口关闭行为</label>
+          <select id="closeAction" disabled>
+            <option value="tray">隐藏到系统托盘，继续后台运行（默认）</option>
+            <option value="exit">退出管理台并停止后台运行</option>
+          </select>
+          <label class="row gap-xs"><input type="checkbox" id="trayStartup" disabled> 开机静默启动到托盘</label>
+          <p id="trayStartupStatus" class="hint" role="status">正在读取当前用户的启动项…</p>
+        </article>
         <div class="seg-group" id="settingsTabs" role="tablist" aria-label="设置分类">
-          <button data-stab="platforms" aria-pressed="true">🔌 接入 AI 工具</button>
-          <button data-stab="cloud" aria-pressed="false">☁️ 换电脑云盘同步</button>
+          <button data-stab="cloud" aria-pressed="true">☁️ 云盘同步与备份</button>
           <button data-stab="advanced" aria-pressed="false">📄 高级维护与合并</button>
         </div>
 
-        <!-- 设置 1：接入 AI 工具 -->
-        <article id="stab-platforms" class="card stack">
-          <div class="row wrap between">
-            <div>
-              <h2>接入更多 AI 工具</h2>
-              <p class="hint">一键复制配置片段和协作规则，让支持 MCP 的工具共用这份本机记忆</p>
-            </div>
+        <article id="encryptedBackupCard" class="plate stack">
+          <div>
+            <h2>加密换机备份</h2>
+            <p class="hint">推荐用于日常自动备份与换新机：只需选好云盘目录并设置口令，记忆与档案端到端加密后同步。</p>
+          </div>
+          <div id="backupStatus" class="stack-sm" aria-live="polite"></div>
+          <form id="backupForm" class="stack-sm">
+            <label>云盘目录<input name="cloud_dir" autocomplete="off" placeholder="例如：G:\我的云端硬盘\MemoBridge"></label>
+            <label>换机口令或离线恢复码<input name="secret" type="password" autocomplete="off" placeholder="请牢记该口令，换新机恢复时需要"></label>
             <div class="row wrap gap-xs">
-              <button id="copyMigrationGuide" class="btn ghost sm">🚀 复制跨平台习惯迁移向导</button>
-              <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
+              <button class="btn primary sm" value="set_key">设置密钥并备份</button>
+              <button class="btn sm" value="backup">增量备份</button>
             </div>
-          </div>
-          <div class="split">
-            <div id="platformGroups" class="stack-sm"></div>
-            <article id="platformPreview" class="mem-detail"></article>
-          </div>
-          <details class="sub-box config-diff">
-            <summary>跨平台规则一致性检查（只读 Diff）</summary>
-            <div class="row wrap gap-xs mt-sm">
-              <span class="hint">只在点击时读取已登记的宿主目录，不改写配置或同步基线。</span>
-              <button id="checkConfigDiff" class="btn ghost sm">检查差异</button>
-            </div>
-            <div id="configDiffResult" class="stack-sm" aria-live="polite"></div>
-          </details>
+            <details class="sub-box">
+              <summary>换新机恢复与演练选项（平时无需填写）</summary>
+              <div class="stack-sm mt-sm">
+                <label>新机恢复目标空目录<input name="target_root" autocomplete="off"></label>
+                <label>预期最低遗忘序号（选填，新机防旧备份回滚）<input name="expected_clock" type="number" min="0" max="9007199254740991" step="1"></label>
+                <div class="row wrap gap-xs">
+                  <button class="btn ghost sm" value="verify">沙箱恢复演练</button>
+                  <button class="btn ghost sm" value="restore">恢复到空目录</button>
+                </div>
+              </div>
+            </details>
+          </form>
+          <div id="backupResult" class="stack-sm" aria-live="polite"></div>
         </article>
+        <details id="updatePanel" class="sub-box" hidden>
+          <summary><strong>稳定版提醒</strong> · <span id="updateStatus" role="status">读取本机设置中…</span></summary>
+          <div class="stack-sm mt-sm">
+            <p class="hint">新装默认每 24 小时检查一次。管理台只向 GitHub 查询忆桥的公开发布信息，不上传记忆。可随时关闭，下载和重启前会请你确认。</p>
+            <div id="releaseInfo" class="stack-sm" aria-live="polite"></div>
+            <div class="row wrap gap-xs">
+              <button id="installUpdates" class="btn primary sm" hidden>下载并重启</button>
+              <button id="installLocalUpdate" class="btn ghost sm" hidden>选择本地包升级</button>
+              <button id="preflightUpdates" class="btn primary sm" hidden>只读预检 Git 升级</button>
+              <button id="checkUpdates" class="btn primary sm">检查稳定版</button>
+              <button id="toggleUpdates" class="btn ghost sm" disabled>每日检查</button>
+              <button id="toggleMcpUpdates" class="btn ghost sm">开启普通 MCP 周检</button>
+              <button id="deferUpdates" class="btn ghost sm" hidden>7 天后再提醒</button>
+            </div>
+            <div id="upgradeResult" class="stack-sm" role="status" hidden></div>
+          </div>
+        </details>
 
-        <!-- 设置 2：换电脑云盘同步 -->
+        <!-- 设置 1：接入 AI 工具 -->
         <article id="stab-cloud" class="card stack" hidden>
           <div class="row wrap between">
             <div>
-              <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>换电脑云盘快照同步</h2>
-              <p class="hint">活跃数据库始终留在本机，推送的是不可变加密友好快照；私有记忆也会随快照备份换机</p>
+              <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>普通云盘快照同步（未加密）</h2>
+              <p class="hint">活跃数据库始终留在本机，推送的是未加密的不可变快照（含私有记忆）；如需端到端加密换机，请使用上方「加密换机备份」</p>
             </div>
             <button id="cloudConfigBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>配置云盘目录</button>
           </div>
@@ -455,6 +699,13 @@
                 <button id="cloudPullBtn" class="btn ghost sm" disabled><svg><use href="#ic-download"/></svg>拉取合并</button>
               </div>
             </div>
+            <details class="sub-box" id="cloudHistory" hidden>
+              <summary>回看快照与取回单条记忆</summary>
+              <p class="hint">快照包含私人内容。选中后会在本机校验，确认取回时只为这条记忆追加新版，保留现有历史。</p>
+              <div id="historyPicker" class="row wrap gap-xs"></div>
+              <p class="hint" role="status" id="historyStatus"></p>
+              <div id="historyCompare" class="stack-sm"></div>
+            </details>
           </div>
           <div id="cloudConflicts" class="stack-sm" hidden></div>
         </article>
@@ -511,6 +762,45 @@
     </main>
   </div>
 
+  <dialog id="updateDialog" class="modal update-dialog" aria-labelledby="updateDialogTitle">
+    <header class="update-header row between">
+      <div class="row">
+        <img src="/assets/icon.ico" width="32" height="32" alt="">
+        <h2 id="updateDialogTitle">发现新版本</h2>
+      </div>
+      <button id="updateClose" class="btn ghost update-close" aria-label="关闭更新提示" autofocus>×</button>
+    </header>
+    <div id="updateVersionBlock" class="update-version stack-sm">
+      <strong id="updateTargetVersion"></strong>
+      <p id="updateCurrentVersion" class="hint"></p>
+    </div>
+    <section id="updateHighlights" class="update-notes" tabindex="0" aria-label="更新内容"></section>
+    <section id="updateProgress" class="update-progress stack-sm" hidden>
+      <p id="updatePhase" role="status"></p>
+      <div id="updateTransfer" class="stack-sm" hidden>
+        <progress id="updateProgressBar" max="100" aria-label="更新进度"></progress>
+        <p id="updateMetrics" class="hint"></p>
+      </div>
+      <p id="updateFailure" class="update-failure" role="alert" hidden></p>
+      <div id="updateFallback" class="row wrap gap-xs" hidden>
+        <button id="updateBrowserDownload" class="btn ghost sm">浏览器下载</button>
+        <button id="updateChooseLocal" class="btn ghost sm">选择本地包升级</button>
+      </div>
+      <p id="updateDownloadStatus" class="hint" role="status" hidden></p>
+      <input id="updateDownloadAddress" aria-label="下载地址" readonly hidden>
+    </section>
+    <form id="updateLocalForm" class="update-local stack-sm" hidden>
+      <label>本地 ZIP 路径<input id="updateLocalPath" placeholder="C:\Downloads\MemoBridge-portable.zip" required></label>
+      <label>发布页 SHA-256（可选）<input id="updateLocalSha" maxlength="64" pattern="[0-9a-fA-F]{64}"></label>
+      <button id="updateLocalSubmit" class="btn primary sm" type="submit">校验并升级</button>
+    </form>
+    <footer class="update-actions row wrap gap-xs">
+      <button id="updateCancel" class="btn ghost">取消</button>
+      <button id="updateLater" class="btn ghost">跳过此版本</button>
+      <button id="updateNow" class="btn primary"><svg aria-hidden="true"><use href="#ic-download"/></svg><span id="updateNowLabel">立即更新</span></button>
+    </footer>
+  </dialog>
+
   <dialog id="projectsDialog" class="modal projects" aria-labelledby="projectsTitle">
     <div class="project-header">
       <div class="row wrap">
@@ -553,8 +843,14 @@
         <h2 id="quickAddTitle">随手记一条给 AI</h2>
         <button type="button" class="btn ghost sm" data-close>关闭</button>
       </div>
+      <label>标题
+        <input id="qaTitle" class="input" required maxlength="512" placeholder="一句话概括这条记忆…">
+      </label>
+      <label>内容
+        <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
+      </label>
       <div class="form-grid">
-        <label>归属项目
+        <label>归属项目（全局习惯保留 global）
           <input id="qaScope" class="input" list="qaScopeOptions" required placeholder="如：global 或 毕业设计">
           <datalist id="qaScopeOptions"></datalist>
         </label>
@@ -569,27 +865,27 @@
         </label>
       </div>
       <div id="qaPath" class="project-copy"></div>
-      <div class="form-grid" id="qaSlotRow">
-        <label id="qaSlotLabel">固定槽位 / 任务代号（选填，决定/偏好/进度必填）
-          <input id="qaSlot" class="input" placeholder="例如：coding_style 或 current_task">
-        </label>
-        <label>可见范围
-          <select id="qaVisibility" class="select-sm">
-            <option value="shareable">可发给网页 AI（默认）</option>
-            <option value="private">🔒 仅本机使用（不外发给网页 AI）</option>
-          </select>
-        </label>
-      </div>
-      <label>标题
-        <input id="qaTitle" class="input" required maxlength="512" placeholder="一句话概括这条记忆…">
-      </label>
-      <label>内容
-        <textarea id="qaBody" class="textarea" rows="5" required placeholder="写下想让 AI 记住的习惯、决定、背景或进度…"></textarea>
-      </label>
-      <div class="row wrap between">
-        <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
-        <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
-      </div>
+      <div id="qaArchiveHint" class="hint" role="status" hidden></div>
+      <details id="qaAdvancedBox" class="sub-box">
+        <summary>更多选项（槽位、可见范围、高权重与标签 · 默认已自动配置）</summary>
+        <div class="stack-sm mt-sm">
+          <div class="form-grid" id="qaSlotRow">
+            <label id="qaSlotLabel">固定槽位 / 任务代号（留空自动生成）
+              <input id="qaSlot" class="input" placeholder="留空即可，系统将自动生成">
+            </label>
+            <label>可见范围
+              <select id="qaVisibility" class="select-sm">
+                <option value="shareable">可发给网页 AI（默认）</option>
+                <option value="private">🔒 仅本机使用（不外发给网页 AI）</option>
+              </select>
+            </label>
+          </div>
+          <div class="row wrap between">
+            <label class="check-pill"><input type="checkbox" id="qaPinned"> 📌 高权重共识</label>
+            <input id="qaTags" class="input sm-w" placeholder="标签（逗号分隔，可选）">
+          </div>
+        </div>
+      </details>
       <p id="qaError" class="alert error" role="alert" hidden></p>
       <div class="row end gap-xs">
         <button type="button" class="btn ghost" data-close>取消</button>
@@ -680,6 +976,16 @@
     </form>
   </dialog>
 
+  <dialog id="externalPromptDialog" class="modal wide" aria-labelledby="externalPromptTitle">
+    <div class="stack">
+      <h2 id="externalPromptTitle">接入提示词</h2>
+      <pre id="externalPromptText"></pre>
+      <div class="row wrap gap-xs">
+        <button type="button" id="copyExternalPrompt" class="btn primary sm">复制接入提示词</button>
+        <button type="button" data-close class="btn ghost sm">关闭</button>
+      </div>
+    </div>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
 </body>
 </html>

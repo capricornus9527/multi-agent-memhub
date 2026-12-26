@@ -61,7 +61,7 @@ def render_index(rows):
     def label(value):
         return re.sub(r"([\\[\]*_`])", r"\\\1", escape(value))
 
-    lines = ["# MemHub", "", "> 此索引由数据库生成。手工修改不会回写。"]
+    lines = ["# 忆桥 MemoBridge", "", "> 此索引由数据库生成。手工修改不会回写。"]
     group = None
     for row in rows:
         key = (row["scope"], row["kind"])

@@ -1,0 +1,296 @@
+{
+  "id": "generic",
+  "name": "通用 · 月莓兔",
+  "states": {
+    "idle": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 0,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 2,
+        "frame_count": 8,
+        "fps": 3
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 10,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "move": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 12,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 14,
+        "frame_count": 8,
+        "fps": 10
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 22,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "working": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 24,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 26,
+        "frame_count": 8,
+        "fps": 8
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 34,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "waiting_input": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 36,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 38,
+        "frame_count": 8,
+        "fps": 6
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 46,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "done": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 48,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 50,
+        "frame_count": 8,
+        "fps": 7
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 58,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "error": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 60,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 62,
+        "frame_count": 8,
+        "fps": 7
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 70,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "touch_head": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 72,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 74,
+        "frame_count": 8,
+        "fps": 6
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 82,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "raised": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 84,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 86,
+        "frame_count": 8,
+        "fps": 10
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 94,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "supervise": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 96,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 98,
+        "frame_count": 8,
+        "fps": 6
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 106,
+        "frame_count": 2,
+        "fps": 12
+      }
+    },
+    "offline": {
+      "start": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 108,
+        "frame_count": 2,
+        "fps": 12
+      },
+      "loop": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 110,
+        "frame_count": 8,
+        "fps": 3
+      },
+      "end": {
+        "type": "spritesheet",
+        "path": "actions.svg",
+        "frame_width": 100,
+        "frame_height": 112,
+        "frame_offset": 118,
+        "frame_count": 2,
+        "fps": 12
+      }
+    }
+  }
+}

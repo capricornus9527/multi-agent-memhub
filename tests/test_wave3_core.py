@@ -9,7 +9,7 @@ import uuid
 
 from memhub.models import HubError, compact
 from memhub.service import Service
-from tests.common import ENTRY, FLAGS, PYTHON, HubCase, environment
+from tests.common import fixture_header, ENTRY, FLAGS, PYTHON, HubCase, confirm_share, environment
 
 
 class RecallTests(HubCase):
@@ -64,8 +64,8 @@ class RedactionTests(unittest.TestCase):
     def test_patterns_and_safe_identifiers(self):
         from memhub.context_pack import redact_outbound_text
         patterns = {
-            "私钥": ["-----BEGIN RSA PRIVATE KEY-----\r\nSECRETDATA\n-----END RSA PRIVATE KEY-----",
-                   "-----BEGIN PRIVATE KEY-----\nxx\n-----END PRIVATE KEY-----"],
+            "私钥": [f"{fixture_header('RSA')}\r\nSECRETDATA\n-----END RSA PRIVATE KEY-----",
+                   f"{fixture_header()}\nxx\n-----END PRIVATE KEY-----"],
             "密钥": ["Bearer abcdef-/+._==", "Basic dXNlcjpwYXNz", "eyJhbGc.eyJzb21l.c2ln",
                    "aws_secret_access_key=hidden", "db_password=hidden", "my_api_token=hidden",
                    "My-app_DB-PassWord=hidden", '"my-api_Token": "hidden"',
@@ -97,8 +97,8 @@ class RedactionTests(unittest.TestCase):
     def test_assignments_and_paths_in_prose(self):
         from memhub.context_pack import redact_outbound_text
         samples = [
-            "private_key: -----BEGIN RSA PRIVATE KEY-----\nHIDDEN\n-----END RSA PRIVATE KEY-----",
-            "secret='-----BEGIN OPENSSH PRIVATE KEY-----\nHIDDEN\n-----END OPENSSH PRIVATE KEY-----'",
+            f"private_key: {fixture_header('RSA')}\nHIDDEN\n-----END RSA PRIVATE KEY-----",
+            f"secret='{fixture_header('OPENSSH')}\nHIDDEN\n-----END OPENSSH PRIVATE KEY-----'",
             "path:/home/account/HIDDEN", r"C:\Program Files\Example\HIDDEN",
             r"C:\Program Files (x86)\HIDDEN", r"C:\\Users\\HIDDEN", "file:///C:/Users/HIDDEN",
             r"C:\Users\A B\My HIDDEN File.txt", r"api_key=C:\Program Files\test\HIDDEN.pem",
@@ -249,7 +249,7 @@ class PackTests(HubCase):
         self.assertEqual(snapshot(self.root), before)
 
     def test_user_card_shared_and_truncated_after_redaction(self):
-        self.hub.set_visibility(self.card["mid"], "shareable")
+        confirm_share(self.hub, self.card["mid"])
         new = self.hub.supersede(self.card["mid"], expected_vuid=self.card["vuid"],
                                  body="password=hidden " + "字" * 400, sync=False)
         card = self.hub.user_card()
@@ -266,19 +266,39 @@ class PackTests(HubCase):
                                                            include_user_card=False)["markdown"])
 
     def test_newer_private_card_shadows_older_public_kind(self):
-        self.hub.set_visibility(self.card["mid"], "shareable")
+        confirm_share(self.hub, self.card["mid"])
         latest = self.put("global", "新版", kind="preference", slot="user_card", visibility="private")
         self.assertEqual(self.hub.user_card()["markdown"], "")
         self.assertNotIn(self.card["mid"], self.hub.context_pack(include_user_card=True)["markdown"])
         self.assertNotIn(self.card["mid"], compact(self.hub.distill_pack()))
-        self.hub.set_visibility(latest["mid"], "shareable")
+        confirm_share(self.hub, latest["mid"])
         distill = self.hub.distill_pack(scope="global")
         self.assertIn(latest["mid"], distill["markdown"])
         self.assertNotIn(self.card["mid"], compact(distill))
 
+    def test_independent_cold_review_filters_before_budget_and_source_revision(self):
+        safe = self.put("甲", "可核事实", state="implemented")
+        rule = self.put("甲", "硬限制", kind="decision", slot="hard", constraint_level="redline")
+        opts = dict(scope="甲", preset="cold_review", include_user_card=True, reference_time="2019-01-01T00:00:00Z")
+        first = self.hub.context_pack(**opts)
+        self.assertEqual([r["mid"] for r in first["items"]], [rule["mid"], safe["mid"]])
+        for status in ("considering", "rejected", "deferred"):
+            self.put("甲", status, state=status)
+        self.put("甲", "已否红线", constraint_level="redline", state="rejected")
+        self.put("甲", "旧判断", kind="preference", slot="lean", constraint_level="core")
+        self.put("甲", "旧交接", kind="handoff", slot="task:old", constraint_level="redline")
+        self.put("甲", "内部", visibility="private")
+        self.put("global", "说明书", kind="preference", slot="user_card")
+        after = self.hub.context_pack(**opts)
+        self.assertEqual(first["markdown"], after["markdown"])
+        self.assertEqual(first["source_revision"], after["source_revision"])
+        self.assertNotIn("内部", compact(after))
+        with self.assertRaises(HubError):
+            self.hub.context_pack(**opts, independent=1)
+
     def test_presets_opt_in_groups_and_traceable_budget(self):
         for preset in ("coding", "cold_review", "quick_handoff"):
-            pack = self.hub.context_pack(scope="甲", preset=preset, include_global=True,
+            pack = self.hub.context_pack(scope="甲", preset=preset, include_global=True, independent=False,
                                          include_user_card=True, include_portfolio=True,
                                          playbooks=["domain:playbook"])
             self.assert_safe(pack)
@@ -311,7 +331,7 @@ class PackTests(HubCase):
         self.assertNotIn("到期", compact(self.hub.wakeup_card(**now)["active_handoffs"]))
         for result in (self.hub.context_pack(**now), self.hub.distill_pack(**now), self.hub.wakeup_card(**now)):
             self.assertNotIn(old["mid"], compact(result))
-        self.assertIn("到期", self.hub.context_pack(preset="cold_review", **earlier)["markdown"])
+        self.assertIn("到期", self.hub.context_pack(preset="cold_review", independent=False, **earlier)["markdown"])
         self.assertNotIn("交接1", self.hub.context_pack(preset="cold_review", **now)["markdown"])
         quick = self.hub.context_pack(preset="quick_handoff", **now)["markdown"]
         self.assertLess(quick.index("交接1"), quick.index("旧坑"))
@@ -586,7 +606,7 @@ class ImportTests(HubCase):
             other.set_visibility(src["mid"], "private")
         pending = []
         for row in self.hub.preview_import(items)["items"]:
-            other.set_visibility(row["current_mid"], "shareable")
+            confirm_share(other, row["current_mid"])
             pending.append(dict(row["item"], expected_vuid=row["current_vuid"],
                                 expected_visibility=row["current_visibility"], visibility="shareable"))
         bad = [dict(item, expected_visibility="public") for item in pending]

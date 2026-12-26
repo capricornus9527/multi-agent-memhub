@@ -9,7 +9,7 @@ import subprocess
 from unittest.mock import patch
 
 from memhub.service import Service
-from tests.common import environment
+from tests.common import confirm_share, environment
 from tests.test_interfaces import request
 from tests.test_web_and_platforms import WebCase
 
@@ -21,6 +21,46 @@ GETS = ("/api/wakeup", "/api/context-pack", "/api/user-card", "/api/portfolio", 
 
 
 class ReadTests(WebCase):
+    def test_web_briefs_confirm_only_the_reviewed_recipient_and_visible_changes(self):
+        self.start()
+        url = "/api/web-brief"
+        self.hub.record("global", "preference", "说明", "我的基础 me@example.org", slot="user_card")
+        self.hub.record("另一项", "decision", "同名", "无关项目", slot="design")
+        item = self.hub.record("项目", "decision", "同名", "旧判断\n依据：小样本\n待决：规模", slot="design")
+        self.hub.record("项目", "fact", "隐藏", "隐藏原文", visibility="private")
+        personal = self.api(url, dict(purpose="personal", recipient="gemini"))
+        self.assertIn("我的基础", personal["markdown"])
+        self.assertNotIn("me@example.org", personal["markdown"])
+        self.assertNotIn("旧判断", personal["markdown"])
+        req = dict(purpose="project", recipient="gemini", scope="项目")
+        first = self.api(url, req)
+        self.assertIn("小样本", first["markdown"])
+        self.assertIn("规模", first["markdown"])
+        for text in ("隐藏原文", "无关项目", "我的基础"):
+            self.assertNotIn(text, first["markdown"])
+        shown = dict(req, expected=first["revision"])
+        self.assertEqual(self.api(url, shown), first)
+        self.assertEqual(self.api(url, req), first)
+        self.api(url, dict(shown, confirm=True))
+        self.assertFalse(self.api(url, req)["markdown"])
+        self.assertIn("旧判断", self.api(url, dict(req, recipient="chatgpt"))["markdown"])
+        self.assertIn("旧判断", self.api(url, dict(req, purpose="recent"))["markdown"])
+        self.hub.supersede(item["mid"], item["vid"], body="新判断\n依据：追加实验\n待决：边界")
+        delta = self.api(url, req)
+        self.assertEqual(delta["changes"], dict(added=0, corrected=1, withdrawn=0))
+        self.assertIn("更正", delta["markdown"])
+        self.assertIn("追加实验", delta["markdown"])
+        self.assertNotIn("旧判断", delta["markdown"])
+        self.hub.set_visibility(item["mid"], "private")
+        self.api(url, dict(req, expected=delta["revision"]), status=409)
+        self.api(url, dict(req, expected=delta["revision"], confirm=True), status=409)
+        removal = self.api(url, req)
+        self.assertEqual(removal["changes"], dict(added=0, corrected=0, withdrawn=1))
+        withdrawn = removal["markdown"]
+        self.assertIn("撤回", withdrawn)
+        self.assertNotIn("同名", withdrawn)
+        self.assertNotIn("判断", withdrawn)
+
     def test_archived_projects_daily_views_and_direct_access(self):
         self.hub.handoff("live", "next", "进行中", "继续", sync=False)
         self.hub.handoff("old", "todo", "历史交接", "旧进度", pinned=True, sync=False)
@@ -137,7 +177,7 @@ class ReadTests(WebCase):
         self.assertEqual(len(wake["active_handoffs"]), 2)
         self.assertEqual([r["scope"] for r in wake["scope_handoffs"]], ["demo"])
         pack = self.api("/api/context-pack?scope=demo&preset=cold_review&include_global=0"
-                        "&include_portfolio=true&include_user_card=false"
+                        "&include_portfolio=true&include_user_card=false&independent=0"
                         "&playbook=domain:playbook&playbook=domain:b&playbook=domain:c")
         self.assertEqual(sorted(r["title"] for r in pack["items"]),
                          ["demo", "domain:b", "domain:c", "domain:playbook"])
@@ -325,6 +365,52 @@ class OutboundTests(WebCase):
         with patch.dict(os.environ, GIT_DIR=str(self.root / "wrong.git"), GIT_WORK_TREE=str(self.root)):
             self.assertEqual(Path(self.git("rev-parse", "--show-toplevel").strip()), self.repo)
 
+    def test_prepared_copy_rechecks_memory_attachment_and_scope(self):
+        url = "/api/context-pack/prepare"
+        memory = self.hub.record("demo", "fact", "可见标题", "先前可见", sync=False)
+        self.hub.record("demo", "fact", "私有标题", "隐私", visibility="private", sync=False)
+        (self.repo / "README.md").write_text("# 参考材料\n内容 token=FILTER_ME", "utf-8")
+        source = self.api("/api/catalog/sources", dict(source_type="project_docs", path=str(self.repo)))
+        self.api("/api/catalog/scan", {})
+        item, = self.api("/api/catalog/search")["items"]
+        ref = {k: item[k] for k in ("id", "source_id", "revision")}
+        request = dict(purpose="context", recipient="web", scope="demo", attachments=[ref],
+                       task=r"核对 D:\demo\private.txt")
+        preview = self.api(url, request)
+        verified = self.api(url, dict(request, expected=preview["revision"]))
+        self.assertEqual(verified["markdown"], preview["markdown"])
+        self.assertIn("先前可见", verified["markdown"])
+        self.assertIn("参考材料", verified["markdown"])
+        for raw in ("FILTER_ME", "私有标题", "private.txt", str(self.repo)):
+            self.assertNotIn(raw, verified["markdown"])
+        self.api(url, dict(request, scope="other", expected=preview["revision"]), status=409)
+        self.api(url, dict(request, attachments=[dict(ref, summary="forged")]), status=400)
+        drop = dict(target_dir=str(self.repo), preview=dict(request, expected=preview["revision"]))
+        path = Path(self.api(DROP, drop)["path"])
+        self.assertEqual(path.read_text("utf-8").rstrip(), verified["markdown"])
+        self.hub.set_visibility(memory["mid"], "private")
+        self.api(url, dict(request, expected=preview["revision"]), status=409)
+        self.api(DROP, drop, status=409)
+        fresh = self.api(url, request)
+        self.assertNotIn("先前可见", fresh["markdown"])
+        self.api("/api/catalog/sources/" + source["id"], {}, method="DELETE")
+        self.api(url, dict(request, expected=fresh["revision"]), status=409)
+
+    def test_prompt_recopy_uses_current_authorized_template_and_titles(self):
+        url = "/api/context-pack/prepare"
+        item = self.hub.record("global", "fact", "口令", "整理 {项目} {记忆摘要}", slot="prompt.review", sync=False)
+        source = self.hub.record("demo", "fact", "旧标题", "无须复制正文", sync=False)
+        self.hub.record("demo", "fact", "私有标题", "私有", visibility="private", sync=False)
+        req = dict(purpose="prompt", recipient="web", scope="demo", mid=item["mid"], vuid=item["vuid"])
+        first = self.api(url, req)
+        self.assertIn("旧标题", first["markdown"])
+        self.assertNotIn("无须复制正文", first["markdown"])
+        self.assertNotIn("私有标题", first["markdown"])
+        self.hub.set_visibility(source["mid"], "private")
+        self.api(url, dict(req, expected=first["revision"]), status=409)
+        self.hub.set_visibility(item["mid"], "private")
+        self.api(url, req, status=409)
+
     def test_preview_and_drop_keep_literal_commas_in_playbook_name(self):
         for scope in ("domain:a", "domain:b", "domain:a,domain:b", "domain:more"):
             self.hub.record(scope, "fact", scope, "工作流", sync=False)
@@ -430,6 +516,49 @@ def run_dialog_script(script):
 
 
 class ConsoleTests(WebCase):
+    def test_web_brief_copy_failure_and_scope_change_cannot_confirm(self):
+        self.start()
+        js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
+        brief = js[js.index("let briefRequest"):js.index("$('webBrief').ontoggle")]
+        result = run_dialog_script("""
+            const nodes = {}, result = {confirmed: []};
+            function $(id) { return nodes[id] || (nodes[id] = {}); }
+            let success = false;
+            const copyText = async () => success;
+            const api = async (url, req) => {
+              if (req.confirm) {
+                result.confirmed.push([req.scope, req.expected]);
+                return {confirmed:true};
+              }
+              return {revision:req.scope + '-1', markdown:'资料', incremental:true,
+                changes:{added:1, corrected:2, withdrawn:0}};
+            };
+        """ + brief + """
+            async function run() {
+              $('webBrief').open = true;
+              $('briefPurpose').value = 'project';
+              $('briefRecipient').value = 'gemini';
+              $('briefScope').value = '甲';
+              await showWebBrief();
+              result.preview = $('briefStatus').textContent;
+              await showWebBrief('copy');
+              result.failed = $('briefConfirm').disabled;
+              await showWebBrief('confirm');
+              success = true;
+              await showWebBrief('copy');
+              $('briefScope').value = '乙';
+              await showWebBrief();
+              await showWebBrief('confirm');
+              await showWebBrief('copy');
+              await showWebBrief('confirm');
+            }
+            run().catch(error => { result.error = String(error); });
+        """)
+        self.assertNotIn("error", result)
+        self.assertTrue(result["failed"])
+        self.assertIn("更正 2", result["preview"])
+        self.assertEqual(result["confirmed"], [["乙", "乙-1"]])
+
     def test_dialog_requests_ignore_reordered_closed_and_changed_scope_responses(self):
         self.start()
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
@@ -450,7 +579,8 @@ class ConsoleTests(WebCase):
             const api = () => new Promise((resolve, reject) => waiting.push({resolve, reject}));
             const copyText = text => { result.copies.push(text); return Promise.resolve(true); };
         """ + distill_fn + "\n" + portfolio_fn + """
-            const payload = name => ({markdown: name, items: [{scope: '甲', kind: 'fact', title: name, body: name}]});
+            const payload = name => ({markdown: name, source_revision:name,
+              items: [{scope: '甲', kind: 'fact', title: name, body: name}]});
             async function run() {
               const oldD = copyDistillPack(), freshD = copyDistillPack();
               waiting.pop().resolve(payload('最新提纯'));
@@ -460,11 +590,18 @@ class ConsoleTests(WebCase):
               result.distillText = $('distillPreview').textContent;
               result.states.push($('distillStats').textContent);
 
+              const preview = loadPortfolio(false);
+              waiting.pop().resolve(payload('原成果'));
+              await preview;
               const oldP = loadPortfolio(true), freshP = loadPortfolio(true);
               waiting.pop().resolve(payload('最新成果'));
               await freshP;
               waiting.pop().resolve(payload('过时成果'));
               await oldP;
+              result.beforeConfirm = result.copies.slice();
+              const confirmed = loadPortfolio(true);
+              waiting.pop().resolve(payload('最新成果'));
+              await confirmed;
               result.groups = $('portfolioLedger').children.length;
               result.states.push($('portfolioStats').textContent);
             }
@@ -472,11 +609,12 @@ class ConsoleTests(WebCase):
         """)
         self.assertNotIn("error", result)
         self.assertEqual(result["copies"], ["最新提纯", "最新成果"])
+        self.assertEqual(result["beforeConfirm"], ["最新提纯"])
         self.assertEqual(result["distillText"], "最新提纯")
         self.assertNotIn("迟到错误", " ".join(result["states"]))
         self.assertEqual(result["groups"], 1)
 
-    def test_confirmed_proposals_keep_private_content_except_live_promotion(self):
+    def test_confirmed_proposals_keep_private_content_including_promotion(self):
         self.start()
         record = self.hub.record("demo", "fact", "初始", "正文", visibility="private")
         task = self.hub.handoff("demo", "next", "进展", "正文")
@@ -492,12 +630,12 @@ class ConsoleTests(WebCase):
         )
         for item in proposals[:2]:
             self.assertEqual((item["expected_visibility"], item["visibility"]), ("private", "private"))
-        self.assertNotIn("expected_visibility", proposals[2])
+        self.assertEqual(proposals[2]["expected_visibility"], "private")
         other = Service(self.root, initialize=False)
-        other.set_visibility(record["mid"], "shareable")
+        confirm_share(other, record["mid"])
         promoted, updated, continued = self.api(APPLY, [proposals[2], *proposals[:2]])["results"]
         self.assertEqual([r["visibility"] for r in (promoted, updated, continued)],
-                         ["shareable", "private", "private"])
+                         ["private", "private", "private"])
         self.assertEqual(other.timeline(mid=task["mid"])["items"][0]["pinned"], 1)
         self.assertNotIn("私有", self.api("/api/export/distill")["markdown"])
 
@@ -518,9 +656,10 @@ class ConsoleTests(WebCase):
         html, js = (request(self.server.url, target=url, headers=self.auth)[2].decode()
                     for url in ("/", "/assets/app.js"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 4)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
-        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(nav.count("<button"), 6)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        for title in ("项目进展", "个人记忆", "记忆管家", "外部助手", "平台与 MCP", "工具与设置"):
             self.assertIn(title, nav)
         self.assertNotRegex(html + js, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
         for title in ("一键打包背景发给 AI", "300 字个人说明书", "独立审稿查错", "新窗口接手进度",

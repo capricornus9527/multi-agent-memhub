@@ -662,7 +662,7 @@ class CoreTests(HubCase):
         self.assertEqual(self.state.read_readonly(), state)
         config.unlink()
         meta = self.hub.meta(workspace_path=self.path)
-        self.assertEqual(meta["schema_version"], 4)
+        self.assertEqual(meta["schema_version"], 5)
         self.assertEqual(meta["resolved_scope"], "建议")
         self.assertEqual(meta["kind_counts"]["handoff"], 1)
         self.assertEqual(meta["active_handoffs"][0]["slot"], "task:发布")

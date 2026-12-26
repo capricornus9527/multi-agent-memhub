@@ -9,3 +9,7 @@ __pycache__/
 *.log
 .coverage
 *.lnk
+/integrations/
+/updates/
+/.build/
+/dist/

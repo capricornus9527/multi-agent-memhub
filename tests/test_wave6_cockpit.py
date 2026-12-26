@@ -20,9 +20,11 @@ def cockpit_script(scenario):
     """执行实际控件事件，仅提供所需的浏览器节点，省略页面启动请求。"""
     return run_dialog_script("""
         function node() {
-          return {children: [], value: '', dataset: {}, setAttribute() {}, removeAttribute() {},
-            scrollIntoView() {}, showModal() { this.open = true; }, close() { this.open = false; },
-            appendChild(child) { this.children.push(child); },
+          return {children: [], value: '', dataset: {}, setAttribute() {}, removeAttribute() {}, addEventListener() {},
+            scrollIntoView() {}, focus() {}, showModal() { this.open = true; }, close() { this.open = false; },
+            appendChild(child) { this.children.push(child); return child; },
+            contains(target) { return this === target || this.children.some(child => child.contains(target)); },
+            matches(selector) { return selector.split(', ').includes(this.tag); },
             querySelector(tag) {
               for (const child of this.children) {
                 const found = child.tag === tag || '.' + child.className === tag ? child : child.querySelector(tag);
@@ -33,17 +35,211 @@ def cockpit_script(scenario):
             replaceChildren() { this.children = Array.from(arguments); }};
         }
         function nodeText(n) { return (n.textContent || '') + n.children.map(nodeText).join(''); }
-        const nodes = {}, window = {}, document = {
+        const nodes = {}, windowEvents = {}, documentEvents = {}, intervals = new Map();
+        const window = {addEventListener(name, action) { windowEvents[name] = action; }}, document = {
           documentElement: node(), querySelectorAll() { return []; },
+          addEventListener(name, action) { documentEvents[name] = action; },
           createElement(tag) { return Object.assign(node(), {tag:tag}); },
           createTextNode(text) { return Object.assign(node(), {textContent:text}); },
           createElementNS: node,
           getElementById(id) { return nodes[id] || (nodes[id] = node()); }
         };
+        function setInterval(action, delay) { intervals.set(delay, action); }
     """ + APP.read_text(encoding="utf-8").rsplit("refreshAll();", 1)[0] + scenario)
 
 
 class Wave6CockpitTests(WebCase):
+    def test_paper_prompt_update_keeps_personal_text_and_hidden_choice(self):
+        result = cockpit_script("""
+            const id = 'paper_discussion';
+            const result = {builtin:getEffectivePrompts().find(p => p.id === id)};
+            const mine = {id:id, title:'我自己的伴读', template:'只讲两分钟'};
+            state.uiPrefs.custom_prompts = [mine];
+            const before = JSON.stringify(state.uiPrefs);
+            renderPromptGrid();
+            const card = $('promptGrid').children.find(n => nodeText(n).includes(mine.title));
+            result.diff = nodeText(card.querySelector('details'));
+            result.effective = getEffectivePrompts().find(p => p.id === id).template;
+            result.unchanged = before === JSON.stringify(state.uiPrefs);
+            state.uiPrefs.hidden_prompts = [id];
+            renderPromptGrid();
+            result.hidden = !nodeText($('promptGrid')).includes(mine.title) &&
+              !getEffectivePrompts().some(p => p.id === id);
+        """)
+        self.assertIn("组会伴读", result["builtin"]["title"])
+        for term in ("预告", "原文", "版本", "只有摘要", "跨方向", "证据", "迁移", "会中", "正式报告"):
+            self.assertIn(term, result["builtin"]["template"])
+        for term in ("v1 → v2", "- 我会发", "+ 我会发", "只讲两分钟"):
+            self.assertIn(term, result["diff"])
+        self.assertEqual(result["effective"], "只讲两分钟")
+        self.assertTrue(result["unchanged"] and result["hidden"])
+
+    def test_search_add_once_and_surface_archived_match(self):
+        result = cockpit_script("""
+            const result = {calls:[]};
+            state.overview.scopes = [{scope:'old', paths:[], archived_at:'stamp'}];
+            api = async (path, body) => { result.calls.push([path,body]); return {status:'ok'}; };
+            refreshProjects = async function () {};
+            (async function () {
+              $('projectSearch').value = 'OLD';
+              renderProjects();
+              result.other = nodeText($('projectList'));
+              $('projectList').querySelector('button').onclick();
+              result.tab = manager.tab;
+              $('projectSearch').value = '  NewAI  ';
+              renderProjects();
+              const add = $('archivedList').querySelector('button');
+              await Promise.all([add.onclick(), add.onclick()]);
+              result.after = [manager.tab, $('projectSearch').value];
+            })();
+        """)
+        self.assertIn("归档", result["other"])
+        self.assertEqual(result["tab"], "archivedList")
+        self.assertEqual(result["calls"], [["/api/projects", {"display_name": "NewAI"}]])
+        self.assertEqual(result["after"], ["projectList", ""])
+
+    def test_archived_handoff_hint_is_optional_and_only_for_new_handoffs(self):
+        result = cockpit_script("""
+            const result = {calls:[], quiet:[]};
+            state.overview.scopes = [{scope:'old', archived_at:'stamp'}, {scope:'live'}];
+            api = async (url, body) => { result.calls.push([url,body]); return {status:'ok'}; };
+            refreshAll = async function () {};
+            showToast = function () {};
+            const hint = $('qaArchiveHint');
+            (async function () {
+              openQuickAdd({scope:'old', kind:'handoff', slot:'task', title:'交接'});
+              $('qaBody').value = '进度';
+              result.hint = nodeText(hint);
+              hint.children.find(n => nodeText(n) === '保持归档').onclick();
+              result.quiet.push(hint.hidden);
+              await $('quickAddForm').onsubmit({preventDefault() {}});
+              for (const args of [{scope:'old',kind:'fact'}, {scope:'live',kind:'handoff'},
+                                  {scope:'old',editItem:{kind:'handoff'}}]) {
+                openQuickAdd(args);
+                result.quiet.push(hint.hidden);
+              }
+              openQuickAdd({scope:'old',kind:'handoff'});
+              await hint.children.find(n => nodeText(n) === '恢复使用').onclick();
+            })();
+        """)
+        self.assertIn("已归档", result["hint"])
+        self.assertEqual(result["quiet"], [True] * 4)
+        save, restore = result["calls"]
+        self.assertEqual(save[0], "/api/import/apply")
+        item, = save[1]["items"]
+        self.assertEqual((item["action"], item["scope"], item["task"]), ("handoff", "old", "task"))
+        self.assertEqual(restore, ["/api/projects/update", dict(scope="old", restore=True, expected_archived_at="stamp")])
+
+    def test_empty_start_to_platform_recall(self):
+        result = cockpit_script("""
+            state.overview = {memories:0};
+            renderDynamicBanner();
+            const result = {welcome:nodeText($('dynamicBanner'))};
+            result.card = nodeText(renderPlatformCard({id:'a', name:'A', builtin_host:true,
+              format:'cli', previews:{cli:'example'}, root:null, root_status:'not_found', candidates:[],
+              health:{status:'unregistered'}, cli:{status:'unchecked'}}));
+        """)
+        self.assertIn("接入两位助手", result["welcome"])
+        self.assertIn("选择稳定版提醒", result["welcome"])
+        self.assertIn("在宿主中调用忆桥工具验证连接", result["card"])
+
+    def test_platform_refresh_preserves_inputs_and_matrix_reports_locally(self):
+        result = cockpit_script("""
+            const result = {calls:[]};
+            const matrix = {platforms:['codex', 'antigravity'], rows:[
+              {server:'sample', states:{codex:'enabled', antigravity:'disabled'}}]};
+            const second = {platforms:{}, matrix};
+            let finish, fail = false;
+            state.page = 'platforms';
+            api = async (path, body) => {
+              result.calls.push(path);
+              if (path === '/api/platforms/overview') {
+                if (!finish) return new Promise(resolve => { finish = resolve; });
+                return second;
+              }
+              if (fail) throw new Error('配置已被编辑');
+              return {status:'applied'};
+            };
+            confirmAction = (title, message, submit) => submit();
+            (async () => {
+              const first = refreshPlatforms(), quiet = refreshPlatforms({quiet:true});
+              result.coalesced = first === quiet;
+              finish(second);
+              await first;
+              const box = $('mcpMatrix');
+              const input = box.querySelector('input');
+              input.checked = true;
+              input.onchange();
+              document.activeElement = input;
+              matrix.rows[0].different = true;
+              await refreshPlatforms();
+              result.keptFocus = box.querySelector('input') === input;
+              document.activeElement = null;
+              renderPlatformOverview();
+              result.keptSelection = box.querySelector('input').checked;
+              $('migrationResult').textContent = '迁移预览';
+              await box.querySelector('button').onclick();
+              result.toggle = nodeText($('mcpMatrixResult'));
+              fail = true;
+              await box.children[1].querySelector('button').onclick();
+              result.sync = nodeText($('mcpMatrixResult'));
+              result.migration = nodeText($('migrationResult'));
+            })();
+        """)
+        self.assertTrue(result["coalesced"] and result["keptFocus"] and result["keptSelection"])
+        self.assertEqual((result["toggle"], result["sync"], result["migration"]),
+                         ("已写入", "配置已被编辑", "迁移预览"))
+        self.assertEqual(result["calls"].count("/api/platforms/matrix"), 2)
+
+    def test_platform_periodic_and_focus_refresh_only_when_visible(self):
+        result = cockpit_script("""
+            const result = {calls:[]};
+            let timer;
+            function setTimeout(action, delay) { timer = action; result.delay = delay; return 1; }
+            function clearTimeout() { timer = null; }
+            refreshPlatforms = options => { result.calls.push(options); };
+            const periodic = intervals.get(45000);
+            state.page = 'projects';
+            periodic();
+            state.page = 'platforms';
+            document.hidden = true;
+            periodic();
+            windowEvents.focus();
+            timer();
+            document.hidden = false;
+            windowEvents.focus();
+            windowEvents.focus();
+            result.beforeTimer = result.calls.length;
+            timer();
+            periodic();
+            documentEvents.visibilitychange();
+            timer();
+        """)
+        self.assertEqual(result["beforeTimer"], 0)
+        self.assertEqual(result["delay"], 350)
+        self.assertEqual(result["calls"], [{"quiet": True}] * 3)
+
+    def test_copy_waits_for_server_and_ignores_previous_scope(self):
+        result = cockpit_script("""
+            const result = {copies:[]};
+            let finish;
+            copyText = async text => { result.copies.push(text); return true; };
+            api = async (path, body) => {
+              if (body.expected === 'old') return new Promise(resolve => { finish = resolve; });
+              return {revision:'new', markdown:'current', items:[{}]};
+            };
+            (async function () {
+              state.packData = {revision:'old', markdown:'cached'};
+              const old = $('copyPackBtn').onclick();
+              state.cmdScope = 'new';
+              await loadContextPack();
+              finish({revision:'old', markdown:'stale'});
+              await old;
+              await $('copyPackBtn').onclick();
+            })();
+        """)
+        self.assertEqual(result["copies"], ["current"])
+
     def test_project_switch_and_archived_browsing(self):
         result = cockpit_script(r"""
             const result = {};
@@ -355,11 +551,47 @@ class Wave6CockpitTests(WebCase):
         first = (ROOT / "README.md").read_text(encoding="utf-8").split("## Wave 4")[0]
         for term in ("$PSScriptRoot", r".venv\Scripts\python.exe", "-B -u -X utf8", "hub.py", "launcher"):
             self.assertIn(term, text)
-        for term in (script.name, "hub.py web --app", "MemHub 管理台.lnk", "图标"):
+        for term in (script.name, "hub.py web --app", "MemoBridge 管理台.lnk", "图标"):
             self.assertIn(term, first)
         self.assertNotRegex(text + first, r"(?i)\b[a-z]:[\\/]")
         self.assertIn("*.lnk", (ROOT / ".gitignore").read_text().splitlines())
         self.assertTrue((APP.parent / "icon.ico").is_file())
+
+    def test_two_windows_merge_independent_preferences_and_keep_conflicts(self):
+        route = "/api/ui-prefs"
+        self.start()
+        first_url, first_headers = self.server.url, self.write_headers
+
+        def first(body, status=200):
+            actual, _, raw = request(first_url, target=route, method="POST", headers=first_headers,
+                                     body=json.dumps(body).encode())
+            self.assertEqual(actual, status)
+            return json.loads(raw).get("data")
+
+        initial = self.api(route)
+        self.start()
+        saved = self.api(route, dict(custom_prompts=[dict(id="demo", title="标题", template="初稿")]))
+        first(dict(field="theme", revision=initial["revision"], expected="auto", value="dark"), 409)
+        first(dict(theme="light"), 409)
+        before = self.api(route)
+        prompt, = saved["custom_prompts"]
+        first(dict(field="theme", expected="auto", value="dark", revision=saved["revision"]))
+        edit = dict(field="prompt", id="demo", expected=prompt, revision=before["revision"])
+        newer = self.api(route, dict(edit, value=dict(prompt, template="新版")))
+        self.assertEqual(newer["theme"], "dark")
+        first(dict(edit, value=dict(prompt, template="另一窗口的草稿")), 409)
+        use = dict(field="usage", id="demo", revision=before["revision"])
+        first(use)
+        result = self.api(route, use)
+        self.assertEqual(result["prompt_usage"]["demo"]["count"], 2)
+        self.assertEqual(result["custom_prompts"][0]["template"], "新版")
+
+        path = self.root / "data/ui_prefs.json"
+        damaged = b'{"custom_prompts":'
+        path.write_bytes(damaged)
+        self.assertEqual(self.api(route, status=409)["code"], "INVALID_STATE")
+        first(use, 409)
+        self.assertEqual(path.read_bytes(), damaged)
 
     def test_ui_prefs_readonly_zero_write_and_validation(self):
         self.start()
@@ -369,7 +601,8 @@ class Wave6CockpitTests(WebCase):
         self.assertFalse(prefs_lock.exists())
 
         initial = self.api("/api/ui-prefs")
-        self.assertEqual(initial, dict(theme="auto", custom_prompts=[], prompt_usage={}, hidden_prompts=[]))
+        self.assertEqual(initial.pop("revision"), "missing")
+        self.assertEqual(initial, dict(theme="auto", close_action="tray", custom_prompts=[], prompt_usage={}, hidden_prompts=[]))
         self.assertFalse(prefs_file.exists())
         self.assertFalse(prefs_lock.exists())
 
@@ -445,15 +678,16 @@ class Wave6CockpitTests(WebCase):
         html, js, css = (request(self.server.url, target=u, headers=self.auth)[2].decode("utf-8")
                          for u in ("/", "/assets/app.js", "/assets/app.css"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
-        for label in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        for label in ("项目进展", "个人记忆", "记忆管家", "外部助手", "平台与 MCP", "工具与设置"):
             self.assertIn(label, nav)
         ids = re.findall(r'\bid="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), "DOM id 不能重复")
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|<style\b|(?:href|src)="https?://')
         self.assertNotRegex(css, r"@import|https?://")
         self.assertNotRegex(html + js + css, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        self.assertNotRegex(html + js, r"(?i)antigravity|codex|\.memhub\.json|staleDays|天未更新进展|data\.total\b")
+        self.assertNotRegex(html + js, r"(?i)\.memhub\.json|staleDays|天未更新进展|data\.total\b")
         self.assertIn("data.total_matched", js)
         self.assertIn("state.overview.open_sync_conflicts", js)
         self.assertIn("去处理冲突", js)
@@ -462,7 +696,7 @@ class Wave6CockpitTests(WebCase):
         self.assertEqual(manager.count('role="tabpanel"'), 3)
         self.assertNotRegex(manager, r"<textarea|<details")
         self.assertNotRegex(html + js, r"\b(?:alert|confirm)\s*\(")
-        for text in ("管理项目", "我的项目", "扫描与整理", "已归档", "仅修改在 MemHub 中的称呼，不动硬盘目录",
+        for text in ("管理项目", "我的项目", "扫描与整理", "已归档", "仅修改在忆桥中的称呼，不动硬盘目录",
                      "手动输入路径", "选择文件夹…", "/api/pick-directory", "link_existing", "project-menu",
                      "复制当前路径", "纯主题项目", "恢复使用", "移出清单", "撤销本次添加", "善后回执",
                      "undo_archive", "save_scan_roots", "rebind_and_archive", "ignore_dir", "unignore_dir"):

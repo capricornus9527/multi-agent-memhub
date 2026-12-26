@@ -4,10 +4,10 @@ import logging
 import threading
 from time import monotonic
 
-from ..models import HubError, invalid
+from ..models import HubError, invalid, line
 from .adapters import get_adapter
 from .protocol import build_context_snapshot, local_workspace, parse_gate_reply, parse_reply
-from .store import EngineLease
+from .store import EngineLease, context_revision
 
 
 class RoundtableEngine:
@@ -18,7 +18,7 @@ class RoundtableEngine:
         self.factory = adapter_factory or get_adapter
         self.interval = poll_interval_s
         self.grace = shutdown_grace_s
-        self.lease = EngineLease(store.directory / "roundtable_engine.lock")
+        self.lease = EngineLease(store.runtime)
         self._stop = stop_event or threading.Event()
         self._deadline = None
         self._guard = threading.Lock()
@@ -177,10 +177,12 @@ class RoundtableEngine:
                     return
                 seat, meeting = task["seat"], task["meeting"]
                 config = json.loads(seat["config_json"])
-                if task["kind"] == "round_gate" and seat["adapter_type"] == "agy_cli":
-                    config.pop("models", None)
-                    config["model"] = "gemini-4-neon-low"
-                adapter = self.factory(seat["adapter_type"], self.store.root, config)
+                adapter = self.factory(seat["adapter_type"], self.store.runtime, config)
+                if self.factory is get_adapter:
+                    # 适配器可能等待本机 CLI 串行锁或探测。实际调用前再审查冻结材料。
+                    adapter.before_send = lambda: self.store.check_delivery(meeting)
+                else:
+                    self.store.check_delivery(meeting)
                 if task["kind"] == "round_gate":
                     response = adapter.run_turn(prompt=task["prompt_text"], effort="fast",
                                                 workspace_dir=None, cancel_event=cancel)
@@ -258,11 +260,31 @@ class RoundtableEngine:
                 next_heartbeat = current + 5
             self._stop.wait(min(1, left))
 
+    def preview_context(self, scope=None, *, independent=False):
+        if scope is not None:
+            scope = line(scope, "scope")
+        text, _ = build_context_snapshot(self.hub, scope, independent=independent)
+        return dict(markdown=text, revision=context_revision(scope, text))
+
     def create_meeting(self, *, title, topic, seat_ids, request_id, scope=None, effort="balanced", max_rounds=5,
-                       workspace_path=None, enable_round_gate=True):
-        context, seq = build_context_snapshot(self.hub, scope)
+                       workspace_path=None, enable_round_gate=True, initiator="manual", coordinator=None,
+                       gate_seat=None, include_context=True, expected_seat_modes=None, expected_context=None,
+                       independent=False):
+        if type(include_context) is not bool or type(independent) is not bool:
+            invalid("include_context 和 independent 必须是布尔值")
+        context, seq = (build_context_snapshot(self.hub, scope, independent=independent)
+                        if include_context else ("", 0))
         # 默认启用时保持既有建会请求的幂等摘要。
         options = {} if enable_round_gate is True else {"enable_round_gate": enable_round_gate}
+        if initiator != "manual":
+            options["initiator"] = initiator
+        if not include_context:
+            options["include_context"] = False
+        if independent:
+            options["independent"] = True
+        options.update({k: v for k, v in (("coordinator", coordinator), ("gate_seat", gate_seat),
+                                          ("expected_context", expected_context),
+                                          ("expected_seat_modes", expected_seat_modes)) if v is not None})
         result = self.store.create_meeting(title=title, topic=topic, seat_ids=seat_ids, scope=scope, effort=effort,
                                            max_rounds=max_rounds, context_snapshot=context, source_change_seq=seq,
                                            request_id=request_id, workspace_path=workspace_path, **options)

@@ -3,11 +3,12 @@ import argparse
 import importlib.metadata
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import sys
 
-from .config import ROOT, generate, project_path
+from .config import generate, runtime
 from .context_pack import PRESETS
 from .local_state import SOURCE_TYPES
 from .models import HubError, KINDS, compact
@@ -16,24 +17,38 @@ from .service import Service
 
 def parser(json_errors=False):
     class Parser(argparse.ArgumentParser):
+        def parse_known_args(self, args=None, namespace=None):
+            nonlocal pet
+            if self is pet:
+                from addons.pet.cli import configure_parser
+                configure_parser(self)
+                pet = None
+            return super().parse_known_args(args, namespace)
+
         def error(self, message):
             if json_errors:
                 raise HubError("INVALID_ARGUMENT", message)
             super().error(message)
 
-    cli = Parser(description="本地共享记忆中枢")
-    cli.add_argument("--root", type=Path, default=ROOT, help="项目内独立数据根目录")
+    cli = Parser(description="忆桥 MemoBridge 本地共享记忆中枢")
+    cli.add_argument("--root", type=Path, help=r"用户数据绝对目录，默认为 %%LOCALAPPDATA%%\MemHub")
+    cli.add_argument("--isolated", action="store_true", help=argparse.SUPPRESS)
+    cli.add_argument("--local-app-data", metavar="PATH", help="指定本机应用数据绝对目录")
     cli.add_argument("--json", action="store_true")
     commands = cli.add_subparsers(dest="command", required=True)
 
     def command(name, help_text):
         p = commands.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if name in ("mcp", "web"):
+            p.add_argument("--local-app-data", metavar="PATH", default=argparse.SUPPRESS,
+                           help="指定本机应用数据绝对目录")
         if name in ("meta", "record", "supersede", "handoff", "recall", "timeline", "sync",
                     "brief", "search", "note"):
             p.add_argument("--workspace-path", help="用于解析作用域的工作区绝对目录")
         return p
 
+    command("preflight", "只读检查安装与数据目录")
     command("meta", "查询作用域、类型和槽位").add_argument("--scope")
     scope = command("scope", "管理作用域").add_subparsers(required=True)
     p = scope.add_parser("merge", help="将源作用域合并到目标作用域")
@@ -43,12 +58,26 @@ def parser(json_errors=False):
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     command("init", "初始化数据库")
+    p = command("updates", "管理每日稳定版检查、暂缓通知或只读预检 Git 和本地升级包")
+    p.add_argument("action", choices=("status", "check", "enable", "disable", "defer", "preflight"))
+    p.add_argument("--version", help="用于预检或暂缓的正式版本。预检默认使用上次成功检查发现的新版")
+    p.add_argument("--target", type=Path, help="待核验的已解压程序目录")
+    p.add_argument("--confirm", action="store_true")
+    p = command("migrate", "只读预检程序内旧资料。确认停写后才可迁出")
+    p.add_argument("--source", type=Path, help="旧版使用 --root 选择的程序内子目录，默认程序根")
+    action = p.add_mutually_exclusive_group()
+    action.add_argument("--apply", action="store_true", help="按同批次执行或续接迁出")
+    action.add_argument("--rollback", action="store_true", help="只回退尚未开放业务写入的批次")
+    p.add_argument("--legacy-stopped", action="store_true", help="已停旧服务、任务和自动重启入口")
     command("doctor", "检查运行环境和 SQLite 能力")
     command("verify", "核对数据库、版本链和索引")
     command("rebuild-index", "重建双路 FTS")
     for name, option, desc in (("export-jsonl", "--output", "导出全部当前版本（含归档与私有）"),
                                ("import-jsonl", "--input", "作为新记忆导入，撞槽条目自动归档")):
-        paths = command(name, desc).add_mutually_exclusive_group(required=True)
+        p = command(name, desc)
+        if name == "import-jsonl":
+            p.add_argument("--request-id")
+        paths = p.add_mutually_exclusive_group(required=True)
         paths.add_argument("path", nargs="?", default=argparse.SUPPRESS)
         paths.add_argument(option, dest="path", default=argparse.SUPPRESS)
     p = command("config", "仅生成项目内接入片段")
@@ -58,12 +87,25 @@ def parser(json_errors=False):
     targets.add_argument("--all", dest="all_platforms", action="store_true")
     p = command("mcp", "启动 stdio 服务")
     p.add_argument("--agent", default="user", help="默认操作者")
-    p.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
-    command("launcher", "生成项目内快捷方式").add_argument("--name", default="MemHub 管理台")
+    p.add_argument("--host-platform", help="本地宿主平台 ID，独立于操作者名称")
+    p.add_argument("--host-surface", choices=("desktop", "cli"), help="标题写回绑定的宿主来源")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--readonly", action="store_true", help="仅开放查询，跳过初始化、同步与漂移检查")
+    mode.add_argument("--propose-only", action="store_true", help="外部助手受限读取与提交分级审批提案")
+    mode.add_argument("--work", action="store_true", help="仅开放受邀 Work 个人席位的领取和回复")
+    p = command("work", "本机管理 Work 个人席位的逐会邀请")
+    p.add_argument("operation", choices=("invite", "revoke"))
+    p.add_argument("meeting_id")
+    p.add_argument("--minutes", type=int, default=120)
+    p.add_argument("--confirm", action="store_true")
+    command("launcher", "生成项目内快捷方式").add_argument("--name", default="MemoBridge 管理台")
+    pet = command("pet", "桌宠偏好、本地互动与采样器")
     p = command("web", "启动本地管理台")
+    p.add_argument("--no-pet", action="store_true", help="本次跳过桌宠自动启动")
     p.add_argument("--port", default=0, type=int)
     p.add_argument("--open", action="store_true", help="在默认浏览器中打开")
     p.add_argument("--app", action="store_true", help="初始化数据库并打开独立窗口，关窗后自动退出")
+    p.add_argument("--desktop-host", action="store_true", help=argparse.SUPPRESS)
     p = command("recall", "检索项目记忆")
     p.add_argument("--scope")
     p.add_argument("--query", default="")
@@ -145,6 +187,52 @@ def parser(json_errors=False):
         sub.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
         return sub
 
+    history = command("history", "本机近期会话授权及接力").add_subparsers(dest="operation", required=True)
+    subcommand(history, "probe", help="重新自检并缓存本机 codex.exe / agy.exe")
+    subcommand(history, "status", help="查看自动接力与各主目录的双向状态").add_argument("--scope")
+    p = subcommand(history, "configure", help="切换自动接力，指定项目时关闭可阻断该项目全部接力")
+    p.add_argument("--scope")
+    p.add_argument("--enabled", action=argparse.BooleanOptionalAction, required=True)
+    p = subcommand(history, "refresh", help="核验指定项目的主目录，样例最多 256 字符")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--force", action="store_true", help="确认重新核验已暂停的来源或跳过等待")
+    for op in ("grant", "revoke", "relay"):
+        p = subcommand(history, op)
+        p.add_argument("--workspace-path", required=True)
+        p.add_argument("--source", required=op != "relay", help="提供会话的平台注册标识")
+        p.add_argument("--reader", required=True, help="允许接手的平台注册标识")
+        if op == "grant":
+            p.add_argument("--profile", type=Path, required=True, help="Codex 配置根或 Antigravity 用户主目录")
+            p.add_argument("--list-only", action="store_true")
+            p.add_argument("--desktop", action="store_true", help="仅对 Antigravity 桌面来源显式授权，默认仍为 agy CLI")
+            p.add_argument("--confirm", action="store_true", help="允许列举和验证最近一条样例")
+        if op == "relay":
+            for key in ("scope", "conversation", "revision", "hint"):
+                p.add_argument("--" + key)
+    steward = command("steward", "按变化整理记忆").add_subparsers(dest="operation", required=True)
+    for op in ("configure", "check", "apply", "disable", "policy", "status", "patrol",
+               "accept", "ignore", "refine", "undo"):
+        p = subcommand(steward, op)
+        p.add_argument("--host", required=True)
+        if op == "check":
+            p.add_argument("--limit", type=int, default=20)
+        elif op != "status":
+            p.add_argument("--confirm", action="store_true")
+        if op in ("configure", "policy"):
+            settings = p.add_mutually_exclusive_group(required=op == "policy")
+            settings.add_argument("--policy", type=json.loads, help="巡检配置 JSON，支持 interval_hours 或旧版 interval_days")
+            settings.add_argument("--interval-hours", type=int, help="巡检间隔 1–168 小时，默认 120")
+            settings.add_argument("--interval-days", type=int, help="兼容旧版 3–7 天")
+        if op in ("accept", "ignore", "refine", "undo"):
+            p.add_argument("--entry-id", required=True)
+        if op == "accept":
+            p.add_argument("--proposal-rev", required=True)
+        if op == "configure":
+            p.add_argument("--scope", dest="scopes", action="append", required=True)
+        if op == "apply":
+            p.add_argument("--review-id", required=True)
+            p.add_argument("--items", required=True, type=json.loads)
+
     prompts = command("prompts", "全局规则与 Skill 治理").add_subparsers(dest="operation", required=True)
     subcommand(prompts, "roots", help="列出本机宿主及专属例外")
     p = subcommand(prompts, "set-root", help="授权一个宿主根目录")
@@ -199,12 +287,60 @@ def parser(json_errors=False):
     for p in (scan, undo):
         p.add_argument("--desktop-dir", type=Path, help="仅用于 .test-* 隔离根内的模拟桌面")
 
-    cloud = command("cloud", "云盘快照与双机同步").add_subparsers(dest="operation", required=True)
+    matrix = command("platform-sync", "四端 MCP 服务与迁移顾问").add_subparsers(dest="operation", required=True)
+    subcommand(matrix, "matrix")
+    for name in ("enable", "disable"):
+        p = subcommand(matrix, name)
+        p.add_argument("host_id")
+        p.add_argument("server")
+        p.add_argument("--confirm", dest="authorized", action="store_true")
+    for name in ("sync", "preview", "apply"):
+        p = subcommand(matrix, name)
+        p.add_argument("source")
+        p.add_argument("target")
+        p.add_argument("--server", dest="servers", action="append", required=name == "sync")
+        if name != "preview":
+            p.add_argument("--confirm", dest="authorized", action="store_true")
+        if name == "apply":
+            p.add_argument("--revision")
+    subcommand(matrix, "undo").add_argument("op_id")
+
+    cloud = command("cloud", "私人快照与多设备同步").add_subparsers(dest="operation", required=True)
+    for name in ("backup-machine", "verify-recovery", "restore-machine"):
+        p = subcommand(cloud, name, help="加密换机，口令或恢复码从终端安全读取")
+        p.add_argument("cloud_dir", type=Path)
+        if name == "backup-machine":
+            p.add_argument("--cached", action="store_true", help="用本机 DPAPI 令牌增量备份")
+        else:
+            p.add_argument("--expected-clock", type=int, default=0, help="已知的最低遗忘记录时钟")
+            p.add_argument("--device-id", help="恢复指定设备的内容，仍使用最新遗忘记录")
+        if name == "restore-machine":
+            p.add_argument("--target-root", type=Path, help="全新数据目录，默认使用 --root")
     for name in ("config", "reconfig"):
         paths = subcommand(cloud, name).add_mutually_exclusive_group(required=True)
         paths.add_argument("cloud_dir", nargs="?", default=argparse.SUPPRESS)
         paths.add_argument("--cloud-dir", dest="cloud_dir", default=argparse.SUPPRESS)
     subcommand(cloud, "status")
+    p = subcommand(cloud, "devices", help="设备登记、退役和重新接入")
+    p.add_argument("action", choices=("list", "register", "retire", "rejoin"))
+    p.add_argument("--device-id")
+    p.add_argument("--confirm", action="store_true")
+    p = subcommand(cloud, "retention", help="分级、宽限期和保护，真实回收需显式启用并通过换机演练")
+    p.add_argument("action", choices=("preview", "configure", "disable", "scan", "protect", "undo", "ack", "collect"))
+    p.add_argument("--snapshot-id")
+    p.add_argument("--batch-id")
+    p.add_argument("--reason", choices=("favorite", "migration", "conflict", "verified"), default="favorite")
+    p.add_argument("--confirm", action="store_true")
+    p = subcommand(cloud, "history", help="依次选择快照、条目、版本")
+    p.add_argument("--snapshot-id")
+    p.add_argument("--mid")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--offset", type=int, default=0)
+    p = subcommand(cloud, "restore-version", help="取回私人快照的一条历史版本，作为新版追加")
+    p.add_argument("--confirm", action="store_true")
+    for field in ("snapshot-id", "mid", "vuid", "expected-vuid", "expected-meta", "expected-sha256"):
+        p.add_argument("--" + field, required=True)
+    p.add_argument("--request-id")
     subcommand(cloud, "push")
     subcommand(cloud, "auto-push")
     ids = subcommand(cloud, "pull").add_mutually_exclusive_group()
@@ -225,11 +361,18 @@ def parser(json_errors=False):
     return cli
 
 
-def doctor(hub):
+def environment_report():
     try:
         sdk = importlib.metadata.version("mcp")
     except importlib.metadata.PackageNotFoundError:
         sdk = None
+    return dict(ok=sys.version_info >= (3, 12) and sqlite3.sqlite_version_info >= (3, 45, 0)
+                and sdk == "2.3.0", python=sys.version.split()[0], executable=sys.executable,
+                sqlite=sqlite3.sqlite_version, mcp=sdk)
+
+
+def doctor(hub):
+    report = environment_report()
     with hub.db.write() as conn:
         pragmas = {key: conn.execute("PRAGMA " + key).fetchone()[0] for key in (
             "journal_mode", "synchronous", "foreign_keys", "recursive_triggers",
@@ -237,15 +380,100 @@ def doctor(hub):
     with hub.db.read() as conn:
         idx = {name: conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0]
                for name in ("fts_terms", "fts_tri")}
-    ok = (sys.version_info >= (3, 12) and sqlite3.sqlite_version_info >= (3, 45, 0)
-          and sdk == "2.3.0" and list(pragmas.values()) == ["wal", 2, 1, 1, 3000, 0])
-    return dict(ok=ok, python=sys.version.split()[0], executable=sys.executable,
-                sqlite=sqlite3.sqlite_version, mcp=sdk, database=str(hub.db.path),
+    return dict(report, ok=report["ok"] and list(pragmas.values()) == ["wal", 2, 1, 1, 3000, 0],
+                database=str(hub.db.path),
                 pragmas=pragmas, readonly_fts_rows=idx)
 
 
-def dispatch(command, root, **params):
-    root = project_path(root)
+def dispatch(command, root, *, isolated=False, local_app_data=None, **params):
+    from .coordination import access, control
+    from .installation import check_start, preflight, upgrade_installed
+
+    paths = runtime(root, isolated=isolated, local_app_data=local_app_data)
+    if command == "preflight":
+        root = paths.user_root
+        parent = next(p for p in (root, *root.parents) if p.exists())
+        return dict(preflight(paths), environment=environment_report(),
+                    user_directory_writable=os.access(parent, os.W_OK))
+    if command == "updates":
+        from .updates import run
+        with access(paths, readonly=params["action"] in ("status", "preflight")):
+            if params["action"] not in ("status", "preflight"):
+                check_start(paths)
+            elif params["action"] == "preflight" and params.get("version") is None:
+                report = run(paths)
+                if report["status"] != "available" or not report["release"]:
+                    raise HubError("INVALID_ARGUMENT", "请用 --version 指定目标版本，或先执行 updates check")
+                params["version"] = report["release"]["version"]
+            return run(paths, **params)
+    if command == "migrate":
+        with access(paths, exclusive=params["apply"] or params["rollback"],
+                    readonly=not (params["apply"] or params["rollback"])):
+            from .migration import migrate
+            return migrate(paths, **params)
+    # 登记覆盖整个宿主寿命，包括后台线程、同步及跨事务的文件操作。
+    readonly = (command in ("meta", "recall", "timeline", "verify", "search")
+                or command == "platform-sync" and params["operation"] in ("matrix", "preview")
+                or command == "brief" and not params.get("write")
+                or command in ("sync", "merge_scope") and (params.get("check") or params.get("dry_run"))
+                or command == "conflicts" and params["action"] == "list"
+                or command == "mcp" and params.get("readonly")
+                or command == "history" and params["operation"] == "status"
+                or command == "catalog" and params["operation"] in ("sources", "search")
+                or command == "inbox" and params["operation"] in ("history", "scan")
+                or command == "steward" and params["operation"] in ("check", "status")
+                or command == "prompts" and (params.get("readonly") or params.get("dry_run")
+                                             or params.get("list_bundles")
+                                             or params["operation"] in ("roots", "brief"))
+                or command == "cloud" and (params["operation"] == "status"
+                                           or params["operation"] == "history"
+                                           or params["operation"] == "devices" and params["action"] == "list"
+                                           or params["operation"] == "retention" and params["action"] == "preview"
+                                           or params["operation"] == "schedule" and params.get("dry_run")
+                                           or params["operation"] == "conflicts" and params.get("action") == "list"))
+    # 首次启动先判定是否需要迁出，以免失败也产生协调文件。取得登记后须复查。
+    independent = command in ("catalog", "inbox", "prompts", "config", "launcher", "pet")
+    if command == "mcp" and params.get("propose_only"):
+        if params.get("agent") in (None, "user"):
+            raise HubError("INVALID_ARGUMENT", "--propose-only 需要显式指定外部 --agent")
+        # 保留与迁移的停写互斥，禁止自动升级主库。提案盒仍可独立写入。
+        with access(paths):
+            check_start(paths)
+            return _dispatch(command, paths, params)
+    if not readonly and not control(paths).exists():
+        check_start(paths, independent=independent, allow_upgrade=True)
+    with access(paths, readonly=readonly):
+        # 只读规则治理不依赖主库，即使主库离线也能核对已授权的宿主。
+        if command == "prompts" and params["operation"] == "check" and readonly:
+            return _dispatch(command, paths, params)
+        if check_start(paths, independent=independent, allow_upgrade=not readonly) != "upgrade_required":
+            return _dispatch(command, paths, params)
+    # 先释放本进程共享登记，独占升级后重新登记整个宿主寿命。
+    upgrade_installed(paths)
+    with access(paths):
+        check_start(paths)
+        return _dispatch(command, paths, params)
+
+
+def _dispatch(command, paths, params):
+    if command == "pet":
+        from addons.pet.cli import handle_cli
+        try:
+            result = handle_cli(argparse.Namespace(**params), paths.user_root)
+        except (ValueError, RuntimeError) as exc:
+            raise HubError("INVALID_ARGUMENT", str(exc)) from exc
+        return None if params.get("quiet") else result
+    if command in ("history", "steward"):
+        hub = Service(paths, initialize=False)
+        operation = params.pop("operation")
+        if command == "history":
+            from .history import History
+            return getattr(History(hub), operation)(**params)
+        from .steward import run
+        for key in ("interval_hours", "interval_days"):
+            if (value := params.pop(key, None)) is not None:
+                params["policy"] = {key: value}
+        return run(hub, operation, **params)
     if command == "prompts":
         from . import portable, prompts
 
@@ -253,52 +481,77 @@ def dispatch(command, root, **params):
         params.pop("format", None)
         if operation == "override":
             action = "add" if params.get("add") is not None else "remove"
-            return prompts.update_host_only_override(root, params[action], action=action)
+            return prompts.update_host_only_override(paths, params[action], action=action)
         if operation == "restore-brief" and params.pop("list_bundles", False):
-            return portable.list_portable_bundles(root)
+            return portable.list_portable_bundles(paths)
         operations = {
             "roots": prompts.get_prompt_roots, "set-root": prompts.set_host_root,
             "remove-root": prompts.remove_host_root, "unshare": prompts.unshare_asset,
             "check": prompts.check_prompts, "brief": prompts.build_alignment_brief,
             "export": portable.export_portable, "restore-brief": portable.build_restore_brief,
         }
-        return operations[operation](root, **params)
+        return operations[operation](paths, **params)
+    if command == "platform-sync":
+        operation = params.pop("operation")
+        hub = Service(paths, initialize=operation not in ("matrix", "preview"))
+        if operation in ("enable", "disable"):
+            return hub.set_mcp_enabled(enabled=operation == "enable", **params)
+        return {"matrix": hub.mcp_matrix, "preview": hub.migration_preview, "apply": hub.apply_migration,
+                "sync": hub.sync_mcp, "undo": hub.undo_migration}[operation](**params)
     if command == "cloud":
         from .cloud import Cloud
         operation = params.pop("operation").replace("-", "_")
+        if operation in ("backup_machine", "verify_recovery", "restore_machine"):
+            import getpass
+            directory = params.pop("cloud_dir")
+            cached = params.pop("cached", False)
+            if not cached and not sys.stdin.isatty():
+                raise HubError("INVALID_ARGUMENT", "请使用交互终端输入换机口令或恢复码")
+            secret = None if cached else getpass.getpass("换机口令或离线恢复码（初次备份请设置口令）> ")
+            hub = Service(paths, initialize=operation != "restore_machine")
+            try:
+                return getattr(hub, operation)(directory, secret, **params)
+            except ValueError:
+                raise HubError("INVALID_BACKUP", "口令、恢复码或加密档案校验失败") from None
         if operation == "conflicts":
             operation = "resolve" if params.pop("action") == "resolve" else "conflicts"
-        cloud = Cloud(Service(root, initialize=operation not in ("status", "conflicts", "schedule")))
+        cloud = Cloud(Service(paths, initialize=operation not in ("status", "conflicts", "schedule",
+                                                                  "devices", "retention", "history", "restore_version")))
+        if operation == "devices":
+            return cloud.manage_devices(**params)
+        if operation == "retention":
+            from .retention import run
+            return run(cloud, **params)
+        if operation in ("history", "restore_version"):
+            from .cloud_history import history, restore
+            return (history if operation == "history" else restore)(cloud, **params)
         return getattr(cloud, operation)(**params)
     if command == "config":
-        return generate(root, platform_ids=params.get("platform_ids"),
+        return generate(paths, platform_ids=params.get("platform_ids"),
                         all_platforms=params.get("all_platforms", False))
     if command == "launcher":
         from .launcher import create_shortcut
-        return create_shortcut(root, **params)
+        return create_shortcut(paths, **params)
     # 目录与收件口即使写入也只打开独立目录库。
-    readonly = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox")
-                or command == "mcp" and params.get("readonly", False)
+    no_init = (command in ("meta", "recall", "timeline", "verify", "brief", "search", "catalog", "inbox", "work")
+                or command == "mcp" and (params.get("readonly") or params.get("work") or params.get("propose_only"))
                 or command == "conflicts" and params["action"] == "list"
                 or command == "sync" and params["check"]
-                or command == "web" and not params.get("app")
+                or command == "web" and not (params.get("app") or params.get("desktop_host"))
                 or command == "merge_scope" and params["dry_run"])
-    hub = Service(root, initialize=not readonly)
+    hub = Service(paths, initialize=not no_init, writable=True if command == "web" else None)
+    if command == "work":
+        from .roundtable.participant import authorize
+        return authorize(hub, **params)
     if command == "catalog":
         from .catalog import Catalog
         operation = params.pop("operation").replace("-", "_")
-        return getattr(Catalog(root), "list_sources" if operation == "sources" else operation)(**params)
+        return getattr(Catalog(paths), "list_sources" if operation == "sources" else operation)(**params)
     if command == "inbox":
         from .inbox import inbox_history, scan_desktop_inbox, undo_inbox_batch
         operation = params.pop("operation")
-        desktop = params.get("desktop_dir")
-        parts = root.relative_to(ROOT).parts
-        isolated = parts and parts[0].startswith(".test-")
-        if operation != "history" and (isolated or desktop is not None):
-            if not isolated or desktop is None or not desktop.is_relative_to(root) or ".." in desktop.parts:
-                raise HubError("INVALID_ARGUMENT", "测试须显式指定隔离根内模拟桌面，日常使用锁定系统桌面")
         return {"scan": scan_desktop_inbox, "history": inbox_history, "undo": undo_inbox_batch}[operation](
-            root, **params)
+            paths, **params)
     if command == "note":
         if params["scope"] is None and params["workspace_path"] is None:
             params["scope"] = "global"
@@ -312,11 +565,22 @@ def dispatch(command, root, **params):
         return hub.context_pack(**params)
     if command == "web":
         from .web import serve
-        return serve(hub, params["port"], open_browser=params.get("open", False),
-                     app_mode=params.get("app", False))
+        if params.get("desktop_host"):
+            if params.get("app") or params.get("open") or not sys.stdout or sys.stdout.isatty():
+                raise HubError("INVALID_ARGUMENT", "请使用 MemoBridge.exe 启动忆桥桌面窗口")
+            return serve(hub, params["port"], app_mode=True, desktop_host=True,
+                         autostart_pet=not params.get("no_pet"))
+        options = dict(open_browser=params.get("open", False), app_mode=params.get("app", False))
+        if params.get("no_pet"):
+            options["autostart_pet"] = False
+        return serve(hub, params["port"], **options)
     if command == "mcp":
-        from .mcp_server import run
-        return run(hub, agent=params["agent"], readonly=readonly)
+        from .mcp_server import run, run_participant
+        if params.get("work"):
+            return run_participant(hub)
+        return run(hub, agent=params["agent"], readonly=params.get("readonly", False),
+                   propose_only=params.get("propose_only", False), host_platform=params.get("host_platform"),
+                   host_surface=params.get("host_surface"))
     if command == "doctor":
         return doctor(hub)
     if command == "init":
@@ -332,17 +596,20 @@ def dispatch(command, root, **params):
 
 def main(argv=None):
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+    process_entry = argv is None
     argv = sys.argv[1:] if argv is None else argv
     try:
         args = vars(parser("--json" in argv).parse_args(argv))
+        if (process_entry and "MEMHUB_TEST_HOST" in os.environ or args["isolated"]) and not os.getenv("MEMHUB_TEST_ROOT"):
+            raise HubError("INVALID_ARGUMENT", "隔离命令行缺少父进程根标记")
         as_json = args.pop("json")
         result = dispatch(**args)
     except Exception as exc:
         if sys.stderr is None:
-            if "auto-push" in argv:
+            if "auto-push" in argv or ("pet" in argv and "--token" in argv):
                 return 2
             from .launcher import notify_error
-            notify_error("MemHub 启动失败", str(exc))
+            notify_error("忆桥启动失败", str(exc))
             return 2
         if not isinstance(exc, (HubError, sqlite3.Error, OSError)):
             raise
@@ -368,6 +635,9 @@ def main(argv=None):
             return 0
         compact_output = as_json or args["command"] == "recall"
         if sys.stdout is not None:
-            print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))
-        return 0 if result.get("ok", True) else 1
+            if not compact_output and isinstance(result, str):
+                print(result)
+            else:
+                print(compact(result) if compact_output else json.dumps(result, indent=2, ensure_ascii=False))
+        return 1 if isinstance(result, dict) and not result.get("ok", True) else 0
     return 0

@@ -20,6 +20,7 @@ import zipfile
 from memhub import catalog, inbox
 from memhub.catalog import Catalog
 from memhub.cloud import Cloud
+from memhub.config import Runtime, runtime
 from memhub.inbox import (apply_inbox_moves, inbox_history, resolve_desktop_dir, scan_desktop_inbox,
                           undo_inbox_batch)
 from memhub.local_state import LocalState
@@ -51,6 +52,30 @@ class IsolatedCase(unittest.TestCase):
 
 
 class CatalogTests(IsolatedCase):
+    def test_catalog_rechecks_user_root_before_creating_database(self):
+        user = self.folder("用户")
+        catalog = Catalog(user)
+        other = self.folder("未授权")
+        user.rmdir()
+        self.junction(user, other)
+        self.invalid(catalog.add_source, "office_folder", path=self.folder("样例"))
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_source_requires_same_fixture_even_after_registration(self):
+        other = Path(self.enterContext(isolated()))
+        (other / "越界.txt").touch()
+        self.invalid(self.catalog.add_source, "office_folder", path=other)
+        self.assertFalse(self.data.exists())
+        folder = self.folder("授权目录")
+        (folder / "旧索引.txt").touch()
+        source = self.catalog.add_source("office_folder", path=folder)
+        self.assertEqual(self.catalog.scan()["indexed"], 1)
+        self.catalog.state.update(catalog_sources=[dict(source, path=str(other))])
+        report = self.catalog.scan()
+        self.assertEqual(report["indexed"], 0)
+        self.assertTrue(report["warnings"])
+        self.assertFalse(self.catalog.search()["items"])
+
     def test_short_final_base64_line_and_adjacent_prose(self):
         folder = self.folder("折行")
         first = "YWJj" * 19
@@ -275,7 +300,7 @@ class CatalogTests(IsolatedCase):
         self.assertEqual(hub.recall("项目", query), before)
         self.assertEqual(hub.verify()["change_seq"], seq)
         with hub.db.read_strict() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertFalse(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'catalog%'").fetchall())
         snapshot = cloud.push()["snapshot_id"]
         with zipfile.ZipFile(self.root / "cloud" / "snapshots" / (snapshot + ".zip")) as package:
@@ -500,6 +525,37 @@ class InboxTests(IsolatedCase):
     def undo(self, batch, **kwargs):
         return undo_inbox_batch(self.root, batch, desktop_dir=self.desktop, **kwargs)
 
+    def test_cannot_move_into_program_or_another_fixture(self):
+        program = runtime(self.root).install_root / "memhub"
+        program.mkdir(parents=True)
+        other = Path(self.enterContext(isolated()))
+        checkout = self.folder("工作树/docs")
+        (checkout.parent / ".git").touch()
+        for target in (program, other, self.folder("integrations/片段"), checkout):
+            with self.subTest(target=target):
+                self.assertEqual(self.apply(self.move(dst_dir=str(target)))["failed"], 1)
+                self.assertEqual(list(target.iterdir()), [])
+                self.assertEqual(self.file.read_bytes(), b"original")
+        self.invalid(scan_desktop_inbox, self.root, desktop_dir=other)
+
+    def test_normal_mode_locks_desktop_and_protects_entire_data_root(self):
+        paths = Runtime(self.folder("安装"), self.folder("用户"))
+        targets = [self.folder("安装/memhub"), self.folder("用户/data/staging"),
+                   self.folder("用户/插件资源")]
+        self.invalid(scan_desktop_inbox, paths, desktop_dir=self.desktop)
+
+        def fake_lookup(_hwnd, _id, _token, _flags, buffer):
+            buffer.value = str(self.desktop)
+            return 0
+
+        with patch("ctypes.windll.shell32.SHGetFolderPathW", side_effect=fake_lookup), patch.dict(os.environ):
+            os.environ.pop("MEMHUB_TEST_HOST")
+            result = apply_inbox_moves(paths, [self.move(dst_dir=str(d)) for d in targets])
+        self.assertEqual(result["failed"], len(targets))
+        self.assertEqual(self.file.read_bytes(), b"original")
+        self.assertTrue((paths.user_root / "data/catalog.sqlite3").is_file())
+        self.assertTrue(all(not list(folder.iterdir()) for folder in targets))
+
     def test_source_pinned_until_rename_or_cross_volume_delete(self):
         def probe(src, dst):
             with self.assertRaises(PermissionError):
@@ -548,8 +604,15 @@ class InboxTests(IsolatedCase):
         self.assertEqual(inbox_history(self.root)["items"][0]["batch_id"], batch)
         with self.catalog.read_strict() as conn:
             self.assertFalse(conn.execute("SELECT 1 FROM sqlite_schema WHERE name='inbox_batch'").fetchone())
-        self.assertEqual(self.undo(batch)["undone"], 1)
-        self.assertEqual(self.file.read_bytes(), b"original")
+        # v1 旧日志仅有摘要，不能证明当前文件仍是原件。仍须在首次写入补齐批次。
+        result = self.undo(batch)
+        self.assertEqual((result["undone"], result["failed"]), (0, 1))
+        self.assertIn("身份", result["items"][0]["error"])
+        with self.catalog.read_strict() as conn:
+            row = conn.execute("SELECT status FROM inbox_batch WHERE batch_id=?", (batch,)).fetchone()
+            self.assertEqual(row["status"], "completed")
+        self.assertFalse(self.file.exists())
+        self.assertEqual((self.target / self.file.name).read_bytes(), b"original")
 
     def test_intent_commit_failure_prevents_move_and_undo(self):
         with self.catalog.write() as conn:
@@ -695,8 +758,9 @@ class InboxTests(IsolatedCase):
         os.link(self.target / "来自外部", self.desktop / "链接")
         (self.target / self.file.name).write_bytes(b"other")
         before = {p: p.stat().st_mtime_ns for p in self.desktop.iterdir()}
-        self.assertEqual(resolve_desktop_dir(self.desktop), self.desktop)
-        self.invalid(resolve_desktop_dir, self.desktop / "目录联接")
+        paths = runtime(self.root)
+        self.assertEqual(resolve_desktop_dir(self.desktop, paths=paths), self.desktop)
+        self.invalid(resolve_desktop_dir, self.desktop / "目录联接", paths=paths)
         item, = self.scan()["items"]
         self.assertEqual(Path(item["src_path"]), self.file)
         self.assertEqual(item["sha256"], hashlib.sha256(b"original").hexdigest())

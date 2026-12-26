@@ -323,6 +323,7 @@ class Wave4WebTests(WebCase):
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
         cat_fn = js[js.index("async function searchCatalog"):js.index("function renderCatalogList")]
         inbox_fn = js[js.index("async function refreshInbox"):js.index("/* ---------- 工具 4")]
+        picker_fn = js[js.index("function bindPicker"):js.index("function modalDirectory")]
         collect_fn = js[js.index("function collectInboxMoves"):js.index("$('inboxApplyBtn').onclick")]
         result = run_dialog_script("""
             const nodes = {}, waiting = [], result = {errors: []};
@@ -331,6 +332,7 @@ class Wave4WebTests(WebCase):
               return {children: [], className: cls || '', textContent: text || '', value: '', checked: false,
                 disabled: false, hidden: false, dataset: {},
                 replaceChildren() { this.children = Array.from(arguments); },
+                append() { this.children.push(...arguments); },
                 appendChild(n) { this.children.push(n); return n; },
                 querySelector(sel) {
                   for (const c of this.children) {
@@ -349,7 +351,7 @@ class Wave4WebTests(WebCase):
             const api = (path, body) => new Promise((resolve, reject) => {
               waiting.push({path, body, resolve, reject});
             });
-        """ + cat_fn + "\n" + inbox_fn + "\n" + collect_fn + """
+        """ + cat_fn + "\n" + picker_fn + "\n" + inbox_fn + "\n" + collect_fn + """
             async function test(scan) {
               const oldQuery = searchCatalog(), freshQuery = searchCatalog();
               waiting.pop().resolve({items: []});
@@ -369,6 +371,7 @@ class Wave4WebTests(WebCase):
               await oldScan;
 
               result.desktop = $('inboxDesktopPath').textContent;
+              result.status = $('inboxStatus').textContent;
               const batch = $('inboxHistory').children[0];
               result.history = batch.children[1].textContent;
               const card = $('inboxRows').children[0];
@@ -378,7 +381,8 @@ class Wave4WebTests(WebCase):
             }
             test(""" + json.dumps(scan) + """).catch(e => result.errors.push(String(e)));
         """)
-        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["errors"], [], result.get("status"))
+        self.assertIn("共检测到 1 个桌面散落文件", result["status"])
         self.assertEqual(result["count"], "显示 0 条")
         self.assertEqual(result["desktop"], str(self.desktop))
         self.assertIn("撤销待核对", result["history"])
@@ -393,9 +397,10 @@ class Wave4WebTests(WebCase):
         html, js, css = (request(self.server.url, target=url, headers=self.auth)[2].decode()
                          for url in ("/", "/assets/app.js", "/assets/app.css"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 4)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["command", "profile", "tools", "settings"])
-        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(nav.count("<button"), 6)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        for title in ("项目进展", "个人记忆", "记忆管家", "外部助手", "平台与 MCP", "工具与设置"):
             self.assertIn(title, nav)
         self.assertTrue(any("管理本机资料目录白名单" in d for d in re.findall(r"<dialog\b[^>]*>(.*?)</dialog>", html, re.S)))
         for text in ("data/catalog.sqlite3", "不会混入 AI 长期记忆", "更新索引", "重建索引", "管理目录白名单",

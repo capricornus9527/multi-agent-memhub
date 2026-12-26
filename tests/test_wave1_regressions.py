@@ -373,9 +373,12 @@ class RecoveryTests(HubCase):
         third = handoff(second["vid"])
         retained = self.hub.browse()["items"][0]
         self.assertEqual((retained["visibility"], retained["pinned"]), ("private", 1))
-        handoff(third["vid"], "--visibility", "shareable", "--no-pinned")
+        with self.assertRaisesRegex(HubError, "private"):
+            handoff(third["vid"], "--visibility", "shareable", "--no-pinned")
+        self.assertEqual(self.hub.timeline(mid=first["mid"])["items"][0]["vuid"], third["vuid"])
+        handoff(third["vid"], "--no-pinned")
         latest = self.hub.timeline(mid=first["mid"])["items"][0]
-        self.assertEqual((latest["visibility"], latest["pinned"]), ("shareable", 0))
+        self.assertEqual((latest["visibility"], latest["pinned"]), ("private", 0))
         self.assertGreater(latest["meta_updated_at"], row["meta_updated_at"])
 
     def interrupted_push(self):

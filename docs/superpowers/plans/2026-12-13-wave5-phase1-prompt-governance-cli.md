@@ -204,7 +204,7 @@
 - [ ] **Step 4: 补全 Part 2 测试（`tests/test_wave5_prompts.py`）并验收**
   - 覆盖：
     1. `portable/` 冷备不污染 `snapshots/`、不改同步水位、无云盘 `.tmp`、同内容二次导出跳过去重、`--force` 强制导出；
-    2. 含 `C:\Users\...\path` 本机路径的正常规则顺利打包，含 `sk-...` / `-----BEGIN PRIVATE KEY-----` 的单个文件被跳过并记入报告、整包继续成功生成，且包内绝不含 `baseline/` 或 `local_state.json`；
+    2. 含 `C:\Users\...\path` 本机路径的正常规则顺利打包，含 `sk-...` / PEM 私钥起始标头 的单个文件被跳过并记入报告、整包继续成功生成，且包内绝不含 `baseline/` 或 `local_state.json`；
     3. `cloud.py` 隔离回归：`<cloud_dir>/portable/foo (1).zip` 绝不触发 `cloud.status()["warnings"]` 或阻断 `cloud.pull()`，而 `snapshots/foo (1).zip` 依然正常阻断；
     4. `restore-brief` 未配置 `host_roots` 拒绝执行、配置后隔离解包至 `data/staging/restore_<id>/`、Windows 绝对路径嗅探命中、目标已有同名文件冲突提示、篡改 ZIP 哈希或夹带 `../` / `baseline/` / `local_state.json` 时被拒绝、四条护栏完整呈现且绝不触碰目标宿主目录；
     5. 真实 CLI 子进程（`hub.py --root <isolated> prompts ...`）全链路测试，验证全程未创建 `data/hub.sqlite3`。

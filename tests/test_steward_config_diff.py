@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from memhub import platforms, prompts
-from tests.common import isolated
+from tests.common import fixture_header, isolated
 from tests.test_wave5_prompts import rules, snapshot, write
 from tests.test_web_and_platforms import WebCase
 
@@ -21,6 +21,75 @@ class ConfigDiffTests(WebCase):
             write(folder / "AGENTS.md", rules(text, host + "专属"))
             write(folder / ".hook-trust", "保持不变")
             prompts.set_host_root(self.root, host, folder)
+
+    def test_health_matrix_reads_only_registered_hosts_and_labels_unverified_state(self):
+        with patch("pathlib.Path.home", side_effect=AssertionError("禁止探测真实宿主")):
+            data = self.api("/api/host-health")
+        self.assertEqual({h["status"] for h in data["hosts"]}, {"unregistered"})
+        self.pair()
+        def snippet(host):
+            return platforms.render_snippet(dict(platforms.BUILTIN_PLATFORMS[host]), root=self.root)[1]
+        toml = snippet("codex")
+        legacy = toml.replace("capricornus_memobridge", "memhub").replace("hub.py", "old\\\\hub.py")
+        write(self.hosts["codex"] / "config.toml", toml + legacy + 'token = "sensitive"\n')
+        agy = json.loads(snippet("antigravity"))
+        agy["mcpServers"]["capricornus_memobridge"]["disabledTools"] = ["memory_record"]
+        write(self.hosts["antigravity"] / "mcp_config.json", json.dumps(agy))
+        self.hub.create_project("项目甲", str(self.hosts["codex"]))
+        before = snapshot(self.root)
+        data = self.api("/api/host-health")
+        self.assertEqual(snapshot(self.root), before)
+        self.assertNotIn("sensitive", json.dumps(data))
+        hosts = {h["id"]: h for h in data["hosts"]}
+        self.assertTrue(hosts["codex"]["duplicate_root"])
+        self.assertTrue(hosts["codex"]["old_path"])
+        self.assertTrue(hosts["codex"]["reload"])
+        self.assertEqual(hosts["antigravity"]["read"], "configured")
+        self.assertEqual(hosts["antigravity"]["write"], "blocked")
+        self.assertTrue(data["version"])
+        self.assertEqual(data["mcp_version"], "2.3.0")
+        self.assertEqual({(d["source"], d["reader"]) for d in data["directions"]},
+                         {("codex", "antigravity"), ("antigravity", "codex")})
+        self.assertEqual({d["permission"] for d in data["directions"]}, {"none"})
+        write(self.hosts["codex"] / "config.toml", toml + legacy.replace("--root", "--other"))
+        host = next(h for h in self.api("/api/host-health")["hosts"] if h["id"] == "codex")
+        self.assertFalse(host["duplicate_root"])
+        write(self.hosts["codex"] / "config.toml", toml.replace('"mcp"', '"mcp", "--readonly"'))
+        host = next(h for h in self.api("/api/host-health")["hosts"] if h["id"] == "codex")
+        self.assertEqual((host["read"], host["write"]), ("configured", "blocked"))
+
+    def test_slimming_diff_across_layers_no_private_or_host_only_text(self):
+        self.pair("每次提交前必须运行测试。")
+        self.assertEqual(self.api("/api/config-diff/slim")["findings"], [])
+        for scope, text in [("global", "仅本项目：将操作步骤移入 README。"),
+                            ("domain:文档", "每次提交前必须运行测试。"),
+                            ("项目甲", "逐项核验。" * 70 + "\n" + "核对依据。" * 70)]:
+            self.hub.record(scope, "preference", "约定", text, slot="rule", sync=False, force=True)
+        self.hub.record("global", "decision", "私有", "隐私内容" * 250, slot="secret",
+                        visibility="private", sync=False)
+        before = snapshot(self.root)
+        data = self.api("/api/config-diff/slim")
+        self.assertEqual(snapshot(self.root), before)
+        findings = data["findings"]
+        self.assertEqual({row["level"] for row in findings}, {"global", "domain", "project"})
+        self.assertEqual({row["reason"] for row in findings}, {"duplicate", "long", "move_down"})
+        self.assertTrue(all("@@" in row["diff"] for row in findings))
+        for hidden in ("隐私内容", "codex专属", "antigravity专属"):
+            self.assertNotIn(hidden, json.dumps(data, ensure_ascii=False))
+        self.api("/api/config-diff/slim", {}, status=405)
+
+    def test_health_unreadable_host_isolated_and_slimming_hides_full_secret_source(self):
+        self.pair("sk-0123456789abcdef\n本项目只用内部标识。")
+        write(self.hosts["codex"] / "config.toml", "[broken")
+        write(self.hosts["antigravity"] / "mcp_config.json", "[]")
+        before = snapshot(self.root)
+        data = self.api("/api/host-health")
+        self.assertEqual({r["status"] for r in data["hosts"]}, {"unavailable"})
+        self.api("/api/host-health?path=somewhere", status=400)
+        slim = self.api("/api/config-diff/slim")
+        self.assertEqual(slim["findings"], [])
+        self.assertCountEqual(slim["unavailable"], self.hosts)
+        self.assertEqual(snapshot(self.root), before)
 
     def read(self, suffix="", status=200):
         before = snapshot(self.root)
@@ -86,7 +155,7 @@ class ConfigDiffTests(WebCase):
         write(self.hosts["codex"] / "AGENTS.md",
               rules("不能显示的上下文\napi_key=first-example\npassword=second-example"))
         write(self.hosts["antigravity"] / "skills/demo/hidden-name.txt",
-              "-----BEGIN PRIVATE KEY-----\nthird-example\n-----END PRIVATE KEY-----")
+              f"{fixture_header()}\nthird-example\n-----END PRIVATE KEY-----")
         data = self.read()
         plan = data["portable"]
         self.assertEqual((plan["file_count"], plan["secret_hit_count"]), (1, 3))
@@ -117,7 +186,7 @@ class ConfigDiffTests(WebCase):
         for host, folder in self.hosts.items():
             skill = folder / "skills/demo"
             write(skill / "SKILL.md", rules("相同说明"))
-            write(skill / "fixture.txt", "-----BEGIN PRIVATE KEY-----\n" + "same\n" * 6
+            write(skill / "fixture.txt", f"{fixture_header()}\n" + "same\n" * 6
                   + f"private-line-{host}\n" + "same\n" * 6 + "-----END PRIVATE KEY-----")
         write(self.hosts["codex"] / "AGENTS.md", rules("正常改动"))
         self.assertEqual(self.read()["portable"]["secret_hit_count"], 2)
@@ -206,7 +275,9 @@ class CollaborationRulesTests(unittest.TestCase):
         root = Path(self.enterContext(isolated()))
         for platform in platforms.BUILTIN_PLATFORMS.values():
             text = platforms.render_collaboration_rules(platform, root=root)
-            for term in ("同回合", "100% 静默", "memory_archive", "调权", "授权含糊", "不可逆",
+            self.assertNotIn("100% 静默", text)
+            self.assertIn("即使召回为空也调 memory_relay", text)
+            for term in ("同回合", "获准且有依据", "memory_archive", "调权", "授权含糊", "不可逆",
                          "聊过", "决定", "实际做了", "满意", "角色", "放下", "不复活",
                          "must_do", "optional_suggestions", "高权重共识", "reason", "不按时间",
                          "冷审", "对外", "docs/STEWARD_PLAYBOOK.md"):

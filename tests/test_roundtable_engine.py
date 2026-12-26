@@ -13,7 +13,7 @@ from memhub.roundtable.engine import RoundtableEngine
 from memhub.roundtable.store import RoundtableStore
 from tests.common import HubCase
 from tests.test_roundtable_adapters import FakeCliCase
-from tests.test_roundtable_store import use_mcp_seats
+from tests.test_roundtable_store import confirmed_paste, use_mcp_seats, web_revision
 
 
 def reply(text="原话", agree=True):
@@ -92,6 +92,19 @@ class EngineTests(HubCase):
         folder.rename(self.root / "已改名")
         self.assertEqual(self.engine.create_meeting(**args)["meeting_id"], self.mid)
 
+    def test_queued_turn_rechecks_visibility_before_sending(self):
+        card = self.hub.record("global", "preference", "说明书", "不得发送", slot="user_card", sync=False)
+        self.create(["codex"])
+        self.assertIn("不得发送", self.store.get_meeting(self.mid)["context_snapshot"])
+        self.hub.set_visibility(card["mid"], "private")
+        self.engine.start()
+        deadline = time.monotonic() + 5
+        while any(self.store.scheduler_state()):
+            if time.monotonic() > deadline:
+                self.fail("应停止派发并留下可核对的失败记录")
+            self.engine.wait_for_update(self.mid, after_state_version=self.store.state_version(self.mid), wait_s=.1)
+        self.assertEqual(self.prompts, [])
+
     def test_round_gate_runs_without_workspace_and_only_auto_turn_inherits_scope(self):
         config = dict(explicit_bin="fake.exe", timeout_s=24, model="override", models={"fast": "override2"})
         self.store.upsert_seat(dict(seat_id="antigravity", display_name="统筹", adapter_type="agy_cli", config=config))
@@ -109,13 +122,14 @@ class EngineTests(HubCase):
 
         self.run_turn = run_turn
         self.mid = self.engine.create_meeting(title="会", topic="题", seat_ids=["codex"], effort="deep",
-            request_id="create", scope="demo", workspace_path=str(workspace))["meeting_id"]
+            request_id="create", scope="demo", workspace_path=str(workspace), gate_seat="antigravity")["meeting_id"]
         self.engine.start()
         detail = self.wait(lambda d: d["meeting"]["status"] == "paused")
         self.assertEqual(detail["meeting"]["pause_reason"], "need_host")
         self.assertEqual([m["msg_type"] for m in detail["messages"]], ["speech", "gate_question"])
         auto, gate = calls
-        self.assertEqual(configs[-1], dict(explicit_bin="fake.exe", timeout_s=24, model="gemini-4-neon-low"))
+        # 提问任务只选择 fast 档；模型由建会时选定的适配器配置决定。
+        self.assertEqual(configs[-1], config)
         self.assertEqual(next(json.loads(s["config_json"]) for s in self.store.list_seats()
                               if s["seat_id"] == "antigravity"), config)
         self.assertEqual((auto["effort"], auto["scope"], auto["workspace_dir"]),
@@ -129,7 +143,7 @@ class EngineTests(HubCase):
     def test_malformed_gate_fails_then_no_advances_without_speech(self):
         self.mid = self.engine.create_meeting(title="会", topic="题", seat_ids=["web_gemini"],
                                                request_id="create")["meeting_id"]
-        self.engine.ingest_web_reply(self.mid, raw_text="完成", request_id="paste")
+        confirmed_paste(self.engine, self.mid, raw_text="完成", request_id="paste")
         self.respond = lambda *_: "<<<RT_GATE>>>\nNEED_HOST: YES"
         self.engine.start()
         d = self.wait(lambda d: d["meeting"]["pause_reason"] == "gate_failed")
@@ -244,6 +258,7 @@ class EngineTests(HubCase):
 
     def post(self, task, key, agree=True):
         return self.engine.submit_mcp_reply(task["task_id"], generation_epoch=task["generation_epoch"],
+                                            attempt_no=task["attempt_no"], prompt_rev=task["prompt_rev"],
                                             raw_text=reply(agree=agree), request_id=key)
 
     def test_parallel_web_is_ready_while_failure_blocks_consensus(self):
@@ -256,7 +271,7 @@ class EngineTests(HubCase):
         for sid in ("codex", "other"):
             self.assertNotIn(f"第1轮-{sid}-观点", web)
         self.post(next(t for t in tasks if t["kind"] == "mcp_turn"), "m1")
-        self.engine.ingest_web_reply(self.mid, raw_text=reply(), request_id="w1")
+        confirmed_paste(self.engine, self.mid, raw_text=reply(), request_id="w1")
         a, b = (self.store.claim_next_pending_auto_task() for _ in range(2))
         self.complete(a)
         self.store.fail_task(b["task_id"], generation_epoch=0, attempt_no=1, error_text="失败")
@@ -287,9 +302,9 @@ class EngineTests(HubCase):
                 web, = self.store.poll_meeting(self.mid)["active_tasks"]
                 self.assertEqual(web["stale"], 1)
                 self.assertIn("增加约束", web["prompt_text"])
-                self.engine.mark_copied(web["task_id"], request_id="copy")
+                self.engine.mark_copied(web["task_id"], request_id="copy", **web_revision(web))
                 self.assertEqual(self.store.read_detail(self.mid)["active_tasks"][0]["stale"], 0)
-            self.engine.ingest_web_reply(self.mid, raw_text=reply(), request_id=f"w{n}")
+            confirmed_paste(self.engine, self.mid, raw_text=reply(), request_id=f"w{n}")
         self.assertEqual(self.store.get_meeting(self.mid)["current_round"], 3)
 
     def test_active_review_blocks_advancement_until_explicit_resume(self):
@@ -372,8 +387,9 @@ class EngineTests(HubCase):
         self.assertEqual(self.complete(running)["status"], "discarded")
         self.assertEqual(self.store.scheduler_state(), (set(), False))
         task, = self.store.read_detail(self.mid)["active_tasks"]
+        # 手动发起且未指定统筹席，收尾任务交给首位参会者。
         self.assertEqual((task["seat_id"], task["kind"], task["status"]),
-                         ("antigravity", "finalize", "waiting_external"))
+                         ("codex", "finalize", "waiting_external"))
         with self.assertRaises(HubError):
             self.engine.retry_task(running["task_id"], request_id="late")
 
@@ -627,7 +643,7 @@ class EngineTests(HubCase):
         use_mcp_seats(self.store, "antigravity", "claude")
         self.store.set_seat_mode("web_chatgpt", "web_relay")
         self.create(["antigravity", "web_chatgpt"])
-        self.engine.ingest_web_reply(self.mid, raw_text="首轮保密观点", request_id="web")
+        confirmed_paste(self.engine, self.mid, raw_text="首轮保密观点", request_id="web")
         review = self.engine.request_claude_review(self.mid, request_id="review")
         d = self.store.read_detail(self.mid, for_task_id=review["task_id"])
         self.assertNotIn("首轮保密观点", d["turn_prompt"])

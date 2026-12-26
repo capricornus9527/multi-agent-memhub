@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from memhub.db import file_lock
 from memhub.models import HubError, compact
 from memhub.service import Service
-from tests.common import HubCase, ROOT, PYTHON, FLAGS, SEEDS, environment
+from tests.common import HubCase, ROOT, PYTHON, FLAGS, SEEDS, environment, worker_root
 
 
 def perform(hub, index, job, *args):
@@ -54,7 +54,7 @@ def perform(hub, index, job, *args):
 
 
 def worker():
-    hub = Service(sys.argv[1])
+    hub = Service(worker_root(sys.argv[1]))
     index = int(sys.argv[2])
     print("ready")
     for request in sys.stdin:

@@ -12,7 +12,7 @@ import unittest
 from memhub import models
 from memhub.config import WAL_LIMIT
 from memhub.service import Service
-from tests.common import isolated, ROOT, PYTHON, FLAGS, environment
+from tests.common import isolated, ROOT, PYTHON, FLAGS, environment, worker_root
 
 POINTS = ("inserted", "indexed", "committed", "temp_written", "replaced", "race", "checkpoint")
 
@@ -219,4 +219,4 @@ class CrashTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    _victim(Path(sys.argv[1]), sys.argv[2], sys.argv[3])
+    _victim(worker_root(sys.argv[1]), sys.argv[2], sys.argv[3])

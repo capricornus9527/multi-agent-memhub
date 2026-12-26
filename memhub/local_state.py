@@ -9,7 +9,7 @@ from types import MappingProxyType
 from urllib.parse import parse_qsl, urlsplit
 import uuid
 
-from .config import project_path
+from .config import data_path
 from .db import file_lock
 from .models import HubError, compact, invalid, is_uuid4, line, now
 from .scope import (binding_context, find_memhub_config, is_reserved_scope, normalize_workspace_path,
@@ -17,6 +17,14 @@ from .scope import (binding_context, find_memhub_config, is_reserved_scope, norm
 
 SOURCE_TYPES = ("jupyter", "zotero", "project_docs", "office_folder")
 _UNSET = object()
+
+
+def unique_keys(pairs):
+    """配置的任一层级出现重复键时，不能用后一份值静默覆盖前者。"""
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("重复配置键")
+    return obj
 
 
 def valid_zotero_url(url):
@@ -53,10 +61,16 @@ def _defaults():
     return dict(cloud_dir=None, base_snapshot_id=None, synced_change_seq=None,
                 synced_platforms_hash=None, path_to_scope={}, dir_hints={}, last_push=None,
                 last_auto_push_at=None, last_auto_skip_reason=None, catalog_sources=[],
-                host_roots={}, host_only_overrides=[], project_prefs={}, scan_roots=[], ignored_dirs=[])
+                host_roots={}, host_only_overrides=[], project_prefs={}, primary_workspace={},
+                scan_roots=[], ignored_dirs=[], web_briefs={})
 
 
 def _validate_projects(state):
+    primary = state.get("primary_workspace", {})
+    if not isinstance(primary, dict) or any(
+            line(scope, "scope") != scope or is_reserved_scope(scope)
+            or path is not None and project_path_key(path) != path for scope, path in primary.items()):
+        invalid("主目录登记无效")
     prefs = state.get("project_prefs", {})
     if not isinstance(prefs, dict):
         invalid("项目偏好须为对象")
@@ -110,11 +124,12 @@ def _preference():
 
 
 class LocalState:
-    def __init__(self, root, *, layouts=None):
+    def __init__(self, root, *, layouts=None, paths=None):
+        self.paths = paths
         self.layouts = layouts
-        directory = project_path(Path(root) / "data")
-        self.path = project_path(directory / "local_state.json")
-        self.lock = project_path(directory / "local_state.lock")
+        directory = data_path(root, "data")
+        self.path = data_path(directory, "local_state.json")
+        self.lock = data_path(directory, "local_state.lock")
 
     def read(self):
         return self.update()
@@ -130,13 +145,17 @@ class LocalState:
 
     def _load(self):
         try:
-            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            path = data_path(self.path.parent, self.path.name)
+            saved = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
         except FileNotFoundError:
             return {}
         except (ValueError, RecursionError) as exc:
             raise HubError("INVALID_STATE", "无法解析本机状态，已保留原文件") from exc
         if not isinstance(saved, dict) or not is_uuid4(saved.get("device_id")):
             raise HubError("INVALID_STATE", "本机设备标识无效，已保留原文件")
+        revisions = saved.get("binding_revisions", {})
+        if not isinstance(revisions, dict) or not all(is_uuid4(v) for v in revisions.values()):
+            raise HubError("INVALID_STATE", "目录绑定修订无效，已保留原文件")
         mapping = saved.get("path_to_scope", {})
         hints = saved.get("dir_hints", {})
         if (not isinstance(mapping, dict)
@@ -163,8 +182,10 @@ class LocalState:
         prefs = state["project_prefs"]
         return MappingProxyType(dict(
             archived_scopes=frozenset(s for s, p in prefs.items() if p["archived_at"] is not None),
+            primary_workspace=MappingProxyType(state["primary_workspace"]),
             project_prefs=MappingProxyType({s: MappingProxyType(p) for s, p in prefs.items()}),
             path_to_scope=MappingProxyType(state["path_to_scope"]),
+            binding_revisions=MappingProxyType(state.get("binding_revisions", {})),
             dir_hints=MappingProxyType({s: tuple(paths) for s, paths in state["dir_hints"].items()}),
             paths_by_scope=MappingProxyType(_binding_paths(state)),
             scan_roots=tuple(state["scan_roots"]), ignored_dirs=tuple(state["ignored_dirs"]),
@@ -215,7 +236,7 @@ class LocalState:
                 return False
             if path:
                 if (mapping.get(path) not in (None, scope) or validate_project_path(path) != path
-                        or binding_context(path, mapping) != context):
+                        or binding_context(path, mapping, paths=self.paths) != context):
                     return False
             drop = paths if remove or unbind_all else ([old_path] if old_path else [])
             for p in drop:
@@ -227,6 +248,14 @@ class LocalState:
                     hints[scope] = remaining
                 else:
                     hints.pop(scope, None)
+            # 缺键为旧项目或已解绑。仅显式新建的无目录项目保留首次绑定资格。
+            primary = state["primary_workspace"]
+            if created_at:
+                primary[scope] = path
+            elif remove or unbind_all or old_path and primary.get(scope) == old_path and not path:
+                primary.pop(scope, None)
+            elif path and scope in primary and primary[scope] == old_path:
+                primary[scope] = path
             if remove:
                 prefs.pop(scope, None)
                 # 创建可能只提交了 DB，移出时也推进水位，防止同刻重建复用其凭证。
@@ -255,7 +284,7 @@ class LocalState:
             old = mapping.get(path)
             if expected is not None:
                 prior, config = expected
-                if old not in (prior, scope) or find_memhub_config(path)[0] not in (config, scope):
+                if old not in (prior, scope) or find_memhub_config(path, paths=self.paths)[0] not in (config, scope):
                     return False
             if old and old != scope and old in hints:
                 hints[old] = [p for p in hints[old] if p != path]
@@ -276,6 +305,7 @@ class LocalState:
         def remap(state):
             mapping, hints = state["path_to_scope"], state["dir_hints"]
             state["project_prefs"].pop(source, None)
+            state["primary_workspace"].pop(source, None)
             paths = hints.pop(source, [])
             reserved = is_reserved_scope(target)
             for path, scope in list(mapping.items()):
@@ -295,8 +325,17 @@ class LocalState:
             invalid("未知的本机状态字段或试图修改设备标识")
         return self._update(changes)
 
+    def rotate_device(self, expected_id, new_id):
+        if not is_uuid4(expected_id) or not is_uuid4(new_id) or new_id == expected_id:
+            invalid("重新登记需要新的设备标识")
+        return self._update(dict(device_id=new_id, last_push=None, last_auto_push_at=None,
+                                 last_auto_skip_reason=None), expected_device=expected_id)
+
     def edit_catalog_sources(self, edit):
         return self._update({}, field="catalog_sources", transform=edit)["catalog_sources"]
+
+    def edit_web_briefs(self, edit):
+        return self._update({}, field="web_briefs", transform=edit)["web_briefs"]
 
     def edit_host_roots(self, edit):
         return self._update({}, field="host_roots", transform=edit)["host_roots"]
@@ -304,16 +343,19 @@ class LocalState:
     def edit_host_only_overrides(self, edit):
         return self._update({}, field="host_only_overrides", transform=edit)["host_only_overrides"]
 
-    def _update(self, changes, edit=None, *, field=None, transform=None):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+    def _update(self, changes, edit=None, *, field=None, transform=None, expected_device=None):
+        data_path(self.path.parent).mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock):
             saved = self._load()
+            if expected_device is not None and saved.get("device_id") != expected_device:
+                raise HubError("VERSION_CONFLICT", "设备身份已改变，请重新核对")
             state = _defaults() | saved | changes
             if not saved:
                 state["device_id"] = str(uuid.uuid4())
             if edit:
                 # 项目回调只能修改本机项目字段，无法替换设备身份或同步水位。
-                keys = ("path_to_scope", "dir_hints", "project_prefs", "scan_roots", "ignored_dirs", "_project_clock")
+                keys = ("path_to_scope", "primary_workspace", "dir_hints", "project_prefs",
+                        "scan_roots", "ignored_dirs", "_project_clock")
                 projects = deepcopy({k: state[k] for k in keys if k in state})
                 if edit(projects) is False:
                     return None
@@ -322,8 +364,24 @@ class LocalState:
                 state[field] = transform(state[field].copy())
             self._validate_prompts(state)
             _validate_projects(state)
+            for scope, path in list(state["primary_workspace"].items()):
+                if path and state["path_to_scope"].get(path) != scope:
+                    del state["primary_workspace"][scope]
             if not _valid_sources(state["catalog_sources"]):
                 invalid("目录来源格式无效")
+            # 与映射同一次原子替换。解绑后重新绑定同名项目仍是一份新授权范围。
+            revisions = dict(saved.get("binding_revisions", {}))
+            current = state["path_to_scope"]
+            previous = saved.get("path_to_scope", {})
+            for path in previous.keys() - current.keys():
+                revisions.pop(path, None)
+            for path, scope in current.items():
+                if (previous.get(path) != scope or
+                        saved.get("project_prefs", {}).get(scope, {}).get("archived_at") !=
+                        state["project_prefs"].get(scope, {}).get("archived_at")):
+                    revisions[path] = str(uuid.uuid4())
+            if revisions or "binding_revisions" in saved:
+                state["binding_revisions"] = revisions
             if state != saved:
                 temp = self.path.with_name(f".local_state.{uuid.uuid4().hex}.tmp")
                 try:

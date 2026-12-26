@@ -383,4 +383,15 @@ class StewardWebTests(WebCase):
         saved = self.api(route, args | dict(archive_source=False, request_id="web-move", reason="收窄"))
         self.assertEqual(saved["visibility"], "private")
         self.assertEqual(self.api(route, args, status=409)["code"], "SLOT_CONFLICT")
-        self.assertEqual(self.api(base + "/visibility", dict(visibility="shareable"))["visibility"], "shareable")
+        route = base + "/visibility"
+        self.api(route, dict(visibility="shareable"), status=400)
+        def confirmed():
+            row = next(i for i in self.api("/api/memories")["items"] if i["mid"] == src["mid"])
+            return dict(visibility="shareable", expected_vuid=row["vuid"], expected_meta=row["meta_revision"])
+        stale = confirmed()
+        self.hub.set_pinned(src["mid"], True)
+        self.api(route, stale, status=409)
+        stale = confirmed()
+        self.hub.supersede(src["mid"], src["vid"], body="确认之后又改了正文")
+        self.api(route, stale, status=409)
+        self.assertEqual(self.api(route, confirmed())["visibility"], "shareable")

@@ -135,12 +135,12 @@ class MigrationTests(HubCase):
             ("DROP VIEW current_version", True), ("DROP TABLE version", True), ("DROP TABLE memory", True),
             ("ALTER TABLE memory_v4 RENAME TO memory", True), ("ALTER TABLE version_v4 RENAME TO version", True),
             ("DROP TABLE _vuid_map", True), ("PRAGMA foreign_key_check", True),
-            ("PRAGMA integrity_check", True), ("PRAGMA user_version=4", True), ("COMMIT", False),
+            ("PRAGMA integrity_check", True), ("PRAGMA user_version=5", True), ("COMMIT", False),
             ("PRAGMA foreign_keys = ON", False, 1), ("PRAGMA foreign_keys", False, 1),
             ("PRAGMA foreign_key_check", False)])
         self.check_v3(self.backup)
         with self.db.read() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual(self.md_rows(conn), self.md)
             for name in self.md:
                 targets = {r[2] for r in conn.execute(f"PRAGMA foreign_key_list({name})")}
@@ -189,7 +189,7 @@ class MigrationTests(HubCase):
         db.initialize()
         with db.read() as conn:
             self.assertIn("header_vid", {r[1] for r in conn.execute("PRAGMA table_info(md_state)")})
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
         path = db.directory / "hub.sqlite3.v3.bak"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
@@ -220,7 +220,7 @@ class MigrationTests(HubCase):
         with patch("memhub.db.SCHEMA_VERSION", 3), self.assertRaises(HubError) as err, self.db.write():
             self.fail("旧进程不能写新库")
         self.assertEqual(err.exception.code, "SCHEMA_MISMATCH")
-        self.assertEqual(str(err.exception), "数据库架构已升级，请重启本客户端的 MemHub MCP 进程")
+        self.assertEqual(str(err.exception), "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
         with self.db.write() as conn:
             with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY"):
                 conn.execute("UPDATE md_outbox SET vid=999")
@@ -285,8 +285,11 @@ class ServiceTests(HubCase):
         self.assertEqual(set(saved), {"device_id", "cloud_dir", "base_snapshot_id", "synced_change_seq",
                                       "synced_platforms_hash", "path_to_scope", "dir_hints", "last_push",
                                       "last_auto_push_at", "last_auto_skip_reason", "catalog_sources",
-                                      "host_roots", "host_only_overrides", "project_prefs",
-                                      "scan_roots", "ignored_dirs"})
+                                      "host_roots", "host_only_overrides", "project_prefs", "primary_workspace",
+                                      "scan_roots", "ignored_dirs", "web_briefs", "binding_revisions"})
+        self.assertEqual(uuid.UUID(saved["binding_revisions"]["D:/x"]).version, 4)
+        self.assertEqual(saved["primary_workspace"], {})
+        self.assertEqual(saved["web_briefs"], {})
         with patch("memhub.local_state.os.replace", side_effect=OSError), self.assertRaises(OSError):
             state.update(cloud_dir="other")
         self.assertEqual(LocalState(root).read(), saved)

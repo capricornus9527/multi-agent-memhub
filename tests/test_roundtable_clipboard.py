@@ -94,6 +94,10 @@ class FakeClipboard:
             self.writes.append(data.decode("utf-16-le").rstrip("\0"))
             self.post(clip.WM_CLIPBOARDUPDATE)
 
+    def is_empty(self):
+        assert self.opened
+        return not self.formats
+
     def has_format(self, fmt):
         assert self.opened
         return fmt in self.formats
@@ -174,8 +178,11 @@ class ClipboardTests(unittest.TestCase):
         self.assertEqual(len(self.fake.writes), 1)
         newer = other.create_meeting(title="另一场", topic="议题", request_id="new",
                                      seat_ids=["web_gemini"])["meeting_id"]
-        wait_until(lambda: len(self.fake.writes) == 2)
+        wait_until(lambda: other.clipboard_relay.status()["active_task_id"])
         self.assertEqual(other.clipboard_relay.meeting_id, newer)
+        self.assertEqual(len(self.fake.writes), 1)
+        other.clipboard_relay.configure(refill=True)
+        self.assertEqual(len(self.fake.writes), 2)
         with self.assertRaises(HubError):
             other.clipboard_relay.configure(enabled=False, meeting_id=self.mid)
         self.assertEqual(other.clipboard_relay.meeting_id, newer)
@@ -186,7 +193,8 @@ class ClipboardTests(unittest.TestCase):
     def test_first_web_reply_does_not_wait_for_mcp_in_round_two(self):
         self.start(("web_chatgpt", "web_gemini"))
         work, web = self.tasks()
-        self.engine.submit_mcp_reply(work["task_id"], generation_epoch=0, request_id="post", raw_text="首轮窗口")
+        self.engine.submit_mcp_reply(work["task_id"], generation_epoch=0, request_id="post", raw_text="首轮窗口",
+                                     attempt_no=work["attempt_no"], prompt_rev=work["prompt_rev"])
         self.fake.user_copy(reply(web))
         wait_until(lambda: len(self.fake.writes) == 2)
         work, web = self.tasks()
@@ -233,6 +241,32 @@ class ClipboardTests(unittest.TestCase):
         self.assertEqual(self.flush()["active_task_id"], work["task_id"])
         self.assertIn(work["task_id"], self.fake.writes[-1])
 
+    def test_resume_preserves_user_copy(self):
+        self.check_restart(False)
+
+    def test_paused_restart_preserves_user_copy(self):
+        self.check_restart(True)
+
+    def check_restart(self, pause):
+        self.start()
+        if pause:
+            self.engine.pause(self.mid, request_id="pause")
+        self.engine.stop()
+        self.fake.user_copy("保留本次复制", post=False)
+        before = self.fake.formats.copy()
+        engine = RoundtableEngine(None, self.store, poll_interval_s=.03,
+            clipboard_relay_factory=lambda e: clip.ClipboardRelay(e, backend=self.fake))
+        self.addCleanup(engine.stop)
+        self.assertTrue(engine.start())
+        if pause:
+            engine.resume(self.mid, request_id="resume")
+        wait_until(lambda: engine.clipboard_relay and engine.clipboard_relay.status()["active_task_id"])
+        relay = engine.clipboard_relay
+        relay.configure(enabled=True, meeting_id=self.mid)
+        self.assertEqual(self.fake.formats, before)
+        relay.configure(refill=True)
+        self.assertEqual(len(self.fake.writes), 2)
+
     def test_cancelled_queue_entry_cannot_complete_the_next_command(self):
         self.start()
         self.flush()
@@ -260,6 +294,15 @@ class ClipboardTests(unittest.TestCase):
         self.flush()
         self.assertEqual(len(self.fake.writes), 1)
         self.relay.configure(refill=True)
+        self.assertEqual(len(self.fake.writes), 2)
+
+    def test_refill_wait_must_not_replace_new_user_copy(self):
+        self.start()
+        self.fake.failures = 1
+        self.fake.on_retry = lambda: self.fake.user_copy("重填等待时的新复制", post=False)
+        self.assertTrue(self.relay.configure(refill=True)["warning"])
+        self.assertEqual(len(self.fake.writes), 1)
+        self.assertFalse(self.relay.configure(refill=True)["warning"])
         self.assertEqual(len(self.fake.writes), 2)
 
     def test_pause_during_open_or_after_close_cannot_ack_stale_prompt(self):
@@ -291,12 +334,54 @@ class ClipboardTests(unittest.TestCase):
             self.assertEqual(shell.call_count, 3)
             self.assertTrue(backend._added)
 
+    def test_second_reply_arrives_first_without_advancing_prompt(self):
+        self.store.set_seat_mode("web_chatgpt", "web_relay")
+        self.start(("web_gemini", "web_chatgpt"))
+        first, second = self.tasks()
+        self.fake.user_copy(reply(second, "后排先答"))
+        self.assertEqual(self.flush()["active_task_id"], first["task_id"])
+        self.assertEqual(self.tasks(), [first])
+        self.assertEqual(len(self.fake.writes), 1)
+        for text in ("后排先答", "另一份正文"):
+            self.fake.user_copy(reply(second, text))
+            self.flush()
+        self.fake.user_copy(reply(first, "队首后答"))
+        self.flush()
+        messages = self.store.read_detail(self.mid)["messages"]
+        self.assertEqual([(m["seat_id"], m["full_text"]) for m in messages],
+                         [(second["seat_id"], "后排先答"), (first["seat_id"], "队首后答")])
+        self.assertEqual(self.tasks()[0]["round_no"], 2)
+
+    def test_explicit_copy_of_gemini_selects_its_reply_and_advances(self):
+        self.store.set_seat_mode("web_chatgpt", "web_relay")
+        self.start(("web_chatgpt", "web_gemini"))
+        first, gemini = self.tasks()
+        self.assertEqual(gemini["seat_id"], "web_gemini")
+        self.fake.user_copy("已从管理台复制 Gemini 提示词")
+        from types import SimpleNamespace
+        from memhub.web import _write
+        _write(SimpleNamespace(roundtable=self.engine), "rt_task_action", gemini["task_id"],
+               dict(action="copied", request_id="copied-gemini",
+                    expected_epoch=gemini["generation_epoch"], expected_attempt=gemini["attempt_no"],
+                    expected_rev=gemini["prompt_rev"]))
+        self.assertEqual(self.relay.status()["active_task_id"], gemini["task_id"])
+        self.fake.user_copy(reply(gemini, "Gemini 先答"))
+        self.assertEqual(self.flush()["active_task_id"], first["task_id"])
+        self.assertEqual(self.tasks(), [first])
+
+    def test_finalize_without_named_host_uses_a_meeting_seat(self):
+        self.start()
+        result = self.store.mark_ready_to_finalize(self.mid, request_id="finish")
+        with self.store.read() as db:
+            seat = db.execute("SELECT seat_id FROM rt_task WHERE task_id=?", (result["task_id"],)).fetchone()
+        self.assertEqual(seat[0], "web_gemini")
+
     def test_fifo_receipts_and_idempotent_ingest_after_close(self):
         self.store.set_seat_mode("web_chatgpt", "web_relay")
         self.start(("web_gemini", "web_chatgpt"))
         first, second = self.tasks()
         self.assertIn(first["task_id"], self.fake.writes[0])
-        for text in (reply(second), "<<<RT_REPLY>>>\nSUMMARY: 无回执", reply(dict(first, prompt_rev=0))):
+        for text in ("<<<RT_REPLY>>>\nSUMMARY: 无回执", reply(dict(first, prompt_rev=0))):
             self.fake.user_copy(text)
             self.assertTrue(self.flush()["warning"])
         self.assertFalse(self.store.read_detail(self.mid)["messages"])
@@ -320,7 +405,11 @@ class ClipboardTests(unittest.TestCase):
         self.flush()
         self.assertEqual(len(self.store.read_detail(self.mid)["messages"]), 1)
         self.engine.skip_task(second["task_id"], request_id="skip")
-        wait_until(lambda: len(self.fake.writes) == 3)
+        # 迟到的重复回执不等于本次消费了用户复制的内容，换轮后仍须手动重填。
+        self.assertTrue(self.flush()["warning"])
+        self.assertEqual(len(self.fake.writes), 2)
+        self.relay.configure(refill=True)
+        self.assertEqual(len(self.fake.writes), 3)
         self.assertIn(self.tasks()[0]["task_id"], self.fake.writes[-1])
 
     def test_refresh_rechecks_owner_and_sequence_under_lock_and_allows_refill(self):
@@ -344,6 +433,42 @@ class ClipboardTests(unittest.TestCase):
         self.assertTrue(self.flush()["warning"])
         self.assertEqual(len(self.fake.writes), 2)
         self.assertEqual(self.tasks()[0]["stale"], 1)
+
+    def test_switch_preserves_new_copy_between_reply_and_next_prompt(self):
+        self.store.set_seat_mode("web_chatgpt", "web_relay")
+        self.start(("web_gemini", "web_chatgpt"))
+        first, second = self.tasks()
+        self.fake.after_close = lambda: self.fake.user_copy("用户刚复制的文档", post=False)
+        self.fake.user_copy(reply(first))
+        state = self.flush()
+        self.assertEqual(state["active_task_id"], second["task_id"])
+        self.assertTrue(state["warning"])
+        self.assertEqual(len(self.fake.writes), 1)
+        self.relay.configure(refill=True)
+        self.assertIn(second["task_id"], self.fake.writes[-1])
+
+    def test_switch_during_open_invalidates_old_prompt(self):
+        self.start()
+        other = self.store.create_meeting(title="切换", topic="新会", request_id="other",
+                                          seat_ids=["web_gemini"], enable_round_gate=False)["meeting_id"]
+        switching = threading.Thread(target=self.relay.configure, kwargs=dict(enabled=True, meeting_id=other))
+        posted = threading.Event()
+        post = self.fake.post
+
+        def enqueue(message):
+            post(message)
+            if message == clip._CONFIGURE:
+                posted.set()
+
+        with patch.object(self.fake, "post", enqueue):
+            self.fake.failures = 1
+            self.fake.on_retry = lambda: (switching.start(), posted.wait(2))
+            self.engine.host_interject(self.mid, text="旧会插话", request_id="edit")
+            self.assertTrue(posted.wait(3))
+            switching.join(5)
+        self.assertEqual(self.relay.meeting_id, other)
+        self.assertIn("新会", self.fake.writes[-1])
+        self.assertFalse(any("旧会插话" in text for text in self.fake.writes))
 
     def test_conditional_mark_cannot_ack_newer_host_revision(self):
         self.start()

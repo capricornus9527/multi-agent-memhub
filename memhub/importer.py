@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 
+from . import receipts
 from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, flag, invalid,
                      is_uuid4, line, validate_body, validate_tags, visibility_value, weight)
 from .scope import is_reserved_scope, resolve_scope
@@ -62,8 +63,13 @@ def _promotion_options(item):
         invalid("promote 不支持 expires_at")
     if "visibility" in item:
         visibility_value(item["visibility"])
-    return {key: item[key] for key in ("kind", "slot", "title", "body", "tags", "importance",
-                                       "pinned", "actor", "reason", "archive_source") if key in item}
+    options = {key: item[key] for key in ("kind", "slot", "title", "body", "tags", "importance",
+                                          "pinned", "actor", "reason", "archive_source") if key in item}
+    if "expected_visibility" in item:
+        options["expected_visibility"] = visibility_value(item["expected_visibility"])
+    if item.get("visibility") == "private":
+        options["expected_visibility"] = "private"
+    return options
 
 
 def prepare_item(conn, item, *, applying, report=None, reference_time=None):
@@ -112,13 +118,10 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
     if source:
         if source["visibility"] == "private" and item.get("visibility") == "shareable":
             report["warnings"].append("源记忆为 private，禁止改为 shareable，强制继承 private")
-        if copying:
-            visibility = source["visibility"]
-        else:
-            # 元数据变更不会推进 vuid。续写取预览约束、实时值与本次建议中的最严值。
-            expected_visibility = visibility_value(item.get("expected_visibility", "shareable"))
-            if "private" in (source["visibility"], expected_visibility):
-                visibility = "private"
+        # 续写与复制都要保留预览时的限制，单独恢复共享不会改变正文版本。
+        expected_visibility = visibility_value(item.get("expected_visibility", "shareable"))
+        if "private" in (source["visibility"], expected_visibility):
+            visibility = "private"
     report["effective_visibility"] = visibility
 
     def field(key, default=None):
@@ -191,17 +194,28 @@ def preview_import(db, raw_payload, *, reference_time=None):
     return dict(items=reports)
 
 
-def apply_import(service, items):
+def apply_import(service, items, *, request_id=None):
     results = []
+    if isinstance(items, dict) and request_id is None:
+        request_id = items.get("request_id")
     items = parse_import_payload(items)
+    if request_id is not None:
+        # 批次固定内容及顺序，逐项事务保留原有的部分成功语义。建议正文不能指定本机请求 ID。
+        request_id = line(request_id, "request_id")
+        digest = receipts.request_digest("import_batch", {"items": [receipts.import_fields(i) for i in items]})
+        with service.db.write() as conn:
+            if receipts.lookup(conn, request_id, digest) is None:
+                receipts.save(conn, request_id, digest, {"_batch": True})
     for index, item in enumerate(items):
         action = item["action"]
+        key = (receipts.request_digest("import_item", {"batch": request_id, "index": index})
+               if request_id is not None else None)
         try:
             if action == "promote":
                 result = service.promote_memory(item.get("source_mid"), item.get("expected_vuid"),
-                                                item.get("target_scope"), **_promotion_options(item))
+                                                item.get("target_scope"), request_id=key, **_promotion_options(item))
             else:
-                result = service._write("import", item=item, request_id=None, sync=True)
+                result = service._write("import", item=item, request_id=key, sync=True)
             results.append(dict(action=action, ok=True, **result))
         except HubError as exc:
             results.append(dict(action=action, ok=False, **exc.as_dict()))

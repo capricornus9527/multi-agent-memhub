@@ -13,6 +13,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from memhub import launcher
+from memhub.config import runtime
 from memhub.models import HubError
 from memhub.web import make_server
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
@@ -105,16 +106,19 @@ class CLITests(HubCase):
                 self.assertIn(f"\n{use}\n", path.read_text("utf-8"))
 
     def test_config_generate(self):
-        ag = self.root / "integrations" / "antigravity.json"
+        ag = runtime(self.root).integration_output / "antigravity.json"
         codex = ag.with_name("codex.toml")
         result = self.cli("config", "generate")
         self.assertCountEqual([Path(s) for s in result["files"]], [ag, codex])
-        server = json.loads(ag.read_text("utf-8"))["mcpServers"]["memhub"]
+        (name, server), = json.loads(ag.read_text("utf-8"))["mcpServers"].items()
+        self.assertEqual(name, "capricornus_memobridge")
         self.assertEqual(server["command"], PYTHON.drive.lower() + str(PYTHON)[2:])
-        prefix = [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:], "mcp", "--agent"]
-        self.assertEqual(server["args"], [*prefix, "antigravity"])
-        codex_server = tomllib.loads(codex.read_text("utf-8"))["mcp_servers"]["memhub"]
-        self.assertEqual(codex_server, dict(server, args=[*prefix, "codex"]))
+        prefix = [*FLAGS, ENTRY.drive.lower() + str(ENTRY)[2:], "--root", str(self.root), "--isolated",
+                  "mcp", "--agent"]
+        self.assertEqual(server["args"], [*prefix, "antigravity", "--host-platform", "antigravity",
+                                          "--host-surface", "desktop"])
+        codex_servers = tomllib.loads(codex.read_text("utf-8"))["mcp_servers"]
+        self.assertEqual(codex_servers, {"capricornus_memobridge": dict(server, args=[*prefix, "codex"])})
 
     def test_json_parse_errors(self):
         for args in (("unknown",), ("record", "--scope", "甲"),
@@ -226,7 +230,8 @@ sys.modules['tkinter'] = types.SimpleNamespace(Tk=lambda: window, filedialog=typ
     def test_cli_web_and_random_token(self):
         # stderr 上报告真实解释器的 PID，不能仅终止 venv 启动器。
         bootstrap = (
-            "import os,sys,runpy; print(os.getpid(),file=sys.stderr,flush=True); "
+            "import ctypes,os,sys,runpy; print(os.getpid(),file=sys.stderr,flush=True); "
+            "ctypes.windll.shell32.SHGetFolderPathW=lambda *args: 1; "
             "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')"
         )
         with subprocess.Popen(
@@ -249,6 +254,9 @@ sys.modules['tkinter'] = types.SimpleNamespace(Tk=lambda: window, filedialog=typ
                 status, _, page = request(url, target="/", headers={"Cookie": cookie})
                 self.assertEqual(status, 200)
                 self.assertIn(b'data-app-mode="false"', page)
+                status, _, error = request(url, target="/api/inbox/scan", headers={"Cookie": cookie})
+                self.assertEqual(status, 403)
+                self.assertEqual(json.loads(error)["error"]["code"], "FORBIDDEN")
                 with make_server(self.hub) as other:
                     self.assertNotEqual(token, other.token)
                     self.assertEqual(other.server_address[0], "127.0.0.1")

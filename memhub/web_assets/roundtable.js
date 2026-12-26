@@ -8,10 +8,11 @@
   const rosters = new Map();
   const drafts = new Map();
   const pendingWrites = new Map();
-  const versionedActions = new Set(['cancel', 'skip', 'retry', 'ready_finalize', 'add_rounds',
+  const versionedActions = new Set(['cancel', 'skip', 'retry', 'ready_finalize', 'add_rounds', 'archive',
     'fallback_web', 'answer_gate', 'skip_gate']);
   const workWarning = '⚠️ 请确认桌面端当前为个人账号（避免团队/共享账号泄露讨论）';
   let avatars, appearance, seats, room, observer, controller, timer;
+  let gateAdapters = [];
   let meetings = [];
   let active = false, archived = false, writing = false, listDue = 0;
 
@@ -71,6 +72,11 @@
       }
       const img = el('img');
       img.alt = face.title;
+      img.onerror = function () {
+        if (face.children[0] !== img) return;
+        face.dataset.file = '';
+        face.replaceChildren(el('span', 'rt-monogram', Array.from(info.badge || info.name)[0]));
+      };
       img.src = '/assets/' + file;
       face.replaceChildren(img);
     } else {
@@ -166,7 +172,7 @@
     const previous = pendingWrites.get(key);
     let submission = previous && previous.submission;
     if (!submission || previous.revision !== revision ||
-        (body.forced_task_id && submission.forced_task_id !== body.forced_task_id)) {
+        submission.forced_receipt !== body.forced_receipt) {
       submission = Object.assign({request_id: crypto.randomUUID()}, body);
       if (versionedActions.has(body.action)) submission.expected_state_version = room.version;
       pendingWrites.set(key, {submission, revision, body, meeting: body.action && room.id, taskId: task && task.task_id});
@@ -181,7 +187,7 @@
       if (err.rejected) pendingWrites.delete(key);
       const message = err.code === 'VERSION_CONFLICT' && body.action === 'copied' ?
         '提示词已更新，请刷新后重新复制' : err.code === 'VERSION_CONFLICT' && path === '/meetings' ?
-        '席位通道已变化，请重新核对通道后建会' :
+        '席位通道或共享背景已变化，请重新核对后建会' :
         /[\u4e00-\u9fff]/.test(err.message) ? err.message : '未能连接本机服务，请稍后重试';
       if (feedback) feedback.textContent = message;
       else bridge.showToast(message);
@@ -297,6 +303,7 @@
     const m = data.meeting;
     rosters.set(id, JSON.parse(m.participants_snapshot_json));
     return {title: m.title, topic: m.topic, scope: m.scope, workspace_path: m.workspace_path,
+      initiator: m.initiator, coordinator: m.coordinator, gate_seat: m.gate_seat,
       created_at: m.created_at, final_summary: m.final_summary};
   }
 
@@ -337,6 +344,7 @@
         appearance = results[2];
         ui.interject.textContent = appearance.host_name + '插话';
         seats = results[1].items.filter(s => s.enabled);
+        gateAdapters = results[1].gate_adapters || [];
         ui.create.disabled = false;
       }
       if (Date.now() >= listDue) {
@@ -569,12 +577,14 @@
       controls.append(toggle, cancel, add);
     }
     if (m.status !== 'archived') {
-      const archive = button('归档', () => action('archive'));
+      const archive = button(m.pause_reason === 'ready_to_finalize' ? '终止收尾并归档' : '归档', () => action('archive'));
       archive.disabled = !paused && m.status !== 'finalized';
       if (archive.disabled) archive.title = '暂停或定案后就能归档';
       controls.append(archive);
     }
     const meta = group('rt-meta', project);
+    if (m.coordinator) meta.append(el('span', 'rt-label', '统筹 · ' + name(m.coordinator)));
+    if (m.enable_round_gate) meta.append(el('span', 'rt-label', m.gate_seat ? '提问 · ' + name(m.gate_seat) : '轮末人工判断'));
     if (m.workspace_path) {
       const badge = el('span', 'rt-label rt-readonly', '📂 只读工作区');
       badge.title = m.workspace_path;
@@ -648,41 +658,54 @@
     });
   }
 
-  function taskAction(task, kind, done) {
-    const body = {action: kind};
-    if (kind === 'copied') {
-      Object.assign(body, {expected_epoch: task.generation_epoch, expected_attempt: task.attempt_no,
-        expected_rev: task.prompt_rev});
-    }
+  function taskAction(task, kind) {
     const target = task.attempt_no ? task : room.tasks.find(t => t.task_id === task.task_id);
     if (!target) return;
-    return write('/tasks/' + task.task_id + '/action', body, done, null, null, target);
+    return write('/tasks/' + task.task_id + '/action', {action: kind}, null, null, null, target);
   }
 
-  async function copy(text, recipient) {
+  async function copy(text, recipient, recheck) {
     if (await bridge.copyText(text, '已复制，粘贴到 ' + recipient + ' 发送即可')) return true;
+    if (recheck) text = await recheck();
     const dialog = el('dialog', 'modal');
     const preview = el('textarea', 'textarea');
     preview.readOnly = true;
     preview.rows = 7;
     preview.value = text;
-    dialog.append(group('stack', field('请手动复制以下内容，发给 ' + recipient, preview),
-      button('关闭', () => dialog.close())));
-    dialog.onclose = () => dialog.remove();
+    const actions = group('row end', button('关闭', () => dialog.close()));
+    const outcome = new Promise(resolve => {
+      if (recheck) actions.append(button('已手动复制', () => {
+        resolve(true);
+        dialog.close();
+      }, 'btn primary'));
+      dialog.onclose = () => { resolve(false); dialog.remove(); };
+    });
+    dialog.append(group('stack', field('请手动复制以下内容，发给 ' + recipient, preview), actions));
     root.append(dialog);
     dialog.showModal();
     preview.select();
-    return false;
+    return outcome;
   }
 
   async function relay(task) {
+    if (writing) return;
+    const current = room;
     const recipient = name(task.seat_id);
-    if (!await copy(task.prompt_text, recipient)) return;
-    await taskAction(task, 'copied', async result => {
-      if (result.prompt_text !== task.prompt_text) {
-        if (!await copy(result.prompt_text, recipient)) bridge.showToast('内容刚有更新，请重新复制');
-      }
-    });
+    const path = '/tasks/' + task.task_id + '/action';
+    const token = {expected_epoch: task.generation_epoch, expected_attempt: task.attempt_no,
+      expected_rev: task.prompt_rev};
+    async function fresh() {
+      const result = await postJson(path, Object.assign({action: 'prompt'}, token));
+      if (current !== room || !result.prompt_text) throw new Error('会议或提示词已变化，请重新复制');
+      return result.prompt_text;
+    }
+    try {
+      if (!await copy(await fresh(), recipient, fresh) || current !== room) return;
+      await write(path, Object.assign({action: 'copied'}, token), null, null, null, task);
+    } catch (err) {
+      bridge.showToast(err.code === 'VERSION_CONFLICT' ? '提示词已更新，请刷新后重新复制' : err.message);
+      restart();
+    }
   }
 
   function reviewing() {
@@ -746,11 +769,15 @@
           card.append(button(label, () => relay(task), 'btn xs link'));
         } else {
           const work = task.kind === 'mcp_turn' && task.seat_id === 'web_chatgpt';
-          const wake = '请只用 roundtable_read(action=detail, meeting_id=' + room.id +
+          const wake = work ? '请在受邀参会连接中调用 work_read(meeting_id=' + room.id +
+            ') 领取本席最新任务。按 prompt 独立发言，用 work_post(meeting_id=' + room.id +
+            ', permit=本次许可, raw_text=发言) 回复。下一轮继续用 work_read，许可变化先重新领取。' +
+            '若没有这两个工具，请提醒我改为网页手动回复。' :
+            '请只用 roundtable_read(action=detail, meeting_id=' + room.id +
             ', for_task_id=' + task.task_id + ') 读取本次任务，按 turn_prompt ' +
-            (review ? '独立冷审' : '独立发言') + '并用 roundtable_act(action=post) 回传。' +
-            '回复头保留 TASK、SUMMARY 和 CONSENSUS: YES/NO（仅完全一致选 YES）。' +
-            (work ? '等待下一轮时请用 for_seat_id=web_chatgpt 保持隔离。' : '');
+            (review ? '独立冷审' : '独立发言') + '并用 roundtable_act(action=post) 回传，' +
+            '携带本次 task_id、generation_epoch、attempt_no、prompt_rev。' +
+            '回复头保留 TASK、SUMMARY 和 CONSENSUS: YES/NO（仅完全一致选 YES）。';
           card.append(el('strong', '', review ? who + ' 冷审' : who));
           if (work && task.round_no > 1) {
             card.append(el('small', 'rt-follow', '自动跟进中'),
@@ -773,10 +800,12 @@
     ui.composer.hidden = !canDiscuss(m);
     ui.finish.hidden = false;
     if (m.pause_reason === 'ready_to_finalize') {
-      const check = '请对照本机真实源码与环境筛查外部网页意见，剔除过时误判、过度防御和幻觉建议。';
-      const command = '圆桌收尾 ' + room.id + '，请通读讨论。' + check + '定案并按需更新长期记忆与留档。';
-      const recipient = name('antigravity');
-      ui.finish.replaceChildren(group('rt-final-guide', el('strong', '', '讨论已结束，把口令发给 ' + recipient + ' 定案'),
+      const check = '请通读实际发言，对照原始证据说明建议、分歧、依据和待验证条件。定案不授权执行。';
+      const command = '圆桌收尾 ' + room.id + '。' + check +
+        '仅将获准沉淀的结论列入计划，无需写入就保存空计划。接替时先核对原计划、会议版本和回执，只补未完成项。';
+      const recipient = m.initiator && !['manual', 'mcp'].includes(m.initiator)
+        ? name(m.initiator) : '当前主聊';
+      ui.finish.replaceChildren(group('rt-final-guide', el('strong', '', '讨论已结束，把口令发给' + recipient + '定案'),
         el('small', '', check)),
         button('复制收尾口令', () => copy(command, recipient), 'btn primary sm'));
     } else if (m.status === 'archived' && !m.final_summary) {
@@ -790,10 +819,11 @@
       ask.disabled = gateOpen() || room.reviewRound === m.current_round;
       if (ask.disabled) ask.title = gateOpen() ? '请先处理轮末统筹' : '本轮已邀请 ' + name('claude') + ' 冷审';
       const end = button('✅ 一键结束会议', () => action('ready_finalize'), 'btn sm');
-      end.title = '停止未完成的发言，请 ' + name('antigravity') + ' 收尾';
+      end.title = '停止未完成的发言，请当前主聊收尾';
       const suggest = ['consensus', 'max_rounds'].includes(m.pause_reason);
       if (suggest) end.classList.add('primary');
-      const tip = room.online && room.running.length ? room.running.map(name).join('、') + ' 正在思考…' :
+      const open = room.tasks.filter(t => !['completed', 'skipped', 'cancelled'].includes(t.status));
+      const tip = open.length ? open.map(t => name(t.seat_id)).join('、') + ' 还有发言或提问未完成，结束后将停止等待' :
         m.status === 'paused' ? phase(m) : '随时可以收尾';
       ui.finish.replaceChildren(el('small', suggest ? 'rt-yes' : '', tip), group('rt-controls', ask, end));
       updateInput();
@@ -832,13 +862,14 @@
   }
 
   function updateInput() {
-    const gate = room.m && room.m.pause_reason === 'need_host';
+    const gate = room.m && ['need_host', 'gate_failed'].includes(room.m.pause_reason);
     const web = room.tasks.some(t => t.kind === 'web_relay' && t.status === 'waiting_external' && t.prompt_text);
     const reply = ui.input.value.includes('<<<RT_REPLY>>>');
     const empty = !ui.input.value.trim();
     ui.ingest.classList.toggle('primary', reply);
     ui.interject.classList.toggle('primary', !!gate || !reply);
-    ui.note.hidden = ui.skipGate.hidden = !gate;
+    ui.note.hidden = !gate;
+    ui.skipGate.hidden = !gate || room.m.pause_reason === 'gate_failed';
     ui.note.disabled = empty;
     ui.skipGate.disabled = reviewing();
     ui.ingest.hidden = !!gate;
@@ -861,21 +892,24 @@
       return;
     }
     const body = web ? {raw_text: raw} : {text: raw};
-    const answer = !web && !note && current.m.pause_reason === 'need_host';
+    const answer = !web && !note && ['need_host', 'gate_failed'].includes(current.m.pause_reason);
     if (answer) body.action = 'answer_gate';
     if (candidate) {
-      if (!current.tasks.some(t => t.task_id === candidate.task_id && t.status === 'waiting_external')) {
-        bridge.showToast('这条发言已处理，请检查当前待办');
+      if (!current.tasks.some(t => t.task_id === candidate.task_id && !t.stale && t.status === 'waiting_external'
+          && t.task_id + '#' + t.generation_epoch + '.' + t.attempt_no + '.' + t.prompt_rev === candidate.receipt)) {
+        bridge.showToast('待办已变化，请重新预览回复并确认归属');
         return;
       }
       body.forced_seat_id = candidate.seat_id;
       body.forced_task_id = candidate.task_id;
+      body.forced_receipt = candidate.receipt;
     }
     write('/meetings/' + current.id + (web ? '/ingest' : answer ? '/action' : '/interject'), body, data => {
       if (drafts.get(current.id) !== raw) return;
       if (data.status === 'needs_attribution') {
         if (room !== current) return;
-        ui.pick.replaceChildren(el('strong', '', '这是谁的回复？'));
+        ui.pick.replaceChildren(el('strong', '', '请核对回复开头，再选择发言席位'),
+          el('small', '', data.preview));
         data.candidates.forEach(item => {
           const choice = button(name(item.seat_id), () => submit(true, item));
           choice.prepend(avatar(seat(item.seat_id)));
@@ -1142,8 +1176,45 @@
       suggested = (selected && selected.workspace_path) || '';
       path.value = suggested;
     }
-    allow.onchange = project.onchange = updateWorkspace;
+    allow.onchange = updateWorkspace;
     updateWorkspace();
+    const include = el('input');
+    include.type = 'checkbox';
+    include.name = 'include_context';
+    include.checked = true;
+    const contextToggle = el('label', 'rt-choice');
+    contextToggle.append(include, el('span', '', '附上可共享的个人说明与所选项目背景（独立评审可关闭）'));
+    const independent = el('input');
+    independent.type = 'checkbox';
+    independent.name = 'independent';
+    const independentToggle = el('label', 'rt-choice');
+    independentToggle.append(independent, el('span', '', '白纸冷审 / 独立探索 · 仅附所选项目硬红线与基础事实'));
+    const preview = el('pre', 'code-box sm');
+    let previewId = 0, contextRevision = '', checking;
+    async function previewContext() {
+      const id = ++previewId;
+      contextRevision = '';
+      independent.disabled = !include.checked;
+      if (!include.checked) {
+        preview.textContent = '不附加记忆背景，仅使用本次议题和讨论内容。';
+        return;
+      }
+      preview.textContent = '正在核对将发给嘉宾的背景…';
+      let qs = project.value ? '?scope=' + encodeURIComponent(project.value) : '';
+      if (independent.checked) qs += (qs ? '&' : '?') + 'independent=1';
+      try {
+        const data = await request(base + '/context' + qs, {cache:'no-store'});
+        if (id !== previewId) return;
+        contextRevision = data.revision;
+        preview.textContent = data.markdown || '当前没有可附加的共享背景。';
+      } catch (err) {
+        if (id === previewId) preview.textContent = '背景读取失败，可重新核对或关闭附加背景。';
+      }
+    }
+    const refreshContext = () => { checking = previewContext(); };
+    include.onchange = independent.onchange = refreshContext;
+    project.onchange = () => { updateWorkspace(); refreshContext(); };
+    refreshContext();
     const rounds = el('select', 'select-sm');
     for (let n = 2; n <= 8; n++) rounds.append(option(n + ' 轮', n));
     rounds.value = '5';
@@ -1157,7 +1228,19 @@
     gate.name = 'enable_round_gate';
     gate.checked = true;
     const gateToggle = el('label', 'rt-choice rt-workspace-toggle');
-    gateToggle.append(gate, el('span', '', '启用轮末统筹，遇到需要拍板的分歧时向我提问'));
+    gateToggle.append(gate, el('span', '', '在轮末检查分歧，需要决定时向我提问'));
+    const chair = el('select', 'select-sm');
+    chair.name = 'coordinator';
+    chair.append(option('由当前主聊统筹', ''));
+    const gateSeat = el('select', 'select-sm');
+    gateSeat.name = 'gate_seat';
+    const capable = seats.filter(s => gateAdapters.includes(s.adapter_type));
+    seats.forEach(s => chair.append(option(identity(s).name, s.seat_id)));
+    capable.forEach(s => gateSeat.append(option(identity(s).name, s.seat_id)));
+    gateSeat.append(option('每轮由我判断', 'manual'));
+    const preferred = capable.find(s => s.is_default_selected) || capable[0];
+    gateSeat.value = preferred ? preferred.seat_id : 'manual';
+    gate.onchange = () => { gateSeat.disabled = !gate.checked; };
     const chat = seats.find(s => s.seat_id === 'web_chatgpt');
     const mode = el('select', 'select-sm');
     if (chat && channels[chat.adapter_type]) {
@@ -1186,22 +1269,29 @@
             error.textContent = '已重新读取通道，请核对后建会';
           } catch (refreshError) {
             error.textContent = '无法确认当前通道，请重新选择通道';
-            mode.disabled = false;
-            return;
           }
+        } finally {
+          mode.disabled = start.disabled = false;
         }
         syncMode();
-        mode.disabled = start.disabled = false;
       };
       people.append(group('rt-mode', field('ChatGPT 通道', mode), el('small', '', '切换后仅影响新会议')), warning);
     }
     form.append(el('h2', '', '发起新圆桌'), field('议题名称', title), field('讨论内容', topic), people, levels,
       group('rt-settings', field('关联项目', project), field('最多讨论几轮', rounds)),
-      group('rt-field', gateToggle, toggle, panel), error,
+      group('rt-settings', field('统筹席', chair), field('轮末提问', gateSeat)),
+      group('rt-field', gateToggle, toggle, panel, contextToggle, independentToggle, preview,
+        button('重新核对背景', refreshContext, 'btn link xs')), error,
       group('row end', close, start));
     form.onsubmit = async event => {
       event.preventDefault();
       if (start.disabled) return;
+      await checking;
+      if (start.disabled) return;
+      if (include.checked && !contextRevision) {
+        error.textContent = '请先重新核对共享背景，或关闭附加背景。';
+        return;
+      }
       const ids = Array.from(choices.querySelectorAll('input:checked'), box => box.value);
       if (!title.value.trim() || !topic.value.trim() || !ids.length) {
         error.textContent = '请写好议题和讨论内容，并至少选一位嘉宾。';
@@ -1215,8 +1305,12 @@
       error.textContent = '';
       mode.disabled = start.disabled = close.disabled = true;
       const body = {title: title.value.trim(), topic: topic.value.trim(), seat_ids: ids,
-        enable_round_gate: gate.checked,
+        enable_round_gate: gate.checked, include_context: include.checked,
         scope: project.value || null, effort: form.elements.effort.value, max_rounds: Number(rounds.value)};
+      if (chair.value) body.coordinator = chair.value;
+      if (gate.checked) body.gate_seat = gateSeat.value;
+      if (include.checked) body.expected_context = contextRevision;
+      if (include.checked && independent.checked) body.independent = true;
       if (allow.checked) body.workspace_path = path.value.trim();
       if (mode.name && ids.includes('web_chatgpt')) body.expected_seat_modes = {web_chatgpt: mode.value};
       await write('/meetings', body, result => {

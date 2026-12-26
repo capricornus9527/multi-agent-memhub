@@ -2,6 +2,7 @@
 from contextlib import closing
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ from memhub.db import file_lock
 from memhub.models import HubError, compact, now
 from memhub.service import Service
 from memhub.sync import Sync
-from tests.common import HubCase, ROOT, ENTRY, PYTHON, FLAGS, environment
+from tests.common import HubCase, ROOT, ENTRY, PYTHON, FLAGS, environment, isolated
 
 
 def view(hub, mid):
@@ -54,7 +55,7 @@ class CloudTests(HubCase):
     def test_v4_empty_projects_round_trip_and_fork_after_removal(self):
         def empty_projects(machine):
             with machine.db.read() as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
                 self.assertEqual([row[1] for row in conn.execute("PRAGMA table_info(scope_meta)")],
                                  ["scope", "display_name", "aliases_json", "updated_at", "updated_device"])
                 self.assertEqual(conn.execute("SELECT count(*) FROM memory").fetchone()[0], 0)
@@ -137,20 +138,28 @@ class CloudTests(HubCase):
             conn.execute("INSERT INTO hub_meta VALUES('pending_merge_parents',NULL,?)",
                          (compact(parents),))
         writes, original = [], Path.open
+        head = self.directory / "heads" / (self.hub.device_id + ".json")
 
         def inspect(path, *args, **kwargs):
             if path.is_relative_to(self.directory):
                 if any(flag in kwargs.get("mode", args[0] if args else "r") for flag in "wx+a"):
                     writes.append(path)
-                self.assertNotEqual(path.suffix, ".tmp")
+                if path.suffix == ".tmp":
+                    # 仅允许头指针用同目录临时文件原子发布，不允许云盘暂存数据库或包。
+                    self.assertEqual(path.parent, head.parent)
+                    self.assertRegex(path.name, rf"^\.{self.hub.device_id}\.[a-f0-9]{{32}}\.tmp$")
+                    self.assertEqual(args[0], "xb")
             return original(path, *args, **kwargs)
 
-        with patch.object(Path, "open", inspect):
+        with patch.object(Path, "open", inspect), patch("os.replace", wraps=os.replace) as replace:
             result = self.a.push()
         sid = result["snapshot_id"]
         path = self.snapshots / (sid + ".zip")
-        self.assertEqual(writes, [path, path.with_suffix(".manifest.json"),
-                                  self.directory / "heads" / (self.hub.device_id + ".json")])
+        self.assertEqual(writes[:2], [path, path.with_suffix(".manifest.json")])
+        temporary, = writes[2:]
+        replace.assert_any_call(temporary, head)
+        self.assertFalse(temporary.exists())
+        self.assertEqual(json.loads(head.read_bytes())["snapshot_id"], sid)
         self.assertEqual(result["zip_sha256"], sha256(path.read_bytes()).hexdigest())
         self.assertEqual(result["zip_size"], path.stat().st_size)
         self.assertFalse(list(self.directory.rglob("*.tmp")))
@@ -158,7 +167,7 @@ class CloudTests(HubCase):
             self.assertCountEqual(z.namelist(), ["snapshot.sqlite3", "platforms.json",
                                                  "memories_latest.jsonl", "manifest.json"])
             m = json.loads(z.read("manifest.json"))
-            self.assertEqual((m["memory_count"], m["version_count"], m["schema_version"]), (1, 2, 4))
+            self.assertEqual((m["memory_count"], m["version_count"], m["schema_version"]), (1, 2, 5))
             self.assertEqual(m["parent_snapshot_ids"], parents)
             self.assertEqual(sha256(z.read("platforms.json")).hexdigest(), m["platforms_sha256"])
             self.assertEqual(sha256(z.read("snapshot.sqlite3")).hexdigest(), m["db_sha256"])
@@ -174,7 +183,7 @@ class CloudTests(HubCase):
             self.assertFalse(conn.execute("SELECT key FROM hub_meta WHERE key LIKE 'pending_%'").fetchall())
         self.assertFalse(self.a.status()["pending_merge_parents"])
 
-    def test_readonly_status_and_head_repair_never_download_zip(self):
+    def test_readonly_status_skips_zip_but_repair_verifies_it(self):
         self.b.push()
         self.a.push()
         latest = self.a.push()
@@ -203,10 +212,53 @@ class CloudTests(HubCase):
                     self.assertEqual(path.exists(), not missing)
                     if not missing:
                         self.assertEqual(path.read_bytes(), b"broken")
-                self.assertTrue(self.a.repair_head()["repaired"])
-                self.assertEqual(json.loads(path.read_bytes())["snapshot_id"], latest["snapshot_id"])
-                self.assertEqual(other.read_bytes(), original)
+            # V1 修复必须验证包体。状态查询仍严禁下载 ZIP 或改写任何文件。
+            self.assertTrue(self.a.repair_head()["repaired"])
+            self.assertEqual(json.loads(path.read_bytes())["snapshot_id"], latest["snapshot_id"])
+            self.assertEqual(other.read_bytes(), original)
         self.assertFalse(self.a.status()["needs_head_repair"])
+
+    def test_default_pull_uses_lineage_and_requires_branch_choice(self):
+        third = Cloud(Service(self.root / "C"))
+        third.config(self.directory)
+        self.hub.record("项目", "fact", "旧分叉", "未合并")
+        older = self.a.push()
+        self.b.hub.record("项目", "fact", "较新", "独立")
+        newer = self.b.push()
+        self.assertCountEqual(third.status()["remote_candidates"], [older["snapshot_id"], newer["snapshot_id"]])
+        self.blocked("MULTIPLE_HEADS", third.pull)
+        third.pull(newer["snapshot_id"])
+        self.assertEqual(third.status()["remote_candidates"], [older["snapshot_id"]])
+        self.assertEqual(third.pull()["snapshot_id"], older["snapshot_id"])
+        self.assertEqual(third.hub.verify()["memories"], 2)
+        self.assertTrue(third.pull()["already_included"])
+
+    def test_damaged_or_incomplete_branch_never_repairs_or_claims_current(self):
+        first = self.a.push()
+        last = self.a.push()
+        head = self.directory / "heads" / (self.hub.device_id + ".json")
+        parent = self.snapshots / (first["snapshot_id"] + ".manifest.json")
+        raw = parent.read_bytes()
+        parent.unlink()
+        self.blocked("CLOUD_SYNCING", self.b.pull)
+        parent.write_bytes(raw)
+        tip = self.snapshots / (last["snapshot_id"] + ".manifest.json")
+        latest = tip.read_bytes()
+        tip.unlink()
+        self.assertFalse(self.a.repair_head()["repaired"])
+        self.assertEqual(json.loads(head.read_bytes())["snapshot_id"], last["snapshot_id"])
+        self.blocked("CLOUD_SYNCING", self.b.pull)
+        tip.write_bytes(latest)
+        self.b.pull()
+        from memhub.cloud_devices import snapshot
+        self.assertIn(last["snapshot_id"], snapshot(self.directory)[self.b.hub.device_id]["dependencies"])
+        head.unlink()
+        package = self.snapshots / (last["snapshot_id"] + ".zip")
+        package.write_bytes(bytes(package.stat().st_size))
+        self.blocked("INVALID_SNAPSHOT", self.a.repair_head)
+        package.unlink()
+        self.blocked("CLOUD_SYNCING", self.b.pull, last["snapshot_id"])
+        self.assertFalse(head.exists())
 
     def test_cloud_copy_missing_digest_and_schema_guards(self):
         sid = self.a.push()["snapshot_id"]
@@ -218,11 +270,11 @@ class CloudTests(HubCase):
         self.blocked("CLOUD_CONFLICT_COPY", self.b.pull, sid)
         copy.unlink()
         m = json.loads(side.read_bytes())
-        side.write_text(compact(dict(m, schema_version=5)), encoding="utf-8")
+        side.write_text(compact(dict(m, schema_version=6)), encoding="utf-8")
         self.blocked("SCHEMA_MISMATCH", self.b.pull, sid)
         side.write_text(compact(m), encoding="utf-8")
         path.write_bytes(bytes(path.stat().st_size))
-        self.blocked("CLOUD_SYNCING", self.b.pull, sid)
+        self.blocked("INVALID_SNAPSHOT", self.b.pull, sid)
         path.unlink()
         self.blocked("CLOUD_SYNCING", self.b.pull, sid)
 
@@ -310,6 +362,121 @@ class CloudTests(HubCase):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM sync_conflict").fetchone()[0], 1)
 
+    def test_opposing_slot_decisions_need_reconciliation(self):
+        for machine, choice in ((self.a, "甲"), (self.b, "乙")):
+            machine.hub.record("工作", "decision", choice, choice, slot="route")
+        left, right = self.a.push()["snapshot_id"], self.b.push()["snapshot_id"]
+        for machine, incoming in ((self.a, right), (self.b, left)):
+            machine.pull(incoming)
+            machine.resolve(machine.conflicts()["items"][0]["id"], "keep_remote")
+        left, right = self.a.push()["snapshot_id"], self.b.push()["snapshot_id"]
+        for machine, incoming in ((self.a, right), (self.b, left)):
+            self.assertTrue(machine.pull(incoming)["has_open_conflicts"])
+            conflict, = machine.conflicts()["items"]
+            machine.resolve(conflict["id"], "keep_local")
+            self.assertEqual(machine.hub.browse(scope="工作")["total_matched"], 1)
+
+    def test_opposing_resolutions_need_reconciliation(self):
+        first = self.share()
+        for machine, body in ((self.a, "甲方案"), (self.b, "乙方案")):
+            machine.hub.supersede(first["mid"], expected_vuid=first["vuid"], body=body)
+        left, right = self.a.push()["snapshot_id"], self.b.push()["snapshot_id"]
+        for machine, incoming in ((self.a, right), (self.b, left)):
+            machine.pull(incoming)
+            machine.resolve(machine.conflicts()["items"][0]["id"], "keep_remote")
+        left, right = self.a.push()["snapshot_id"], self.b.push()["snapshot_id"]
+        for machine, incoming in ((self.a, right), (self.b, left)):
+            self.assertTrue(machine.pull(incoming)["has_open_conflicts"])
+
+    def test_fast_forward_cannot_drop_local_versions(self):
+        original = self.hub.record("工作", "fact", "本机内容", "保留历史", visibility="private")
+        first = self.a.push()
+        self.b.pull(first["snapshot_id"])
+        # 模拟旧端在空库继承了同一父快照。只使用合成目录。
+        empty = Cloud(Service(self.root / "empty"))
+        empty.config(self.directory)
+        empty.state.update(base_snapshot_id=first["snapshot_id"])
+        incoming = empty.push()
+        self.blocked("INVALID_SNAPSHOT", self.b.pull, incoming["snapshot_id"])
+        self.assertEqual(self.b.hub.timeline(mid=original["mid"])["items"][0]["vuid"], original["vuid"])
+
+    def test_fast_forward_cannot_shorten_chain(self):
+        row = self.share()
+        old = Cloud(Service(self.root / "old"))
+        old.config(self.directory)
+        old.pull()
+        newer = self.hub.supersede(row["mid"], row["vid"], body="必须保留的版本")
+        tip = self.a.push()["snapshot_id"]
+        self.b.pull(tip)
+        old.state.update(base_snapshot_id=tip)
+        old.hub.create_project("旧端")
+        incoming = old.push()
+        self.blocked("INVALID_SNAPSHOT", self.b.pull, incoming["snapshot_id"])
+        self.assertEqual(self.b.hub.timeline(mid=row["mid"])["items"][0]["vuid"], newer["vuid"])
+
+    def test_push_stops_on_regressed_watermark(self):
+        self.share()
+        state = self.a.status()
+        self.a.state.update(synced_change_seq=state["change_seq"] + 1)
+        self.blocked("INVALID_STATE", self.a.push)
+
+    def test_incomplete_pushed_package_is_not_a_complete_backup(self):
+        self.hub.record("工作", "fact", "标题", "待核验")
+        sid = self.a.push()["snapshot_id"]
+        package = self.snapshots / (sid + ".zip")
+        package.write_bytes(package.read_bytes()[:10])
+        self.assertTrue(self.a.status()["incomplete_heads"])
+        self.assertTrue(self.b.status()["incomplete_heads"])
+        self.assertIn("未完整", str(self.a.auto_push(idle_seconds=1200)))
+        self.blocked("CLOUD_SYNCING", self.b.pull, sid)
+
+    def test_history_restore_respects_other_branch_sources(self):
+        from memhub.cloud_history import history, restore
+        target = self.hub.record("工作", "decision", "甲", "本机选择", slot="route")
+        source = self.b.hub.record("工作", "decision", "乙", "来源内容", slot="route")
+        left, right = self.a.push()["snapshot_id"], self.b.push()["snapshot_id"]
+        self.a.pull(right)
+        self.b.pull(left)
+        self.a.resolve(self.a.conflicts()["items"][0]["id"], "keep_local")
+        self.b.resolve(self.b.conflicts()["items"][0]["id"], "merged",
+                       primary_mid=target["mid"], body="合并内容 SRC-MATERIAL")
+        sid = self.b.push()["snapshot_id"]
+        self.hub.set_visibility(source["mid"], "private")
+        preview = history(self.a, sid, mid=target["mid"])
+        def apply():
+            return restore(self.a, sid, target["mid"], preview["items"][0]["vuid"],
+                           expected_vuid=preview["current_vuid"], expected_meta=preview["current_meta"],
+                           expected_sha256=preview["zip_sha256"], confirm=True)
+        self.assertFalse(preview["can_restore"])
+        self.blocked("VERSION_CONFLICT", apply)
+        self.assertNotIn("SRC-MATERIAL", self.hub.context_pack(scope="工作")["markdown"])
+
+    def test_merge_into_local_slot_honors_private_after_conflict(self):
+        self.hub.record("冲突", "decision", "远端", "受限材料", slot="选择")
+        local = self.b.hub.record("冲突", "decision", "本地", "本地条目", slot="选择")
+        self.a.push()
+        self.b.pull()
+        conflict, = self.b.conflicts()["items"]
+        self.b.hub.set_visibility(conflict["current"]["mid"], "private")
+        self.b.resolve(conflict["id"], "merged", primary_mid=local["mid"], body="合并后的受限材料")
+        latest = self.b.hub.timeline(mid=local["mid"])["items"][0]
+        self.assertEqual(latest["visibility"], "private")
+        self.assertNotIn("受限材料", self.b.hub.context_pack(scope="冲突")["markdown"])
+
+    def test_restrict_archived_source_after_slot_merge(self):
+        for choice in ("远端", "本地"):
+            remote = self.hub.record("冲突", "decision", "远端", "原始", slot=choice)
+            local = self.b.hub.record("冲突", "decision", "本地", "分支", slot=choice)
+            self.a.push()
+            self.b.pull()
+            conflict, = self.b.conflicts()["items"]
+            main, source = (remote, local) if choice == "远端" else (local, remote)
+            self.b.resolve(conflict["id"], "merged", primary_mid=main["mid"], body="合并结果")
+            self.b.push()
+            self.a.pull()
+            self.hub.set_visibility(source["mid"], "private")
+            self.assertNotIn("合并结果", self.hub.context_pack(scope="冲突")["markdown"])
+
     def test_branch_and_slot_four_resolutions_and_repeat_fingerprints(self):
         forks, slots = {}, {}
         for name in RESOLUTIONS:
@@ -333,6 +500,7 @@ class CloudTests(HubCase):
         parents = status["pending_merge_parents"]
         self.assertEqual(parents[0], remote["snapshot_id"])
         self.assertEqual(parents[1], status["heads"][self.b.hub.device_id]["snapshot_id"])
+        self.blocked("PUSH_PENDING", self.b.config, self.root / "另一云盘")
         rows = self.b.conflicts()["items"]
         self.assertEqual(len(rows), 8)
         with self.b.db.write() as conn:
@@ -518,7 +686,7 @@ class CloudTests(HubCase):
         self.assertFalse(result["has_open_conflicts"])
         self.assertEqual(self.b.hub.browse(scope="新项目")["items"][0]["mid"], extra["mid"])
         latest = self.b.hub.timeline(mid=first["mid"])["items"][0]
-        self.assertEqual((latest["pinned"], latest["visibility"], latest["body"]), (1, "shareable", "本地进展"))
+        self.assertEqual((latest["pinned"], latest["visibility"], latest["body"]), (1, "private", "本地进展"))
         self.assertEqual(latest["parent_vuid"], first["vuid"])
         with self.b.db.read() as conn:
             scope = conn.execute("SELECT * FROM scope_meta").fetchone()
@@ -532,6 +700,30 @@ class CloudTests(HubCase):
         self.assertEqual(items["shared"]["name"], "远端")
         self.assertTrue({"extra0", "extra1"} <= items.keys())
         self.assertTrue(self.b.hub.verify()["ok"])
+
+    def test_pull_waits_for_frozen_finalize_and_preserves_local_private_on_fast_forward(self):
+        from memhub.roundtable.store import RoundtableStore
+        first = self.hub.record("项目", "fact", "保留隐私", "内容", visibility="private")
+        self.a.push()
+        self.b.pull()
+        rt = RoundtableStore(self.b.hub.root)
+        mid = rt.create_meeting(title="对账", topic="待定", seat_ids=["web_chatgpt"],
+                                request_id="meeting")["meeting_id"]
+        rt.mark_ready_to_finalize(mid, request_id="finish")
+        plan = [dict(tool="memory_record", args=dict(request_id="pending", scope="demo", actor="test",
+                                                      kind="fact", title="未完成", body="待确认"))]
+        rt.save_finalize_plan(mid, finalize_plan_json=json.dumps(plan), request_id="freeze")
+        # 合成旧客户端，未携带恢复共享的依据。
+        with self.hub.db.write() as conn:
+            conn.execute("UPDATE memory SET visibility='shareable', pinned=1 WHERE mid=?", (first["mid"],))
+        self.a.push()
+        with self.assertRaisesRegex(HubError, "收尾"):
+            self.b.pull()
+        rt.archive_meeting(mid, request_id="stop", expected_state_version=rt.state_version(mid))
+        self.assertFalse(self.b.pull()["merged"])
+        latest = self.b.hub.timeline(mid=first["mid"])["items"][0]
+        self.assertEqual((latest["pinned"], latest["visibility"]), (1, "private"))
+        self.assertTrue(self.b.status()["dirty"])
 
     def test_fast_forward_edit_after_db_replace_accepts_trusted_old_header(self):
         first = self.share()
@@ -614,7 +806,7 @@ class CloudTests(HubCase):
         self.assertEqual(result["device_id"], self.b.hub.device_id)
         self.assertEqual(result["available_snapshots"][0]["snapshot_id"], sid)
         for path in result["files"]:
-            self.assertTrue(Path(path).is_relative_to(self.b.hub.root / "integrations"))
+            self.assertTrue(Path(path).is_relative_to(self.b.hub.runtime.integration_output))
         self.assertFalse(self.cli(self.b, "pull", "--snapshot-id", sid)["merged"])
         self.b.hub.supersede(first["mid"], first["vid"], body="分支")
         self.hub.supersede(first["mid"], first["vid"], body="主链")
@@ -627,6 +819,9 @@ class CloudTests(HubCase):
         self.assertTrue(preview["dry_run"])
         self.assertIn("pythonw.exe", str(preview["command"]))
         self.assertIn("auto-push", str(preview["command"]))
+        action = preview["command"][preview["command"].index("/TR") + 1]
+        self.assertIn(str(self.b.hub.root), action)
+        self.assertIn("--isolated", action)
         calls = []
         with patch("memhub.cloud.subprocess.run", side_effect=AssertionError):
             self.b.schedule(executor=calls.append)
@@ -735,6 +930,43 @@ class CloudTests(HubCase):
         raw = (self.root / "integrations/platforms.json").read_bytes()
         self.assertEqual(sha256(raw).hexdigest(), state["synced_platforms_hash"])
         self.assertFalse(self.a.auto_push(idle_seconds=601)["pushed"])
+
+    def test_hardlinked_head_and_manifest_cannot_damage_other_files(self):
+        other = Path(self.enterContext(isolated())) / "外部哨兵"
+        other.write_bytes(b"outside")
+        self.a.push()
+        head = self.directory / "heads" / (self.hub.device_id + ".json")
+        head.unlink()
+        os.link(other, head)
+        for operation in (self.a.repair_head, self.a.push):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(HubError):
+                    operation()
+                self.assertEqual(other.read_bytes(), b"outside")
+                self.assertTrue(head.samefile(other))
+        head.unlink()
+        self.a.push()
+
+        def stop(stage):
+            if stage == PUSH_POINTS[1]:
+                raise RuntimeError("模拟中断")
+
+        with patch.object(models, "fault_hook", stop), self.assertRaises(RuntimeError):
+            self.a.push()
+        m = self.a._pending()["manifest"]
+        manifest = self.snapshots / (m["snapshot_id"] + ".manifest.json")
+        prefix = compact(m).encode()[:32]
+        other.write_bytes(prefix)
+        os.link(other, manifest)
+        with self.assertRaises(HubError):
+            self.a.push()
+        self.assertEqual(other.read_bytes(), prefix)
+        self.assertTrue(manifest.samefile(other))
+
+    def test_isolated_auto_push_never_queries_real_idle_state(self):
+        with patch("memhub.cloud._idle_seconds", return_value=9999) as idle:
+            self.assertFalse(self.a.auto_push()["pushed"])
+            idle.assert_not_called()
 
     def test_recovery_of_incomplete_cloud_writes(self):
         for point in PUSH_POINTS[:2]:

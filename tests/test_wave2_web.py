@@ -20,9 +20,10 @@ class BrowseTests(WebCase):
         html, script = (request(self.server.url, target=path, headers=self.auth)[2].decode()
                         for path in ("/", "/assets/app.js"))
         nav, = re.findall(r"<nav\b[^>]*>(.*?)</nav>", html, re.S)
-        self.assertEqual(nav.count("<button"), 4)
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav), ["command", "profile", "tools", "settings"])
-        for title in ("发给 AI", "我的画像", "小工具库", "设置与同步"):
+        self.assertEqual(nav.count("<button"), 6)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', nav),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        for title in ("项目进展", "个人记忆", "记忆管家", "外部助手", "平台与 MCP", "工具与设置"):
             self.assertIn(title, nav)
         self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")
         for name in ("memActor", "memStatus", "mergeScopeBtn"):
@@ -134,26 +135,41 @@ class GovernanceTests(WebCase):
         self.pair = dict(source_scope="old", target_scope="new")
         self.start(md_opener=Mock())
 
+    def revision(self, query=""):
+        item, = self.api("/api/memories" + query)["items"]
+        return dict(expected_vuid=item["vuid"], expected_meta=item["meta_revision"])
+
     def test_metadata_restore_and_slot_conflict(self):
         for pinned, visibility in ((True, "private"), (False, "shareable")):
             self.api(self.base + "pin", dict(pinned=pinned))
-            self.api(self.base + "visibility", dict(visibility=visibility))
+            self.api(self.base + "visibility", dict(visibility=visibility, **self.revision()))
             for path in ("/api/memories", self.base + "timeline"):
                 item, = self.api(path)["items"]
                 self.assertEqual((item["pinned"], item["visibility"], item["vuid"]),
                                  (int(pinned), visibility, self.entry["vuid"]))
         archive = self.base + "archive"
-        self.assertTrue(self.api(archive, {"archived": True})["archived_at"])
+        close = dict(archived=True, request_id="close", **self.revision())
+        stamp = self.api(archive, close)["archived_at"]
+        self.assertTrue(stamp)
         self.assertEqual(self.api("/api/memories")["items"], [])
-        self.assertIsNone(self.api(archive, {"archived": False})["archived_at"])
-        self.api(archive, {"archived": True})
+        restore = dict(archived=False, request_id="restore", **self.revision("?status=archived"))
+        self.assertIsNone(self.api(archive, restore)["archived_at"])
+        # 归档响应丢失后重试，不能重写时间或撤销另一窗口的恢复。
+        self.assertEqual(self.api(archive, close)["archived_at"], stamp)
+        self.assertEqual(self.api(archive, dict(close, request_id="stale"), status=409)["code"], "VERSION_CONFLICT")
+        old = dict(archived=True, request_id="old", **self.revision())
+        self.hub.supersede(self.entry["mid"], self.entry["vid"], body="新版")
+        self.assertEqual(self.api(archive, old, status=409)["code"], "VERSION_CONFLICT")
+        self.api(archive, dict(archived=True, request_id="again", **self.revision()))
+        restore = dict(archived=False, request_id="blocked", **self.revision("?status=archived"))
         self.hub.record("old", "decision", "新决定", "内容", slot="storage")
-        self.assertEqual(self.api(archive, {"archived": False}, status=409)["code"], "SLOT_CONFLICT")
+        self.assertEqual(self.api(archive, restore, status=409)["code"], "SLOT_CONFLICT")
         archived, = self.api("/api/memories?status=archived")["items"]
         self.assertEqual(archived["mid"], self.entry["mid"])
 
     def test_write_guards_methods_and_payloads(self):
-        for path, bad in ((self.base + "archive", {"archived": 1}), (self.base + "pin", {"pinned": "true"}),
+        for path, bad in ((self.base + "archive", dict(archived=1, request_id="bad", **self.revision())),
+                          (self.base + "pin", {"pinned": "true"}),
                           (self.base + "visibility", {"visibility": "public"}),
                           (self.base + "open-md", {"path": "file.md"}),
                           (self.merge, dict(self.pair, preview=1))):
@@ -172,6 +188,7 @@ class GovernanceTests(WebCase):
         self.api(self.merge, {"source_scope": "old"}, status=400)
         self.api(self.merge, dict(self.pair, target_scope=123), status=400)
         self.api(self.base + "pin", {"pinned": True, "body": "禁止"}, status=400)
+        self.api(self.base + "archive", {"archived": True}, status=400)
         with self.server.condition:
             self.server.stopping = True
         self.assertEqual(self.api(self.base + "pin", method="POST", status=503)["code"], "STOPPING")
@@ -190,7 +207,8 @@ class GovernanceTests(WebCase):
                                                     source_mid=self.entry["mid"], target_mid=target["mid"])])
         self.assertEqual(self.api(self.merge, dict(self.pair, preview=False), status=409)["code"], "SLOT_CONFLICT")
         self.assertEqual((state.path.read_bytes(), view.read_bytes(), self.hub.verify()), before)
-        self.api(f"/api/memories/{target['mid']}/archive", {"archived": True})
+        self.api(f"/api/memories/{target['mid']}/archive",
+                 dict(archived=True, request_id="merge", **self.revision("?scope=new")))
         report = self.api(self.merge, dict(self.pair, preview=True))
         self.assertTrue(report["can_merge"])
         self.assertEqual(report["move_count"], 1)

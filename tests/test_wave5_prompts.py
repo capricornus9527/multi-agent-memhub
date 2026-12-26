@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
 import unittest
 from unittest.mock import patch
 import _winapi
@@ -12,11 +13,12 @@ import zipfile
 
 from memhub import portable, prompts as p
 from memhub.cloud import Cloud
+from memhub.config import runtime
 from memhub.local_state import LocalState
 from memhub.models import HubError, compact
 from memhub.prompt_drift import PromptDriftWatcher, cleanup_stale_seen
 from memhub.service import Service
-from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment, isolated
+from tests.common import fixture_header, ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment, isolated
 from tests.test_mcp import PipePeer, arguments, frame
 
 
@@ -37,6 +39,21 @@ class IsolatedCase(unittest.TestCase):
 
 
 class StateTests(IsolatedCase):
+    def test_duplicate_config_keys_never_discard_saved_choices(self):
+        device = self.state.read()["device_id"]
+        original = ('{"device_id":"%s","host_roots":{"codex":"first","codex":"second"}}' % device).encode()
+        self.state.path.write_bytes(original)
+        self.error("INVALID_STATE", self.state.read_readonly)
+        self.error("INVALID_STATE", self.state.update, host_roots={})
+        self.assertEqual(self.state.path.read_bytes(), original)
+
+    def test_duplicate_baseline_cannot_hide_an_ancestor(self):
+        baseline = p.GovernanceBaseline(self.root)
+        original = b'{"schema_version":1,"normalization":1,"assets":{"old":{}},"assets":{}}'
+        write(baseline.path, original)
+        self.error("INVALID_STATE", baseline.read_readonly)
+        self.assertEqual(baseline.path.read_bytes(), original)
+
     def test_legacy_and_offline_state_do_not_probe_hosts(self):
         old = self.state.read()
         old.pop("host_roots")
@@ -47,7 +64,14 @@ class StateTests(IsolatedCase):
         self.assertEqual(snapshot(self.root), before)
         roots = {"codex": str(self.root / "离线")}
         self.state.update(host_roots=roots, host_only_overrides=["skills/Straße", "skills/STRASSE"])
-        with patch.object(Path, "lstat", side_effect=AssertionError("只读加载不得探测宿主")):
+        # 本机状态读取需逐级排除重解析点，只允许核对状态文件及其上级。
+        lstat = Path.lstat
+
+        def local_only(path):
+            self.assertTrue(self.state.path.is_relative_to(path), "只读加载不得探测宿主")
+            return lstat(path)
+
+        with patch.object(Path, "lstat", local_only):
             saved = self.state.read_readonly()
         self.assertEqual(saved["host_roots"], roots)
         self.assertEqual(saved["host_only_overrides"], ["skills/strasse"])
@@ -169,6 +193,30 @@ class PromptCase(IsolatedCase):
 
 
 class RootTests(IsolatedCase):
+    def test_replaced_user_root_cannot_create_data_in_another_fixture(self):
+        user = self.root / "用户"
+        user.mkdir()
+        paths = runtime(user)
+        other = self.root / "未授权"
+        other.mkdir()
+        user.rmdir()
+        junction(self, user, other)
+        with self.assertRaises(HubError):
+            p.remove_host_root(paths, "codex")
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_cross_fixture_host_is_rejected_before_scan_or_receipt(self):
+        other = Path(self.enterContext(isolated()))
+        write(other / "AGENTS.md", rules("不同用户"))
+        self.error("INVALID_ARGUMENT", p.set_host_root, self.root, "codex", other)
+        a = self.root / "甲"
+        write(a / "AGENTS.md", rules("本机"))
+        self.state.update(host_roots={"antigravity": str(a), "codex": str(other)})
+        self.assertEqual(p.evaluate_prompts(self.root)["unavailable_hosts"], ["codex"])
+        self.assertIsNone(PromptDriftWatcher().check_for_meta(self.root, agent="codex"))
+        self.assertFalse((self.root / "data/drift_seen").exists())
+        self.error("INVALID_ARGUMENT", portable.collect_portable_plan, self.root)
+
     def test_host_id_boundaries_and_injected_layout(self):
         for key in ("0", "2nd_agent", "a-" * 24, "com10", "baseline-2"):
             self.assertEqual(p.validate_host_id(key), key)
@@ -578,9 +626,36 @@ class MetaTests(HubCase):
         p.set_host_root(self.root, "antigravity", self.a)
         p.set_host_root(self.root, "codex", self.b)
 
-    def test_empty_legacy_and_missing_state_no_files_or_host_reads(self):
-        peer = PipePeer(self, "disabled", agent="codex")
+    def initialized_peer(self, name, agent=None):
+        # M2 的 tools/list 不等待启动同步。真实子进程完成同步后才取只读断言的基线。
+        ready = self.root.parent / (name + ".ready")
+        bootstrap = """
+import runpy, sys
+from pathlib import Path
+import memhub.mcp_server as server
+ready = Path(sys.argv.pop(1))
+startup = server._startup
+def observed(hub):
+    startup(hub)
+    ready.touch()
+server._startup = observed
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        args = arguments(self.root)
+        args[len(FLAGS):len(FLAGS)] = ["-c", bootstrap, str(ready)]
+        with patch("tests.test_mcp.arguments", return_value=args):
+            peer = PipePeer(self, name, agent=agent)
         peer.initialize()
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if time.monotonic() >= deadline or peer.proc.poll() is not None:
+                self.fail("未收到启动同步完成信号 " + peer.log.read_text("utf-8"))
+            time.sleep(.02)
+        return peer
+
+    def test_empty_legacy_and_missing_state_no_files_or_host_reads(self):
+        peer = self.initialized_peer("disabled", "codex")
         state = self.hub.local_state
         original = state.read_readonly()
         legacy = dict(original)
@@ -602,10 +677,8 @@ class MetaTests(HubCase):
             self.assertEqual(before, snapshot(self.root))
 
     def test_service_and_unconfigured_agents_skip_scans_and_writes(self):
-        default = PipePeer(self, "default")
-        unknown = PipePeer(self, "unknown", agent="../unknown")
-        default.initialize()
-        unknown.initialize()
+        default = self.initialized_peer("default")
+        unknown = self.initialized_peer("unknown", "../unknown")
         p.set_host_root(self.root, "codex", self.b)
         watcher = PromptDriftWatcher()
         with patch.object(p, "resolve_host_root_dir", side_effect=AssertionError("禁扫")) as probe:
@@ -625,10 +698,8 @@ class MetaTests(HubCase):
 
     def test_real_stdio_concurrent_receipts_fingerprint_and_cleanup(self):
         self.configure()
-        peers = [PipePeer(self, f"race-{i}", agent=host) for i, host in
+        peers = [self.initialized_peer(f"race-{i}", host) for i, host in
                  enumerate((" CoDeX ", "codex", "antigravity"))]
-        for peer in peers:
-            peer.initialize()
         before = snapshot(self.root)
         expected = self.hub.meta()
         self.assertEqual(before, snapshot(self.root))
@@ -667,8 +738,7 @@ class MetaTests(HubCase):
 
     def test_db_busy_does_not_consume_receipt(self):
         self.configure()
-        peer = PipePeer(self, "retry", agent="codex")
-        peer.initialize()
+        peer = self.initialized_peer("retry", "codex")
         wal = self.data / "hub.sqlite3-wal"
         # 启动同步可能留下空 WAL 和 shm。模拟 WAL 已出现、shm 尚未就绪的窗口。
         if wal.exists():
@@ -929,6 +999,7 @@ class CloudBoundaryTests(HubCase):
 class PortableCase(PromptCase):
     def setUp(self):
         super().setUp()
+        self.temp_base = runtime(self.root).sandbox
         self.cloud = self.root / "模拟云盘"
         self.cloud.mkdir()
         self.portable = self.cloud / "portable"
@@ -967,17 +1038,25 @@ class ExportTests(PortableCase):
         with patch.object(portable, "_MAX_METADATA", 1024), self.assertRaisesRegex(HubError, "中央目录"):
             portable.export_portable(self.root)
         self.assertFalse(self.portable.exists())
-        self.assertFalse(list(self.root.glob("memhub-portable-*")))
+        self.assertFalse(list(self.temp_base.glob("memhub-portable-*")))
 
     def test_temp_candidates_never_probe_host_for_writability(self):
-        # 使用真实隔离根，在子进程中将其视作生产项目根，所有候选均在隔离区内。
+        # 独立的模拟程序、数据与宿主目录，仅测试临时区选址走正式模式。
         script = r"""
 import json, os, sys
 from pathlib import Path
 from memhub import portable
 from memhub.models import HubError
-root, host = map(Path, sys.argv[1:])
-portable.ROOT = root
+from memhub.config import Runtime, checked_path, worker_root
+root, host = worker_root(sys.argv[1]), Path(sys.argv[2])
+if not host.is_relative_to(root) or not checked_path(host).is_dir():
+    raise RuntimeError("隔离工作进程宿主不属于样例")
+paths = Runtime(root / "程序", root / "个人数据")
+# Windows 沙箱可向继承的 LOCALAPPDATA 追加包目录，在子进程内指定待测候选。
+for key, candidate in zip(("TMPDIR", "TEMP", "TMP", "LOCALAPPDATA"), map(Path, sys.argv[3:]), strict=True):
+    if not candidate.is_relative_to(root) or not checked_path(candidate).is_dir():
+        raise RuntimeError(f"{key} 必须指向隔离样例")
+    os.environ[key] = str(candidate)
 writes = []
 def observe(event, args):
     if event == "open" and not args[2] & (os.O_CREAT | os.O_WRONLY | os.O_RDWR | os.O_TRUNC):
@@ -987,27 +1066,31 @@ def observe(event, args):
             writes.append(event)
 sys.addaudithook(observe)
 try:
-    portable.export_portable(root)
+    portable.export_portable(paths)
 except HubError as exc:
+    print(str(exc), file=sys.stderr)
     print(json.dumps([exc.code, writes]))
 else:
     print(json.dumps(["exported", writes]))
 """
         (self.a / "Temp").mkdir()
-        env = dict(environment(self.root), TEMP=str(self.a), TMP=str(self.a), TMPDIR=str(self.a),
-                   LOCALAPPDATA=str(self.a))
+        (self.root / "程序").mkdir()
+        LocalState(self.root / "个人数据").update(host_roots=self.state.read_readonly()["host_roots"],
+                                                cloud_dir=str(self.cloud))
         before = snapshot(self.a)
-        def export():
-            result = subprocess.run([PYTHON, *FLAGS, "-c", script, self.root, self.a], cwd=ROOT,
-                                    env=env, capture_output=True, encoding="utf-8", timeout=20, check=True)
-            return json.loads(result.stdout)
+        def export(*candidates):
+            result = subprocess.run([PYTHON, *FLAGS, "-c", script, self.root, self.a, *candidates], cwd=ROOT,
+                                    env=environment(self.root), capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout), result.stderr
 
-        self.assertEqual(export(), ["INVALID_ARGUMENT", []])
+        report, diagnostic = export(self.a, self.a, self.a, self.a)
+        self.assertEqual(report, ["INVALID_ARGUMENT", []], diagnostic)
         self.assertFalse(self.portable.exists())
         # 第一项指向宿主，第二项指向云盘，第三项包含两者，最后一个候选安全。
         (self.root / "用户/Temp").mkdir(parents=True)
-        env.update(TEMP=str(self.cloud), TMP=str(self.root), LOCALAPPDATA=str(self.root / "用户"))
-        self.assertEqual(export(), ["exported", []])
+        report, diagnostic = export(self.a, self.cloud, self.root, self.root / "用户")
+        self.assertEqual(report, ["exported", []], diagnostic)
         self.assertEqual(snapshot(self.root / "用户/Temp"), {})
         self.assertEqual(snapshot(self.a), before)
 
@@ -1041,8 +1124,8 @@ else:
         write(home / "SKILL.md", "工具")
         write(home / "data.bin", b"\xff\x80\x00")
         write(home / "password.txt", "sk-0123456789abcde\nsk-1234567890abcde")
-        write(home / "pem.txt", "-----BEGIN PRIVATE KEY-----\nNEVER_PRINT\n-----END PRIVATE KEY-----")
-        write(home / "opaque.bin", b"\xff-----BEGIN RSA PRIVATE KEY-----\x00")
+        write(home / "pem.txt", f"{fixture_header()}\nNEVER_PRINT\n-----END PRIVATE KEY-----")
+        write(home / "opaque.bin", b"\xff" + fixture_header('RSA').encode("ascii") + b"\x00")
         for name in ("local_state.json", "baseline/x.txt", ".git/config", "x.key", "a.pyc", "__pycache__/x"):
             write(home / name, "不能入包")
         write(home / "huge.bin", b"x" * (p.MAX_FILE_BYTES + 1))
@@ -1196,7 +1279,7 @@ else:
         (self.portable / f"{key}.zip").unlink()
         self.assertEqual(portable.list_portable_bundles(self.root)["bundles"], [])
         self.assertTrue(portable.export_portable(self.root)["exported"])
-        self.assertFalse(list(self.root.glob("memhub-portable-*")))
+        self.assertFalse(list(self.temp_base.glob("memhub-portable-*")))
 
     def test_check_excludes_secret_body_from_combined_report(self):
         write(self.left, rules("sk-abcdefgh0123456789"))
@@ -1220,7 +1303,7 @@ else:
 
         def publish(path, mode="r", *args, **kwargs):
             if path.parent == self.portable and path.suffix == ".zip" and mode == "xb":
-                for local in self.root.glob("memhub-portable-*/*.zip"):
+                for local in self.temp_base.glob("memhub-portable-*/*.zip"):
                     attempted.append(local.name)
                     try:
                         local.write_bytes(b"altered")
@@ -1234,7 +1317,7 @@ else:
         self.assertEqual(attempted, [package.name])
         self.assertEqual(hashlib.sha256(package.read_bytes()).hexdigest(), item["zip_sha256"])
         self.assertEqual(package.stat().st_size, item["zip_size"])
-        self.assertFalse(list(self.root.glob("memhub-portable-*")))
+        self.assertFalse(list(self.temp_base.glob("memhub-portable-*")))
 
 
 class RestoreTests(PortableCase):

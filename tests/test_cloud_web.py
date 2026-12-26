@@ -13,6 +13,7 @@ from memhub.cloud import Cloud, MESSAGE, RESOLUTIONS
 from memhub.models import HubError
 from memhub.service import Service
 from tests.test_interfaces import request
+from tests.test_wave6_cockpit import cockpit_script
 from tests.test_web_and_platforms import WebCase
 
 
@@ -28,6 +29,20 @@ class CloudWebTests(WebCase):
         self.assertEqual(Path(state["cloud_dir"]), self.directory)
         self.assertIsNone(state["days_since_last_push"])
         self.peer.config(self.directory)
+
+    def local_choice(self, conflict):
+        result = cockpit_script("const c = " + json.dumps(conflict) + """; const result = {};
+          api = async (path, body) => { result.payload = body; };
+          showToast = refreshAll = function () {};
+          renderCloudConflicts([c]);
+          const card = $('cloudConflicts').children[0];
+          result.draft = [card.querySelector('input').value, card.querySelector('textarea').value];
+          const pick = n => n.tag === 'button' && nodeText(n) === '保留本地版本' ? n : n.children.map(pick).find(Boolean);
+          pick(card).onclick();
+        """)
+        self.assertEqual(result["draft"], [conflict["current"]["title"], conflict["current"]["body"]])
+        self.assertEqual(result["payload"]["expected_vuid"], conflict["current_vuid"])
+        return result["payload"]
 
     def test_gets_are_readonly_and_never_open_archive(self):
         self.configure()
@@ -46,7 +61,8 @@ class CloudWebTests(WebCase):
         def observe(p, mode="r", *args, **kwargs):
             self.assertIn(mode, ("r", "rb"))
             self.assertNotEqual(p.suffix, ".zip")
-            self.assertTrue(p in (self.hub.local_state.path, self.root / "integrations/platforms.json")
+            self.assertTrue(p in (self.hub.local_state.path, self.root / "integrations/platforms.json",
+                                  self.hub.db.directory / "archive_sync.json")
                             or p.name.endswith(".manifest.json")
                             or p.parent.name == "heads", p)
             return original(p, mode, *args, **kwargs)
@@ -135,6 +151,46 @@ class CloudWebTests(WebCase):
             self.assertEqual(error["code"], "CLOUD_IO_ERROR")
             self.assertNotIn("internal path", error["message"])
 
+    def test_legacy_pull_selector_respects_upgraded_ancestors(self):
+        self.configure()
+        first = self.peer.push()["snapshot_id"]
+        self.peer.hub.record("甲", "fact", "更新", "第二版")
+        second = self.peer.push()["snapshot_id"]
+
+        # 选择器只读取清单。包体升级另由 test_v5_migration 验证。
+        def legacy_manifest(sid):
+            path = self.directory / "snapshots" / (sid + ".manifest.json")
+            manifest = json.loads(path.read_bytes())
+            manifest["schema_version"] = 4
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        legacy_manifest(second)
+        blocked = self.api("/api/cloud/status")
+        error = self.api("/api/cloud/pull", {"snapshot_id": second}, status=409)
+        self.assertEqual(error["code"], "SCHEMA_MISMATCH")
+        legacy_manifest(first)
+        allowed = self.api("/api/cloud/status")
+        self.assertEqual(self.pull_selections(blocked, allowed), [["", True], [second, False]])
+
+    def pull_selections(self, *states):
+        return cockpit_script("const states = " + json.dumps(states) + """; const result = [];
+          for (const report of states) {
+            state.cloudState = report;
+            renderCloudState(report);
+            result.push([$('cloudRemoteSelect').value, $('cloudPullBtn').disabled]);
+          }
+        """)
+
+    def test_pull_selector_follows_unmerged_branches(self):
+        self.configure()
+        other = Cloud(Service(self.root / "另一台"))
+        other.config(self.directory)
+        earlier, newer = self.peer.push()["snapshot_id"], other.push()["snapshot_id"]
+        two = self.api("/api/cloud/status")
+        self.api("/api/cloud/pull", {"snapshot_id": newer})
+        one = self.api("/api/cloud/status")
+        self.assertEqual(self.pull_selections(two, one), [["", True], [earlier, False]])
+
     def test_two_devices_all_resolutions_and_primary_chain(self):
         self.configure()
         base = {}
@@ -169,6 +225,8 @@ class CloudWebTests(WebCase):
             self.assertEqual(local["tags"], ["本地"])
             self.assertEqual(remote["tags"], ["远端"])
             params = dict(resolution=label, fingerprint=item["fingerprint"])
+            if label == "keep_local":
+                params = self.local_choice(item)
             if label == "merged":
                 params.update(title="合并", body="合并正文", tags=["甲", "乙"], primary_mid=local["mid"])
                 self.api(path, dict(params, primary_mid=uuid.uuid4().hex), status=400)
@@ -254,7 +312,8 @@ class CloudWebTests(WebCase):
         self.assertTrue(updated["db_advanced"])
         self.assertEqual(updated["current_vuid"], latest["vuid"])
         self.assertEqual(updated["current"]["title"], "新进展")
-        self.api(path, dict(resolution="keep_local", expected_vuid=latest["vuid"]))
+        self.assertIn("-新进展", updated["diff"])
+        self.api(path, self.local_choice(updated))
         self.assertEqual(self.hub.timeline(mid=mid)["items"][0]["parent_vuid"], latest["vuid"])
 
     def test_slot_taken_by_third_memory(self):
@@ -277,14 +336,15 @@ class CloudWebTests(WebCase):
         self.assertEqual((active["mid"], active["visibility"], active["pinned"]),
                          (conflict["remote"]["mid"], "private", 1))
 
-    def test_offline_three_navigation_assets(self):
+    def test_offline_navigation_assets(self):
         def asset(url):
             status, _, raw = request(self.server.url, target=url, headers=self.auth)
             self.assertEqual(status, 200)
             return raw.decode()
         html, script, css = map(asset, ("/", "/assets/app.js", "/assets/app.css"))
-        self.assertEqual(re.findall(r'data-page="([^"]+)"', html), ["command", "profile", "tools", "settings"])
-        self.assertIn("设置与同步", html)
+        self.assertEqual(re.findall(r'data-page="([^"]+)"', html),
+                         ["projects", "profile", "steward", "external", "platforms", "tools"])
+        self.assertIn("备份与设置", html)
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|(?:href|src)="https?://')
         self.assertNotRegex(css, r"@import|https?://")
         self.assertNotRegex(script, r"innerHTML|outerHTML|insertAdjacentHTML|document\.write")

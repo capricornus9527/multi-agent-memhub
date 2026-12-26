@@ -22,7 +22,7 @@ class StorageTests(HubCase):
         hub = Service(old.root)
         hub.db.initialize()
         with hub.db.write() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
             self.assertEqual(tuple(conn.execute("SELECT vid,failures FROM md_outbox").fetchone()), (1, 0))
             with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
                 conn.execute("UPDATE memory SET scope=?", ("\u2003",))

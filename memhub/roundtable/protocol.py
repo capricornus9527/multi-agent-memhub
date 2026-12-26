@@ -4,7 +4,7 @@ import json
 import re
 from types import SimpleNamespace
 
-from ..context_pack import build_context_pack, build_user_card
+from ..context_pack import INDEPENDENT_HEADING, build_context_pack, build_user_card, redact_outbound_text
 from ..models import HubError, compact, invalid
 
 PROMPT_SENTINEL = "<<<RT_PROMPT>>>"
@@ -18,23 +18,47 @@ _FIELD = re.compile(r"(TASK|TARGET|CONSENSUS|DISSENT|SUMMARY)\s*+\**+\s*+[:：]\
 _FENCE = re.compile(r"^([~\x60]{3,}+)[^\n]*+\n(.*)\n[ \t]*+\1$", re.S)
 
 
-def build_context_snapshot(hub, scope):
+def build_context_snapshot(hub, scope, *, frozen=None, independent=False):
+    if type(independent) is not bool:
+        invalid("independent 必须是布尔值")
     if hub is None or not hub.db.path.is_file():
         return "", 0
-    # 两种出站包都复用水位所在的读快照。
     with hub.db.read_strict() as db:
-        @contextmanager
-        def same_snapshot():
-            yield db
-
-        seq = db.execute("SELECT int_val FROM hub_meta WHERE key='change_seq'").fetchone()[0]
-        snapshot = SimpleNamespace(read_strict=same_snapshot, directory=hub.db.directory)
-        # 无 scope 的通用上下文包会选中所有项目，此时只读当前可共享的个人说明书。
-        if scope is None:
-            pack = build_user_card(snapshot)
-        else:
-            pack = build_context_pack(snapshot, scope=scope, include_global=False, include_user_card=True)
+        pack, seq = _context_pack(hub, db, scope, frozen, independent)
         return pack["markdown"], seq
+
+
+def _context_pack(hub, db, scope, frozen, independent=False):
+    # 读取和收尾写入均复用调用者的主库事务。
+    @contextmanager
+    def same_snapshot():
+        yield db
+
+    seq = db.execute("SELECT int_val FROM hub_meta WHERE key='change_seq'").fetchone()[0]
+    snapshot = SimpleNamespace(read_strict=same_snapshot, directory=hub.db.directory, runtime=hub.runtime)
+    # 冻结包的首行由生成器固定写入，重验只认首行，不扫描用户正文推断模式。
+    if frozen:
+        independent = frozen.partition("\n")[0] == INDEPENDENT_HEADING
+    if scope is None:
+        if independent:
+            return dict(markdown="", items=[]), seq
+        return build_user_card(snapshot), seq
+    # 追溯行仅用于缩小候选集。来源取自真实查询行，不从正文提取。
+    mids = None if frozen is None else re.findall(r"(?m)^mid=([0-9a-f]{32}) · vuid=", frozen)
+    return build_context_pack(snapshot, scope=scope, include_global=False, include_user_card=not independent,
+                              independent=independent, _source_ids=mids), seq
+
+
+def context_sources(hub, db, meeting, approved=()):
+    frozen, scope = meeting["context_snapshot"], meeting["scope"]
+    if not frozen:
+        return ()
+    pack, seq = _context_pack(hub, db, scope, frozen)
+    sources = [(row["mid"], row["vuid"]) for row in pack["items"]]
+    if (seq < meeting["source_change_seq"] or (pack["markdown"] != frozen and set(sources) not in approved)
+            or scope in hub.local_state.project_snapshot()["archived_scopes"]):
+        raise HubError("INVALID_STATE", "圆桌材料已变化或失去共享授权，请重新选材建会")
+    return sources
 
 
 def _receipt(task):
@@ -48,8 +72,35 @@ def reject_prompt(text):
         invalid("你贴入了发件提示词，请粘贴 AI 的回复")
 
 
+def redact_discussion(value):
+    """先在单个文本字段内脱敏，避免破坏 JSON 转义、字段边界和回执。"""
+    if isinstance(value, str):
+        return redact_outbound_text(value)[0]
+    if isinstance(value, dict):
+        return {key: redact_discussion(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact_discussion(item) for item in value]
+    return value
+
+
 def _safe_json(value):
-    return compact(value).replace("<", "\\u003c").replace(">", "\\u003e")
+    return compact(redact_discussion(value)).replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def delivery_prompt(text, *, local=False):
+    """旧版缓存只复核原有字段，不引入新材料或重写数据库中的任务。"""
+    header, start, rest = text.partition("<untrusted>")
+    if not start:
+        return redact_discussion(text)
+    body, end, tail = rest.partition("</untrusted>")
+    if not end:
+        invalid("旧提示词结构不完整，请重新生成")
+    try:
+        safe = _safe_json(json.loads(body))
+    except (ValueError, RecursionError):
+        invalid("旧提示词材料无法复核，请重新生成")
+    # 仅本机适配器的授权工作区可出现在可信说明中，任务回执位于围栏后。
+    return (header if local else redact_discussion(header)) + start + "\n" + safe + "\n" + end + tail
 
 
 def local_workspace(meeting, seat):
@@ -165,6 +216,10 @@ def _target(value, seats):
     return sid, "@" + seats[sid].get("display_name", sid).lstrip("@").strip()
 
 
+def _header_token(row):
+    return _unbold(row.strip().lstrip(">- \t")).lstrip("*>- \t")
+
+
 def parse_reply(raw_text, *, expected_task_id=None, known_seats=None):
     if not isinstance(raw_text, str) or not raw_text.strip() or "\0" in raw_text:
         invalid("回复需要非空文本")
@@ -172,14 +227,32 @@ def parse_reply(raw_text, *, expected_task_id=None, known_seats=None):
     raw = raw_text.strip()
     if match := _FENCE.fullmatch(raw):
         raw = match[2].strip()
+    # 前言不能把过期回执降级为可手工归属的无头回复。正文分隔符之后的示例不参与定位。
+    if REPLY_START in raw:
+        seen_task = False
+        start = 0
+        for row in raw.splitlines(keepends=True):
+            token = _header_token(row)
+            if token == BODY_START:
+                break
+            if token == REPLY_START:
+                if seen_task:
+                    invalid("回复开头有冲突的回执码")
+                raw = raw[start:]
+                break
+            if (field := _FIELD.fullmatch(token)) and field[1] == "TASK":
+                seen_task = True
+            start += len(row)
     # 只接受开头连续字段，遇正文立即停。即使正文再引用整段回复模板也不重启解析。
     fields = {}
     body = raw
     offset = 0
     explicit = False
     for row in raw.splitlines(keepends=True):
-        token = _unbold(row.strip().lstrip(">- \t")).lstrip("*>- \t")
-        if not offset and token == REPLY_START:
+        token = _header_token(row)
+        if token == REPLY_START:
+            if offset:
+                invalid("回复含重复协议头")
             explicit = True
         elif token == BODY_START:
             body = raw[offset + len(row):].strip()
@@ -217,22 +290,28 @@ def parse_reply(raw_text, *, expected_task_id=None, known_seats=None):
                 dissent_note=fields.get("DISSENT") or None)
 
 
-def resolve_web_attribution(raw_text, *, pending_web_tasks, known_seats, forced_seat_id=None, forced_task_id=None):
+def resolve_web_attribution(raw_text, *, pending_web_tasks, known_seats, forced_seat_id=None, forced_task_id=None,
+                            forced_receipt=None, require_receipt=False):
     reply = parse_reply(raw_text, known_seats=known_seats)
-    tasks = [t for t in pending_web_tasks if t.get("kind", "web_relay") == "web_relay"
+    tasks = [t for t in pending_web_tasks if t["kind"] == "web_relay" and not t.get("stale")
              and t.get("status", "waiting_external") == "waiting_external"]
+    receipt = reply["task_id"]
+    if not receipt and require_receipt:
+        raise HubError("INVALID_STATE", "自动回贴需要完整回执")
+    if not receipt and forced_task_id is None and forced_seat_id is None and forced_receipt is None and tasks:
+        # 只剩一席时也可能是上一轮的无头粘贴。确认时须原样带回所选任务的完整修订。
+        return dict(status="needs_attribution", preview=reply["full_text"][:240], candidates=[
+            dict(seat_id=t["seat_id"], task_id=t["task_id"], receipt=_receipt(t),
+                 display_name=known_seats.get(t["seat_id"], {}).get("display_name", t["seat_id"])) for t in tasks])
+    if not receipt and (not forced_task_id or not forced_receipt):
+        raise HubError("INVALID_STATE", "请重新预览回复并确认对应的任务修订")
     if forced_seat_id is not None:
         tasks = [t for t in tasks if t["seat_id"] == forced_seat_id]
     if forced_task_id is not None:
         tasks = [t for t in tasks if t["task_id"] == forced_task_id]
-    if reply["task_id"]:
-        tasks = [t for t in tasks if _receipt(t) == reply["task_id"]]
-    if not tasks:
-        raise HubError("INVALID_STATE", "回执已过期或与当前网页任务不符，请重新复制最新提示词")
+    for code in (receipt, forced_receipt):
+        if code is not None:
+            tasks = [t for t in tasks if _receipt(t) == code]
     if len(tasks) != 1:
-        return dict(status="needs_attribution", candidates=[
-            dict(seat_id=t["seat_id"], task_id=t["task_id"],
-                 display_name=known_seats.get(t["seat_id"], {}).get("display_name", t["seat_id"])) for t in tasks])
-    if tasks[0].get("stale"):
-        raise HubError("INVALID_STATE", "群主已插话，请先重新复制最新提示词再回贴")
+        raise HubError("INVALID_STATE", "回执已过期或与当前网页任务不符，请重新复制最新提示词")
     return dict(status="resolved", task_id=tasks[0]["task_id"], seat_id=tasks[0]["seat_id"], reply=reply)

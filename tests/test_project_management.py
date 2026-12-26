@@ -37,6 +37,22 @@ class ProjectTests(WebCase):
     def projects(self):
         return {s["scope"]: s for s in self.api("/api/overview")["scopes"]}
 
+    def test_relay_policy_and_explicit_first_binding(self):
+        self.hub.create_project("尚无目录")
+        root = self.folder("主目录")
+        self.hub.rebind_project("尚无目录", None, root)
+        url = "/api/relay/"
+        policy = self.api(url + "status")
+        self.assertTrue(policy["auto_grant"])
+        self.assertEqual(policy["projects"][0]["primary_workspace"], root)
+        self.api(url + "configure", dict(enabled=1), status=400)
+        self.api(url + "configure", dict(enabled=False, scope=None), status=400)
+        self.api(url + "configure", dict(scope="尚无目录", enabled=False))
+        self.api(url + "configure", dict(enabled=True))
+        project, = self.api(url + "refresh", dict(scope="尚无目录", force=True))["projects"]
+        self.assertFalse(project["enabled"])
+        self.assertEqual([d["status"] for d in project["directions"]], ["disabled", "disabled"])
+
     def test_post_guards_and_exact_payloads(self):
         for route, body in (("/api/pick-directory", {}), (PROJECTS, dict(display_name="新建")), (UPDATE, dict(scope="a", archive=True)),
                             (REMOVE, dict(scope="a")), (STATUS, {}), (SCAN, {}),
@@ -99,9 +115,18 @@ class ProjectTests(WebCase):
         for actor in ("user", "human", "user"):
             task = self.hub.supersede(task["mid"], expected_vuid=task["vuid"], actor=actor, body=actor, sync=False)
         self.api(UPDATE, dict(scope="项目", pinned=True))
-        with patch("os.path.isdir", side_effect=AssertionError("首页不能探盘")), \
-                patch("os.path.realpath", side_effect=AssertionError("首页不能解析目录")):
+        # 常驻管理台要复核本机文件有无重定向。绑定项目目录仍只在按需查询时探测。
+        local_files = {self.root / "data/hub.sqlite3", self.root / "data/local_state.json"}
+        realpath = os.path.realpath
+
+        def local_only(filename, *args, **kwargs):
+            self.assertIn(Path(filename), local_files, "首页不能解析项目目录或其他文件")
+            return realpath(filename, *args, **kwargs)
+
+        with patch("os.path.isdir", side_effect=AssertionError("首页不能探盘")) as isdir, \
+                patch("os.path.realpath", side_effect=local_only):
             item = self.projects()["项目"]
+        isdir.assert_not_called()
         self.assertEqual(item["paths"], [path])
         self.assertTrue(item["pinned"])
         self.assertFalse(item["can_remove"])

@@ -1,11 +1,15 @@
 from datetime import UTC, datetime
+import hashlib
 import json
 import math
+import re
 from typing import Callable
 import uuid
 
 KINDS = ("decision", "pitfall", "fact", "preference", "handoff")
 REQUIRED_SLOT = {"decision", "preference", "handoff"}
+LEVELS = ("none", "core", "redline")
+STATES = ("active", "implemented", "considering", "deferred", "rejected")
 
 
 def is_uuid4(value):
@@ -40,8 +44,67 @@ class HubError(Exception):
         return {"error": error}
 
 
+def diagnostic_error(exc):
+    """仅信任业务错误描述，外部异常正文可能包含路径、密钥或对话。"""
+    if isinstance(exc, HubError):
+        from .context_pack import redact_outbound_text
+        message = redact_outbound_text(exc.message)[0]
+        return dict(code=exc.code, message=" ".join(message.split())[:400] or "操作未完成")
+    if isinstance(exc, TimeoutError):
+        return dict(code="TIMEOUT", message="操作超时")
+    if isinstance(exc, PermissionError):
+        return dict(code="FORBIDDEN", message="系统拒绝访问所需资源")
+    if isinstance(exc, FileNotFoundError):
+        return dict(code="NOT_FOUND", message="所需文件已移动或不存在")
+    if isinstance(exc, OSError):
+        return dict(code="IO_ERROR", message="本机资源读写失败")
+    if isinstance(exc, (ValueError, TypeError, KeyError)):
+        return dict(code="INVALID_RESPONSE", message="数据格式不受支持或缺少必要字段")
+    return dict(code="INTERNAL_ERROR", message="处理过程中发生内部错误")
+
+
+_RUNTIME_ERROR_LABELS = {
+    "HubError": "操作未完成，请重新核验",
+    "RuntimeError": "运行失败，请重新核验",
+    "OSError": "本机资源读写失败",
+    "ValueError": "数据格式不受支持",
+    "TimeoutError": "操作超时",
+    "PermissionError": "系统拒绝访问所需资源",
+    "FileNotFoundError": "所需文件已移动或不存在",
+    "CalledProcessError": "命令执行失败",
+    "TimeoutExpired": "命令执行超时",
+    "TypeError": "数据类型不受支持",
+    "KeyError": "缺少必要字段",
+}
+_RUNTIME_ERROR_NAME = re.compile(r"(?a:\b(?:" + "|".join(_RUNTIME_ERROR_LABELS) + r")\b)")
+
+
+def normalize_runtime_errors(fields):
+    def normalize(text):
+        if isinstance(text, str):
+            return _RUNTIME_ERROR_NAME.sub(lambda match: _RUNTIME_ERROR_LABELS[match[0]], text)
+        return text
+
+    result = fields.copy()
+    for key in ("reason", "error", "current_error", "last_error"):
+        if key in result:
+            value = result[key]
+            result[key] = ({k: normalize(v) if k in ("message", "suggestion") else v for k, v in value.items()}
+                           if isinstance(value, dict) else normalize(value))
+    return result
+
+
 def compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def meta_revision(row):
+    fields = ("mid", "scope", "visibility", "pinned", "archived_at", "meta_updated_at", "meta_device")
+    # 老库等价映射保持已有 CAS 令牌，新增语义参与修订。
+    if "state" in row.keys() and (row["state"] != "active"
+                                 or row["constraint_level"] != ("core" if row["pinned"] else "none")):
+        fields += ("constraint_level", "state")
+    return hashlib.sha256(compact([row[k] for k in fields]).encode()).hexdigest()
 
 
 def now() -> str:
@@ -87,7 +150,7 @@ def weight(value):
     return float(value)
 
 
-def expiration(value):
+def expiration(value, field="expires_at"):
     if value is None or value == "":
         return None
     try:
@@ -96,7 +159,26 @@ def expiration(value):
             return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
     except (TypeError, ValueError, OverflowError):
         pass
-    invalid("expires_at 需要带时区的 ISO 8601 时间")
+    invalid(f"{field} 需要带时区的 ISO 8601 时间")
+
+
+def evidence_json(items):
+    if not isinstance(items, list) or len(items) > 32:
+        invalid("evidence 必须是最多 32 项的数组")
+    for item in items:
+        if not isinstance(item, dict):
+            invalid("证据必须为对象")
+        line(item.get("kind"), "kind", 64)
+        line(item.get("ref"), "ref", 1024)
+        for key, value in item.items():
+            if key in ("start_line", "end_line"):
+                if type(value) is not int or not 1 <= value <= 2**31 - 1:
+                    invalid("证据行号无效")
+            elif key not in ("kind", "ref", "digest", "snippet_hash", "revision"):
+                invalid("未知证据字段")
+            else:
+                line(value, key, 1024)
+    return compact(items)
 
 
 # 仅隔离测试进程在内存中注入回调。生产路径没有环境变量或命令行后门。

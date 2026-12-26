@@ -16,10 +16,10 @@ import _winapi
 
 from .catalog import open_file, plain_directory, plain_file, verified_info
 from .cloud import _copy_new, _hash_file, _publish_json
-from .config import ROOT, project_path
+from .config import overlaps, runtime
 from .context_pack import _CREDENTIAL, _KEY, _PRIVATE, redact_outbound_text
 from .models import HubError, compact, invalid, is_uuid4, now
-from .prompts import (HOST_LAYOUTS, MAX_FILE_BYTES, _ignored, _local_state, _overlap, _pinned_dir,
+from .prompts import (HOST_LAYOUTS, MAX_FILE_BYTES, _ignored, _local_state, _pinned_dir,
                       _read_bytes, is_reparse_or_link, resolve_host_layout, resolve_host_root_dir)
 
 PORTABLE_SCHEMA_VERSION = 1
@@ -67,7 +67,8 @@ def _hosts(root, layouts):
     if not state["host_roots"]:
         raise HubError("NOT_CONFIGURED", "请先用 prompts set-root 配置宿主目录")
     hosts = {key: resolve_host_root_dir(path, hub_root=root)
-             for key, path in state["host_roots"].items()}
+             for key, path in state["host_roots"].items()
+             if resolve_host_layout(key, layouts=layouts).rules_file is not None}
     return state, hosts
 
 
@@ -79,7 +80,8 @@ def _config(root, layouts):
         raise HubError("INVALID_STATE", "本机设备标识无效")
     cloud = resolve_host_root_dir(state["cloud_dir"], hub_root=root)
     directory = cloud / "portable"
-    if is_reparse_or_link(directory) or any(_overlap(directory, path) for path in hosts.values()):
+    if (is_reparse_or_link(directory) or overlaps(cloud, root.install_root)
+            or any(overlaps(directory, path) for path in hosts.values())):
         invalid("冷备目录不能重定向或与宿主目录重叠")
     if directory.exists():
         plain_directory(directory)
@@ -97,11 +99,13 @@ def _member_parts(name, layouts):
             or re.search(r'[\\:<>"|?*\x00-\x1f]', part) for part in parts)):
         invalid("冷备文件路径或宿主标识无效")
     layout = resolve_host_layout(parts[0], layouts=layouts)
+    if layout.rules_file is None:
+        invalid("该宿主没有可恢复的通用规则或 Skill")
     rel = Path(*parts[1:])
     extra = layout.extra_host_rules_glob
     if not (rel == Path(layout.rules_file)
             or (extra and rel.parent == Path(extra).parent and rel.match(Path(extra).name))
-            or (rel.is_relative_to(layout.skills_dir)
+            or (layout.skills_dir is not None and rel.is_relative_to(layout.skills_dir)
                 and len(rel.relative_to(layout.skills_dir).parts) >= 2)):
         invalid("冷备文件超出宿主白名单")
     return parts
@@ -131,11 +135,12 @@ def _sources(base, layout, skipped):
             if path.match(pattern.name):
                 yield path
     stack = []
-    for path in children(base / layout.skills_dir):
-        if is_reparse_or_link(path):
-            skip(path, "linked_skill_dir")
-        elif path.is_dir():
-            stack.append(path)
+    if layout.skills_dir is not None:
+        for path in children(base / layout.skills_dir):
+            if is_reparse_or_link(path):
+                skip(path, "linked_skill_dir")
+            elif path.is_dir():
+                stack.append(path)
     while stack:
         for path in children(stack.pop()):
             if is_reparse_or_link(path):
@@ -168,7 +173,7 @@ def _collect(hosts, layouts):
                 invalid("冷备文件路径大小写折叠后重名")
             seen.add(name.casefold())
             info = path.lstat()
-            if (not stat.S_ISREG(info.st_mode) or is_reparse_or_link(path) or info.st_nlink != 1):
+            if (not stat.S_ISREG(info.st_mode) or is_reparse_or_link(path) or info.st_nlink > 1):
                 skipped.append(dict(path=name, reason="not_plain_file"))
                 continue
             if info.st_size > MAX_FILE_BYTES:
@@ -189,7 +194,7 @@ def _collect(hosts, layouts):
 
 
 def collect_portable_plan(root, *, layouts=HOST_LAYOUTS):
-    _, hosts = _hosts(project_path(root), layouts)
+    _, hosts = _hosts(runtime(root), layouts)
     return _collect(hosts, layouts)[0]
 
 
@@ -247,7 +252,7 @@ def _bundles(directory):
 
 
 def list_portable_bundles(root, *, layouts=HOST_LAYOUTS):
-    _, _, directory = _config(project_path(root), layouts)
+    _, _, directory = _config(runtime(root), layouts)
     return dict(bundles=_bundles(directory))
 
 
@@ -263,14 +268,12 @@ def _pin(path):
         _winapi.CloseHandle(handle)
 
 
-def _temp_base(root, directory, hosts):
-    parts = root.relative_to(ROOT).parts
+def _temp_base(paths, directory, hosts):
     protected = (directory.parent, *hosts.values())
-    if parts and parts[0].startswith(".test-"):
-        # 隔离根本身包含模拟云盘和宿主，临时目录与它们同级。
-        if any(root.is_relative_to(path) for path in protected):
+    if paths.isolated:
+        if any(paths.sandbox.is_relative_to(path) for path in protected):
             invalid("隔离临时区不能位于云盘或宿主目录内")
-        return plain_directory(root)
+        return plain_directory(paths.sandbox)
     # tempfile 的默认目录探测会试写。逐个只读核验，交给 TemporaryDirectory 显式创建。
     candidates = [os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")]
     if local := os.environ.get("LOCALAPPDATA"):
@@ -282,13 +285,13 @@ def _temp_base(root, directory, hosts):
             base = plain_directory(candidate)
         except (HubError, OSError):
             continue
-        if not any(_overlap(base, path) for path in protected):
+        if not any(overlaps(base, path) for path in (*protected, paths.user_root, paths.install_root)):
             return base
     invalid("未找到与云盘和宿主目录隔离的本机临时目录")
 
 
 def export_portable(root, *, force=False, dry_run=False, layouts=HOST_LAYOUTS):
-    root = project_path(root)
+    root = runtime(root)
     device, hosts, directory = _config(root, layouts)
     plan, payload = _collect(hosts, layouts)
     latest = next((m for m in _bundles(directory) if m["device_id"] == device), None)
@@ -496,7 +499,7 @@ def _markdown(brief):
 
 
 def build_restore_brief(root, *, bundle_id=None, layouts=HOST_LAYOUTS):
-    root = project_path(root)
+    root = runtime(root)
     _, hosts, directory = _config(root, layouts)
     manifest = next((m for m in _bundles(directory) if bundle_id is None or m["bundle_id"] == bundle_id), None)
     if not manifest:

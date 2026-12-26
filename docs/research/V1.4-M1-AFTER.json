@@ -1,0 +1,254 @@
+{
+  "python": "3.12.3",
+  "sqlite": "3.45.1",
+  "seed": 42,
+  "background": 1000,
+  "reference_time": "2026-12-12T00:00:00.000000Z",
+  "orders": [
+    42,
+    1729,
+    20261212
+  ],
+  "legacy_queries": 72,
+  "legacy": {
+    "unicode61": {
+      "recall_at_5": 1.0,
+      "mrr_at_10": 0.9833333333333333,
+      "identifier_top1": 1.0,
+      "per_class": {
+        "中文短词": 1.0,
+        "中文长句": 1.0,
+        "英文": 1.0,
+        "标识符": 1.0,
+        "中英混合": 1.0
+      },
+      "leaked_scope": 0,
+      "leaked_history": 0,
+      "false_positives": 0
+    },
+    "trigram": {
+      "recall_at_5": 0.75,
+      "mrr_at_10": 0.75,
+      "identifier_top1": 0.9166666666666666,
+      "per_class": {
+        "中文短词": 0.0,
+        "中文长句": 0.8333333333333334,
+        "英文": 1.0,
+        "标识符": 0.9166666666666666,
+        "中英混合": 1.0
+      },
+      "leaked_scope": 0,
+      "leaked_history": 0,
+      "false_positives": 0
+    },
+    "rrf": {
+      "recall_at_5": 1.0,
+      "mrr_at_10": 1.0,
+      "identifier_top1": 1.0,
+      "per_class": {
+        "中文短词": 1.0,
+        "中文长句": 1.0,
+        "英文": 1.0,
+        "标识符": 1.0,
+        "中英混合": 1.0
+      },
+      "leaked_scope": 0,
+      "leaked_history": 0,
+      "false_positives": 0
+    },
+    "weighted": {
+      "recall_at_5": 1.0,
+      "mrr_at_10": 0.9833333333333333,
+      "identifier_top1": 1.0,
+      "per_class": {
+        "中文短词": 1.0,
+        "中文长句": 1.0,
+        "英文": 1.0,
+        "标识符": 1.0,
+        "中英混合": 1.0
+      },
+      "leaked_scope": 0,
+      "leaked_history": 0,
+      "false_positives": 0
+    }
+  },
+  "challenge_queries": 80,
+  "challenge": [
+    {
+      "budget": 65536,
+      "groups": {
+        "A": {
+          "positives": 16,
+          "recall_at_5": 1.0,
+          "recall_at_10": 1.0,
+          "mrr_at_10": 0.96875
+        },
+        "B": {
+          "positives": 16,
+          "recall_at_5": 0.75,
+          "recall_at_10": 0.75,
+          "mrr_at_10": 0.75
+        },
+        "C": {
+          "positives": 16,
+          "recall_at_5": 0.0,
+          "recall_at_10": 0.0,
+          "mrr_at_10": 0
+        },
+        "D": {
+          "positives": 8,
+          "recall_at_5": 1.0,
+          "recall_at_10": 1.0,
+          "mrr_at_10": 1.0
+        },
+        "E": {
+          "positives": 16,
+          "recall_at_5": 0.6666666666666666,
+          "recall_at_10": 0.6666666666666666,
+          "mrr_at_10": 1.0
+        },
+        "*": {
+          "positives": 72,
+          "recall_at_5": 0.6481481481481481,
+          "recall_at_10": 0.6481481481481481,
+          "mrr_at_10": 0.7152777777777778
+        }
+      },
+      "pollution": {
+        "cases": [],
+        "queries": 80,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 194,
+        "item_rate": 0.0
+      },
+      "review_due_verified": [
+        "D13",
+        "D14",
+        "D15",
+        "D16"
+      ],
+      "scope_checks": 240,
+      "scope_leaks": 0,
+      "stale_or_rejected": {
+        "cases": [],
+        "queries": 80,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 194,
+        "item_rate": 0.0
+      },
+      "independent_draft": {
+        "cases": [],
+        "queries": 4,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 4,
+        "item_rate": 0.0
+      },
+      "negative_hits": [
+        "D04"
+      ],
+      "entity_misses": [
+        "B02",
+        "B11",
+        "B12",
+        "B16"
+      ],
+      "complete_chains": 0,
+      "chains": 8,
+      "edges": 16,
+      "median_tokens": 363.5,
+      "samples": 240,
+      "p95_ms": 5.649
+    },
+    {
+      "budget": 4096,
+      "groups": {
+        "A": {
+          "positives": 16,
+          "recall_at_5": 1.0,
+          "recall_at_10": 1.0,
+          "mrr_at_10": 0.96875
+        },
+        "B": {
+          "positives": 16,
+          "recall_at_5": 0.75,
+          "recall_at_10": 0.75,
+          "mrr_at_10": 0.75
+        },
+        "C": {
+          "positives": 16,
+          "recall_at_5": 0.0,
+          "recall_at_10": 0.0,
+          "mrr_at_10": 0
+        },
+        "D": {
+          "positives": 8,
+          "recall_at_5": 1.0,
+          "recall_at_10": 1.0,
+          "mrr_at_10": 1.0
+        },
+        "E": {
+          "positives": 16,
+          "recall_at_5": 0.6666666666666666,
+          "recall_at_10": 0.6666666666666666,
+          "mrr_at_10": 1.0
+        },
+        "*": {
+          "positives": 72,
+          "recall_at_5": 0.6481481481481481,
+          "recall_at_10": 0.6481481481481481,
+          "mrr_at_10": 0.7152777777777778
+        }
+      },
+      "pollution": {
+        "cases": [],
+        "queries": 80,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 170,
+        "item_rate": 0.0
+      },
+      "review_due_verified": [
+        "D13",
+        "D14",
+        "D15",
+        "D16"
+      ],
+      "scope_checks": 240,
+      "scope_leaks": 0,
+      "stale_or_rejected": {
+        "cases": [],
+        "queries": 80,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 170,
+        "item_rate": 0.0
+      },
+      "independent_draft": {
+        "cases": [],
+        "queries": 4,
+        "query_rate": 0.0,
+        "bad_items": 0,
+        "items": 4,
+        "item_rate": 0.0
+      },
+      "negative_hits": [
+        "D04"
+      ],
+      "entity_misses": [
+        "B02",
+        "B11",
+        "B12",
+        "B16"
+      ],
+      "complete_chains": 0,
+      "chains": 8,
+      "edges": 16,
+      "median_tokens": 363.0,
+      "samples": 240,
+      "p95_ms": 5.441
+    }
+  ]
+}
