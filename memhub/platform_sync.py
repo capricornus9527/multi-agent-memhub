@@ -544,7 +544,31 @@ def connect_platform(hub, host, action, *, revision=None, confirm=False):
     existing = {name, platforms.DEFAULT_SERVER_NAME, platforms.LEGACY_SERVER_NAME} & target.servers.keys()
     if action == "verify":
         entry = target.servers.get(name)
-        if existing != {name} or entry not in (config, target.format_entry(config, True)):
+        if existing != {name} or not _enabled(entry):
+            invalid("配置与当前接入片段不一致，请先核对服务与启用状态")
+        # 保留宿主超时、审批偏好和已有路径设置，仅运行本机生成的入口。
+        options = {"enabled", "disabled", "env", "command", "args"}
+        if host == "codex":
+            options.update(("startup_timeout_sec", "tool_timeout_sec", "default_tools_approval_mode"))
+        env = entry.get("env", {})
+        local = str(hub.runtime.local_app_data or os.getenv("LOCALAPPDATA", ""))
+        command = entry.get("command")
+        if (entry.keys() - options or not isinstance(command, str) or Path(command) != Path(config["command"])
+                or not isinstance(env, dict) or env.keys() - {"PATH", "LOCALAPPDATA"}
+                or env.get("LOCALAPPDATA", local) != local):
+            invalid("配置与当前接入片段不一致，请先核对服务与启用状态")
+        # 自启入口显式传本机目录，旧宿主使用等价的环境变量。
+        expected = config["args"].copy()
+        args = entry.get("args", [])
+        if not isinstance(args, list):
+            invalid("服务参数格式错误")
+        if "--local-app-data" in expected and "--local-app-data" not in args and "LOCALAPPDATA" in env:
+            index = expected.index("--local-app-data")
+            del expected[index:index+2]
+        # 旧版 Antigravity 未声明标题回写宿主。按原参数验证，不补授回写能力。
+        if host == "antigravity" and args == expected[:-len(platforms.ANTIGRAVITY_HOST_ARGS)]:
+            del config["args"][-len(platforms.ANTIGRAVITY_HOST_ARGS):]
+        elif args != expected:
             invalid("配置与当前接入片段不一致，请先核对服务与启用状态")
         return _verify_connection(hub, config)
     if existing:

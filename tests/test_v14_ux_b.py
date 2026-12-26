@@ -19,6 +19,7 @@ class NewUserTests(WebCase):
 
     def test_standard_rechecks_login_and_aligns_owner_and_route(self):
         url = "/api/steward"
+        self.assertTrue(self.api(url)["builtin"]["timeline"]["enabled"])
         recommend = url + "?action=recommend"
         self.assertFalse(self.api(recommend)["available"])
         body = dict(action="enable_standard", platform="workbuddy", confirm=True)
@@ -46,6 +47,7 @@ class NewUserTests(WebCase):
             stopped = self.api(url)
             self.assertFalse(stopped["models"]["L2"]["enabled"])
             self.assertFalse(stopped["builtin"]["dreaming"]["enabled"])
+            self.assertTrue(stopped["builtin"]["timeline"]["enabled"])
 
     def test_isolated_discovery_and_pinned_preview_apply_verify_undo(self):
         home = self.root.parent / "模拟用户"
@@ -86,6 +88,15 @@ class NewUserTests(WebCase):
         self.assertEqual(report["status"], "applied")
         self.assertIn(changed, path.read_bytes())
         self.assertEqual(self.api(url, dict(preview, action="verify"), timeout=20)["status"], "verified")
+        installed = path.read_bytes()
+        try:
+            path.write_bytes(installed + b'\nstartup_timeout_sec = 30\ndefault_tools_approval_mode = "auto"\n'
+                             b'env = { PATH = "synthetic" }\n')
+            self.assertEqual(self.api(url, dict(preview, action="verify"), timeout=20)["status"], "verified")
+            path.write_bytes(path.read_bytes().replace(b'--root', b'--wrong-root'))
+            self.api(url, dict(preview, action="verify"), status=400)
+        finally:
+            path.write_bytes(installed)
         self.api(url, preview, status=409)
         self.api("/api/platforms/migrate", dict(action="undo", op_id=report["op_id"], confirm=True))
         self.assertEqual(path.read_bytes(), changed)
@@ -100,6 +111,11 @@ class NewUserTests(WebCase):
         self.assertEqual(state["directory"], str(folder))
         self.assertFalse(self.api("/api/cloud/status")["cloud_dir"])
         self.assertTrue((folder / "archive_backup/manifest.enc").is_file())
+        # 模拟旧版只保留一个本机令牌，升级后另存不能破坏原计划。
+        token, = (self.root / "data/archive_heads").glob("*.dpapi")
+        token.rename(self.root / "data/archive_unlock.dpapi")
+        self.api(url, dict(action="backup", confirm=True, cloud_dir=str(self.root.parent / "移动硬盘"),
+                           secret="synthetic-other-passphrase"))
         with patch("memhub.web.now", return_value="2099-01-01T00:00:00.000000Z"):
             web._scheduled_backup(self.hub)
         self.assertTrue(self.api(url)["automatic"]["last_success"].startswith("2099"))
@@ -296,6 +312,20 @@ class NewUserTests(WebCase):
         self.assertIn(b'0.123456789123456789', raw)
         self.assertEqual(json.loads(raw)["nested"], {"mcpServers": {}})
         self.assertEqual(set(json.loads(raw)["mcpServers"]), {platforms.DEFAULT_SERVER_NAME, "other"})
+        legacy = json.loads(raw)
+        entry = legacy["mcpServers"][platforms.DEFAULT_SERVER_NAME]
+        entry["args"] = entry["args"][:-len(platforms.ANTIGRAVITY_HOST_ARGS)]
+        from dataclasses import replace
+        local = self.root.parent / "本机"
+        local.mkdir()
+        self.hub.runtime = replace(self.hub.runtime, local_app_data=local)
+        entry["command"] = entry["command"][0].upper() + entry["command"][1:]
+        entry["env"] = {"LOCALAPPDATA": str(local), "PATH": "synthetic"}
+        target.write_text(json.dumps(legacy), encoding="utf-8")
+        self.assertEqual(self.api(url, dict(request_body, action="verify"), timeout=20)["status"], "verified")
+        entry["env"]["LOCALAPPDATA"] = str(self.root.parent / "另一处")
+        target.write_text(json.dumps(legacy), encoding="utf-8")
+        self.api(url, dict(request_body, action="verify"), status=400)
 
     def test_connection_requires_preview_modal_then_offers_verification(self):
         result = cockpit_script("""

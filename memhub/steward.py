@@ -1431,7 +1431,7 @@ def enable_standard(hub, *, platform, confirm):
     group_path.parent.mkdir(exist_ok=True, parents=True)
     with file_lock(path.with_suffix(".lock")), file_lock(group_path.with_suffix(".lock")):
         state = _load(path)
-        _, models, _, saved = _settings(hub)
+        builtin, models, _, saved = _settings(hub)
         if state != original or models["L2"] != configured or owner != _owner(hub, platform):
             raise HubError("VERSION_CONFLICT", "管家设置已变化，请刷新后重新开启")
         if not state or state["host"] != platform or state["owner"] != owner:
@@ -1449,7 +1449,7 @@ def enable_standard(hub, *, platform, confirm):
         runtime["L2"] = result
         for key in ("timeline", "dreaming"):
             target = saved.setdefault("builtin", {}).setdefault(key, {})
-            if not target.get("enabled"):
+            if not builtin[key]["enabled"]:
                 managed[key] = None
             target["enabled"] = True
             runtime.pop(key, None)

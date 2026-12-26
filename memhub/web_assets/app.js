@@ -5304,7 +5304,7 @@ $('skillTrials').ontoggle = async function () {
   try {
     const data = await api('/api/skills');
     list.replaceChildren();
-    if (!data.items.length) list.appendChild(el('p', 'hint', '还没有候选。'));
+    if (!data.items.length) list.appendChild(el('p', 'hint', '还没有候选。本机试验工具生成候选后，可在这里预览、编辑或拒绝。'));
     data.items.forEach(item => skillCard(list.appendChild(el('details')), item));
   } catch (err) {
     list.replaceChildren(el('p', 'hint', err.message));
@@ -6268,6 +6268,8 @@ function renderStewardGroups(data) {
       card.append(el('p', 'hint', [item.enabled && progress.paused ? '已暂停' : '',
         '已覆盖 ' + (progress.covered || 0),
         '待处理 ' + (typeof progress.pending === 'number' ? progress.pending : item.backlog || 0),
+        progress.pending_review ? '待复核 ' + progress.pending_review +
+          (data.models && data.models.L3 && data.models.L3.enabled ? '' : '（需开启复核模型）') : '',
         failed > 0 ? '异常 ' + failed : ''].filter(Boolean).join(' · ')));
       const actions = el('div', 'row wrap gap-xs');
       if (item.enabled) actions.append(stewardButton(progress.paused ? '继续深度回顾' : '暂停深度回顾', () =>
