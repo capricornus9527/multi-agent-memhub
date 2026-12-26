@@ -76,6 +76,10 @@ def mark_current(db):
     db.execute("INSERT OR REPLACE INTO archive_meta VALUES('raw_index','nfkc-1')")
 
 
+def is_current(db):
+    return db.execute("SELECT 1 FROM archive_meta WHERE key='raw_index' AND value='nfkc-1'").fetchone() is not None
+
+
 def verify_archive_indexes(db, *, repair=False):
     """逐章比较两张 FTS 的持久化内容，仅修复差异。保留隐藏会话的显式查阅能力。"""
     checked = different = orphans = 0
@@ -113,8 +117,7 @@ def archive_queries(query):
 def extra_hits(db, columns, where, args, query, limit):
     """v1 无生成词表。仅扫描已授权的生成字段，旧混合索引另补规范化字面命中。"""
     needle = query.casefold()
-    current = db.execute("SELECT 1 FROM archive_meta WHERE key='raw_index' AND value='nfkc-1'").fetchone()
-    if not current:
+    if not is_current(db):
         db.create_function("archive_contains", 1, lambda text: needle in _fold(text))
         yield from db.execute(f"""SELECT {columns} FROM chapters h JOIN conversations c USING(cid)
             WHERE {where} AND (archive_contains(c.title_display) OR EXISTS(

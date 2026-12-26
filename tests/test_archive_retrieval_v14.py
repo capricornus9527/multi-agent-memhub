@@ -30,6 +30,17 @@ class RetrievalTests(HubCase):
         self.load([("user", "ｃ＃")])
         self.assertEqual(self.search("C#")[0]["match_source"], "raw")
 
+    def test_sync_upgrades_unchanged_legacy_chapters(self):
+        self.load([("user", "ＳＱＬ 新手")])
+        with self.archive._write() as db:
+            db.execute("DELETE FROM archive_meta WHERE key='raw_index'")
+            db.execute("UPDATE archive_fts_tri SET body='ｓｑｌ 新手'")
+        self.load([("user", "ＳＱＬ 新手")])
+        self.assertEqual(self.archive.verify_indexes()["different"], 0)
+        with self.archive._read() as db:
+            self.assertTrue(db.execute("SELECT 1 FROM archive_meta WHERE key='raw_index'").fetchone())
+        self.assertEqual(self.search("SQL")[0]["match_source"], "raw")
+
     def test_legacy_mixed_index_rebuild_is_idempotent(self):
         from memhub.search import _tokens
         cid = self.load([("user", "ＳＱＬ 新手"), ("assistant", "C# 日志")])

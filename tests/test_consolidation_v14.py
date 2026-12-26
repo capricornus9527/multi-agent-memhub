@@ -321,6 +321,8 @@ class ConsolidationTests(HubCase):
 
     def test_cross_chapter_omission_blocks_delivery(self):
         cases = [("允许上传", "撤回授权"), ("允许上传", "改为只读"),
+                 ("允许上传", "撤回授权。之前的文件是否还在？"),
+                 ("允许上传", "禁止上传，帮我评估本机备份方案。"),
                  ("使用 v1.2", "改为 v1.3"), ("timeout=1s", "timeout!=1s")]
         for i, (old, change) in enumerate(cases):
             with self.subTest(change=change):

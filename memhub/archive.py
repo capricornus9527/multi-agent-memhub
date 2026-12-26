@@ -234,15 +234,19 @@ class Archive:
     def rebuild_indexes(self):
         """显式修复 v1 索引。完整校验通过才提交，不改会话、章节或 Dreaming 水位。"""
         with self._write() as db:
-            report = archive_index.verify_archive_indexes(db, repair=True)
-            if report["different"] or report["orphans"]:
-                check = archive_index.verify_archive_indexes(db)
-                if check["different"] or check["orphans"]:
-                    raise HubError("INVALID_INDEX", "档案索引与原文不一致")
-            for table in ("archive_fts_terms", "archive_fts_tri"):
-                db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
-            archive_index.mark_current(db)
-            return report
+            return self._rebuild_indexes(db)
+
+    @staticmethod
+    def _rebuild_indexes(db):
+        report = archive_index.verify_archive_indexes(db, repair=True)
+        if report["different"] or report["orphans"]:
+            check = archive_index.verify_archive_indexes(db)
+            if check["different"] or check["orphans"]:
+                raise HubError("INVALID_INDEX", "档案索引与原文不一致")
+        for table in ("archive_fts_terms", "archive_fts_tri"):
+            db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+        archive_index.mark_current(db)
+        return report
 
     def initialize(self):
         with self._write():
@@ -441,6 +445,9 @@ class Archive:
                     check()
                     self._missing(db, platform, surface, account_sig, seen, complete,
                                   confirm_missing=not skipped, check=check)
+                    # 首次同步也覆盖未变化的旧章节，之后搜索不再逐回合扫描旧库。
+                    if not archive_index.is_current(db):
+                        self._rebuild_indexes(db)
                     check()
             except HubError as exc:
                 if exc.code == "CANCELLED":
@@ -487,6 +494,8 @@ class Archive:
                 raise HubError("FORBIDDEN", "ChatGPT 档案已停用")
             for row in rows:
                 counts[self._put(db, "chatgpt", "export", "export", row)] += 1
+            if not archive_index.is_current(db):
+                self._rebuild_indexes(db)
         return dict(counts)
 
     def _filter(self, scope, platform, include_deleted=False, include_unscoped=None):

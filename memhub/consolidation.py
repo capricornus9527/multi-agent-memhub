@@ -163,7 +163,14 @@ def superseded(turn, turns):
         if later["role"] != "user" or later["seq"] <= turn["seq"]:
             continue
         other = later["text"].casefold()
-        if later["text"] == turn["text"] or _QUESTION.search(other):
+        if later["text"] == turn["text"]:
+            continue
+        if _QUESTION.search(other):
+            # “撤回授权。文件还在吗？”包含明确指令，“是否撤回授权？”则没有。
+            if permission and re.search(
+                    r"(?:^|[。！!；;，,\n])\s*(?:请)?(?:立即)?(?:撤回授权|撤销授权|取消授权|"
+                    r"禁止上传|禁止共享|禁止外发|改为只读)\s*(?=[。！!；;，,\n]|$)", other):
+                return True
             continue
         if permission and (re.search(r"撤回|撤销|收回|取消授权|只读|降权|仅本机|禁止|勿上传|不允许|\brevoke\b", other)
                            or _PERMISSION.search(other) and (_NEGATION.search(other) or _CHANGE.search(other))):
