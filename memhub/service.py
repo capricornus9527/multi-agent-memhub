@@ -23,6 +23,121 @@ def _alignment(resolution):
     return {"scope_alignment": resolution["alignment"]} if resolution["alignment"] else {}
 
 
+def _progressive_recall(conn, scope, query, *, vuids, alternatives, mode, detail, extra_meta,
+                        archived_scopes, exclude_vuids, tombstones, partial_full, limit=10,
+                        include_global=False, kinds=None, tags=None, include_superseded=False,
+                        token_budget=4096, budget_mode="utf8_bytes", reference_time=None, variant="weighted"):
+    """仅扩展当前版本。与普通召回共用资格谓词、词法检索、分组和最终预算。"""
+    from . import search
+    from .budget import _center, fold_text, pack, select_primary, validate_budget
+
+    scope = line(scope, "scope")
+    query = search.validated_query(query)
+    validate_budget(token_budget, budget_mode)
+    if detail not in ("full", "summary") or type(limit) is not int or not 1 <= limit <= 100:
+        invalid("详情级别或召回条数无效")
+    if type(include_global) is not bool or type(include_superseded) is not bool:
+        invalid("include_global 与 include_superseded 必须是布尔值")
+    if kinds is not None and (not isinstance(kinds, list) or len(kinds) > len(KINDS)
+                              or any(k not in KINDS for k in kinds)):
+        invalid("kinds 必须是有效的类型列表")
+    if variant not in ("unicode61", "trigram", "rrf", "weighted"):
+        invalid("未知的检索方式")
+    if vuids is not None:
+        if (not isinstance(vuids, list) or not 1 <= len(vuids) <= 5
+                or any(not is_uuid4(v) or str(uuid.UUID(v)) != v.lower() for v in vuids)):
+            invalid("vuids 需要 1..5 个 UUID4")
+        if alternatives:
+            invalid("精确展开不能与查询改写同时使用")
+    if not isinstance(alternatives, list) or len(alternatives) > 2:
+        invalid("alternatives 最多两条")
+    rewrites = [search.validated_query(line(text, "alternatives", 96)) for text in alternatives]
+    clock = now() if reference_time is None else expiration(reference_time)
+    if not clock:
+        invalid("评测参考时间不能为空")
+    # 即使同时传入历史开关，也不能扩大精确展开或改写的读取资格。
+    policy = search.INDEPENDENT_SQL if mode == "independent" else search.LOCAL_RECALL_SQL
+    where, args = search._filters(conn, scope, include_global, kinds, validate_tags(tags), clock, policy,
+                                  search.tombstone_sql(conn, tombstones))
+    if exclude_vuids:
+        where += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
+        args.append(compact(exclude_vuids))
+    if scope in archived_scopes:
+        where += " AND m.scope<>?"
+        args.append(scope)
+    current = f"FROM memory m JOIN current_version v USING(mid) WHERE {where}"
+    scores, levels, needles = {}, {}, []
+    if vuids is not None:
+        order = list(dict.fromkeys(v.lower() for v in vuids))
+        hits = dict(conn.execute(f"SELECT v.vuid,v.vid {current} AND v.vuid IN (SELECT value FROM json_each(?))",
+                                 (*args, compact(order))))
+        for rank, vuid in enumerate(order):
+            if vuid in hits:
+                scores[hits[vuid]] = 1.0
+                levels[hits[vuid]] = -rank
+    else:
+        # 按路内名次合并，同源改写只取最大贡献，避免重复投票。
+        for text in dict.fromkeys([query, *rewrites]):
+            if not text:
+                continue
+            primary = text == query
+            count = limit if primary else 20
+            found, tiers, terms = search._retrieve(conn, where, args, text, count, clock, variant)
+            if primary and found:
+                # 只复核已通过资格与词法过滤的候选。精确标题高于正文短语，保留槽位层级。
+                folded = text.casefold()
+                for vid, title in conn.execute("""SELECT vid,title FROM version
+                        WHERE vid IN (SELECT value FROM json_each(?))""", (compact(list(found)),)):
+                    if tiers.get(vid) == 3:
+                        tiers[vid] = 4
+                    elif fold_text(title) == folded:
+                        tiers[vid] = 3
+                levels.update(tiers)
+            reserve = primary and bool(levels)
+            ranked, _ = search._rank_groups(conn, found, {}, text, clock, len(found) if reserve else count,
+                                             variant, mode, tiers)
+            if reserve:
+                ranked = select_primary(ranked, levels, count)
+            for rank, (_, vid) in enumerate(ranked, 1):
+                scores[vid] = max(scores.get(vid, 0), (1 if primary else .45) / (60 + rank))
+            needles.extend(terms)
+        # 静态约束与续作交接独立于文本命中，仍受相同过滤条件约束。
+        guard = "m.constraint_level='redline'" if mode == "independent" else (
+            f"({search._GUARD} OR (m.kind='decision' AND m.state='rejected'))")
+        for vid, in conn.execute(f"""SELECT v.vid {current} AND {guard}
+                ORDER BY (m.state='considering'),m.constraint_level DESC,v.importance DESC,m.mid DESC LIMIT ?""",
+                                 (*args, limit)):
+            scores.setdefault(vid, 0.0)
+        if mode == "resume":
+            for vid, in conn.execute(f"""SELECT v.vid {current} AND (m.kind='handoff' OR v.review_after<=?)
+                    ORDER BY v.created_at DESC,v.vid DESC LIMIT ?""", (*args, clock, limit)):
+                scores.setdefault(vid, 0.0)
+
+    reserve = vuids is None and bool(levels)
+    selection, reasons = search._rank_groups(conn, scores, {}, query or next(iter(rewrites), ""), clock,
+                                              len(scores) if reserve else limit,
+                                              "rrf", mode, levels)
+    if reserve:
+        selection = select_primary(selection, levels, limit)
+    rows = search._items(conn, {vid: scores[vid] for _, vid in selection}, {})
+    groups = [group for group, _ in selection]
+    for row in rows:
+        reason, due = reasons[row["vid"]]
+        if vuids is not None and reason in ("全文命中", "活跃记忆"):
+            reason = "指定版本"
+        row.update(recall_reason=reason, review_due=due,
+                   freshness="review_due" if due else "unchecked" if row["evidence"] else "current")
+        if detail == "summary":
+            start = max(0, _center(row["body"], needles) - 80)
+            row["body"] = row["body"][start:start + 160]
+            row["evidence_count"] = len(row.pop("evidence"))
+            for key in ("origin_device", "parent_vuid", "archived_at", "superseded_by_vid"):
+                row.pop(key)
+    if "constraint" in groups:
+        extra_meta = dict(extra_meta, pinned_heading=search.PINNED_HEADING)
+    return pack(rows, needles, token_budget, budget_mode, extra_meta, groups=groups, partial_full=partial_full)
+
+
 def _check_vid(vid):
     if type(vid) is not int or not 0 < vid < 2**63:
         invalid("expected_vid 必须为正整数")
@@ -883,11 +998,17 @@ class Service:
         return airdrop_active_brief(self.db, target_dir, **options)
 
     def recall(self, scope=None, query="", *, workspace_path=None, mode="normal", detail="full",
+               vuids=None, alternatives=None,
                session_id=None, actor_instance=None, track_usage=True, _agent=None, **options):
         from .search import recall
-        from .briefing import delivery, delivered, suggestion
+        from .briefing import delivery, delivered, revalidate, revisions, suggestion
         if type(track_usage) is not bool:
             invalid("track_usage 必须为布尔值")
+        if alternatives is not None and not isinstance(alternatives, list):
+            invalid("alternatives 必须为列表")
+        if vuids is not None or alternatives:
+            recall = _progressive_recall
+            options.update(vuids=vuids, alternatives=alternatives or [])
         instance = _agent if actor_instance is None else line(actor_instance, "actor_instance")
         state = self.local_state.project_snapshot()
         tombstones = self.archive.tombstone_filter()
@@ -896,7 +1017,10 @@ class Service:
             with self.db.read_strict() as conn:
                 resolution = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
                                            paths=self.runtime)
+                if (vuids is not None or alternatives) and resolution["alignment"]:
+                    raise HubError("FORBIDDEN", "请先核对工作区与作用域绑定")
                 receipt = stack.enter_context(delivery(self, instance, session_id, resolution["scope"], mode))
+                revalidate(receipt, revisions(conn, receipt.get("revisions")))
                 seen = receipt.get("seen", ())
                 partial = None
                 if detail == "full" and session_id is not None:
@@ -904,19 +1028,28 @@ class Service:
                     seen = sorted(set(seen).difference(receipt.get("summary_only", ()), partial))
                 extra = _alignment(resolution)
                 budget = options.get("token_budget", 4096)
-                if isinstance(query, str) and type(budget) is int and budget >= 1024:
+                if vuids is None and isinstance(query, str) and type(budget) is int and budget >= 1024:
                     hint = suggestion(self, resolution["scope"], query, mode, receipt)
                     if hint and len(compact(hint).encode()) <= budget // 3:
                         extra["dormant"] = hint
+                # 有活跃交接时仅空结果需要接力提示，其余提示一并参与正文预算分配。
+                empty_hint = None
+                if vuids is None and _agent and mode != "independent":
+                    empty_hint = self._relay_hint(conn, resolution, extra, _agent)
                 result = recall(conn, resolution["scope"], query, extra_meta=extra,
                                 archived_scopes=state["archived_scopes"], mode=mode, detail=detail,
                                 exclude_vuids=seen, tombstones=tombstones, partial_full=partial, **options)
-                if _agent and mode != "independent":
-                    self._relay_hint(conn, resolution, result, _agent)
+                if empty_hint and not result["items"]:
+                    from .budget import account
+                    candidate = account(dict(result, relay_hint=empty_hint))
+                    if candidate["used_budget"] <= budget:
+                        result = candidate
                 if partial is not None:
                     receipt["partial_full"] = partial
-                delivered(receipt, result, detail=detail)
-        if self._writable and track_usage and options.get("reference_time") is None and result["items"]:
+                current = revisions(conn, [item["vuid"] for item in result["items"]]) if session_id else {}
+                delivered(receipt, result, detail=detail, current=current)
+        if (self._writable and track_usage and mode != "independent"
+                and options.get("reference_time") is None and result["items"]):
             # 查询连接已经关闭，统计失败不影响召回，也不把旧版本的命中记到新版本。
             try:
                 with self.db.write(timeout=0.1) as conn:
@@ -1183,11 +1316,11 @@ class Service:
         hint = History(self).hint(workspace, scope, agent)
         if not hint["available"]:
             return
-        if "items" in result:
-            if result["items"] and conn.execute(f"""SELECT 1 FROM memory m JOIN current_version v USING(mid)
+        if "active_handoffs" not in result:
+            if conn.execute(f"""SELECT 1 FROM memory m JOIN current_version v USING(mid)
                     WHERE m.scope=? AND m.kind='handoff' AND {self._active_sql(conn)}
                     LIMIT 1""", (scope, now())).fetchone():
-                return
+                return hint
         elif result["active_handoffs"]:
             return
         result["relay_hint"] = hint
@@ -1343,6 +1476,7 @@ class Service:
         clock = now()
         if detail == "compact":
             from .briefing import pending_once
+            from .budget import account
 
             with self.db.read_strict() as conn:
                 overview = self._compact_meta(conn, state, scope, workspace_path,
@@ -1359,7 +1493,7 @@ class Service:
                 pending = self._pending_changes(overview["resolved_scope"]) + pending
             overview["pending_changes"] = pending_once(self, f"local-meta/{_agent or 'local'}", session_id, pending,
                                                        persist=self._writable)
-            return overview
+            return account(overview)
         with self.db.read_strict() as conn:
             if mode != "normal" or session_id is not None or query:
                 invalid("唤醒参数须配合 detail=compact")

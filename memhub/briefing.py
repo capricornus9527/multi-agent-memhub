@@ -5,10 +5,11 @@ from hashlib import sha256
 import json
 
 from .archive import Archive
+from .budget import account
 from .config import data_path
 from .coordination import read_state, save_state
 from .db import file_lock
-from .models import compact, invalid, line, now
+from .models import compact, invalid, line, meta_revision, now
 from .scope import is_reserved_scope, resolve_scope
 from .search import (INDEPENDENT_SQL, LOCAL_RECALL_SQL, REVIEW_NOTICE, _filters,
                      _retrieve, tombstone_sql, validated_query)
@@ -46,14 +47,33 @@ def delivery(hub, agent, session_id, scope, mode):
             save_state(path, sessions)
 
 
-def delivered(receipt, result, *, detail="full"):
+def revisions(db, versions):
+    """可见性、归档和约束级别能在正文版本不变时更新。只保存原有修订摘要。"""
+    if not versions:
+        return {}
+    rows = db.execute("""SELECT v.vuid,m.* FROM json_each(?) ids
+        JOIN version v ON v.vuid=ids.value JOIN memory m USING(mid)""", (compact(list(versions)),))
+    return {row["vuid"]: meta_revision(row) for row in rows}
+
+
+def revalidate(receipt, current):
+    previous = receipt.get("revisions", {})
+    changed = {v for v, rev in current.items() if v in previous and previous[v] != rev}
+    if changed:
+        for key in ("seen", "summary_only"):
+            receipt[key] = [v for v in receipt.get(key, ()) if v not in changed]
+        receipt["partial_full"] = {v: n for v, n in receipt.get("partial_full", {}).items() if v not in changed}
+
+
+def delivered(receipt, result, *, detail="full", abbreviated=(), current=None):
     versions = [item["vuid"] for item in result["items"]]
-    # 旧账本和自动简报仍视为已下发。摘要和按预算截短的全文保留展开机会。
+    # 兼容旧账本。摘要、简报省略的内容及按预算截短的全文保留展开机会。
     summaries = set(receipt.get("summary_only", ()))
     if detail == "summary":
         summaries.update(versions)
     else:
         summaries.difference_update(versions)
+        summaries.update(abbreviated)
     if hint := result.get("dormant"):
         versions.append(hint["id"])
     # 按最后一次下发更新顺序，升级不会占用第二个名额，同时兼容旧账本的重复项。
@@ -62,8 +82,11 @@ def delivered(receipt, result, *, detail="full"):
         seen.pop(version, None)
         seen[version] = None
     receipt["seen"] = list(seen)[-2048:]
+    keep = set(receipt["seen"])
+    if current or "revisions" in receipt:
+        stamps = receipt.get("revisions", {}) | (current or {})
+        receipt["revisions"] = {v: rev for v, rev in stamps.items() if v in keep}
     if "partial_full" in receipt:
-        keep = set(receipt["seen"])
         receipt["partial_full"] = {v: n for v, n in receipt["partial_full"].items() if v in keep}
     receipt["summary_only"] = sorted(summaries.intersection(receipt["seen"]))
     if result.get("brief_digest") and versions:
@@ -158,7 +181,7 @@ def _candidates(db, scope, mode, query, clock, tombstones):
                 continue
             seen.add(row["vuid"])
             item = dict(section=group, mid=row["mid"], vuid=row["vuid"], title=row["title"],
-                        body=row["body"], kind=row["kind"])
+                        body=row["body"], kind=row["kind"], abbreviated=row["abbreviated"])
             if row["state"] == "rejected":
                 item.update(section="已否决，禁止采用", state="rejected")
             elif row["state"] == "considering":
@@ -166,6 +189,7 @@ def _candidates(db, scope, mode, query, clock, tombstones):
             groups[group].append((row["topic"], item))
 
     fields = """m.kind,m.mid,m.state,v.vuid,substr(v.title,1,90) AS title,substr(v.body,1,600) AS body,
+                (length(v.title)>90 OR length(v.body)>600 OR v.evidence_json<>'[]') AS abbreviated,
                 coalesce(json_extract(v.tags_json,'$[0]'),m.slot,m.kind) AS topic"""
     for group, pool, order in reserved:
         append(group, db.execute(f"""SELECT {fields} FROM memory m JOIN current_version v USING(mid)
@@ -213,6 +237,28 @@ def _select(groups, budget):
                 yield groups[section].popleft()[1]
 
 
+def _brief_window(result, item, budget):
+    """按 JSON 转义后的实际字符数找最长前缀。-1 表示连身份都放不下。"""
+    body = item["body"]
+    low, high = 0, min(len(body), budget // 7)
+    # 先排除连空正文都放不下的候选，避免窗口已满后仍逐项做多轮自计费。
+    trial = dict(result, items=[*result["items"], dict(item, body="")], budget=dict(result["budget"]))
+    if len(compact(trial)) > budget:
+        return -1, None
+    best = None
+    while low <= high:
+        size = (low + high) // 2
+        text = body if size == len(body) else body[:size] + ("…" if size else "")
+        candidate = dict(item, body=text)
+        trial["items"][-1] = candidate
+        if account(trial)["budget"]["used"] <= budget:
+            best = candidate
+            low = size + 1
+        else:
+            high = size - 1
+    return high, best
+
+
 def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="standard",
                 session_id=None, query="", actor_instance=None, _agent=None):
     query = validated_query(query)
@@ -228,8 +274,11 @@ def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="st
         if scope in state["archived_scopes"]:
             scope = "global"
         groups = _candidates(db, scope, mode, query, now(), tombstones)
+        current = revisions(db, [item["vuid"] for pool in groups.values() for _, item in pool]) if session_id else {}
     with delivery(hub, actor_instance or _agent, session_id, scope, mode) as receipt:
-        result = dict(scope=scope, mode=mode, tier=tier, items=[], brief_digest="0"*64)
+        # 指纹定长，去重后仍按实际下发的外层 JSON 结算字符数。
+        result = dict(scope=scope, mode=mode, tier=tier, items=[], brief_digest="0"*64,
+                      budget=dict(unit="characters", limit=budget, used=0))
         if mode != "independent" and Archive(hub).path.exists():
             from .dreaming import Dreaming
             for fact in Dreaming(hub).current(scope):
@@ -239,21 +288,28 @@ def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="st
             hint = suggestion(hub, scope, query, mode, {})
             if hint and len(compact(hint)) <= budget // 3:
                 result["dormant"] = hint
+        revalidate(receipt, current)
         seen = set(receipt.get("seen", ()))
+        abbreviated = set()
         for item in _select(groups, budget):
-            body = item["body"]
-            item["body"] = ""
-            space = budget - len(compact(result)) - len(compact(item)) - 1
-            if space < min(40, len(body)):
+            incomplete = item.pop("abbreviated", False)
+            guard = item["section"] in ("红线", "已否决，禁止采用")
+            minimum = min(40, len(item["body"]))
+            size, candidate = _brief_window(result, item, budget)
+            if guard and size < minimum and "dormant" in result:
+                del result["dormant"]
+                size, candidate = _brief_window(result, item, budget)
+            if candidate is None or (not guard and size < minimum):
                 continue
-            size = min(space, budget // 7)
-            item["body"] = body if len(body) <= size else body[:size-1] + "…"
-            if len(compact(dict(result, items=result["items"]+[item]))) <= budget:
-                result["items"].append(item)
+            result["items"].append(candidate)
+            if incomplete or len(item["body"]) > size:
+                abbreviated.add(item["vuid"])
         result["brief_digest"] = _digest([result["items"], result.get("dormant")])
         # 先确定稳定的预算窗口，再计算差集，避免重复唤醒逐页灌入旧内容。
         result["items"] = [r for r in result["items"] if r["vuid"] not in seen]
         if "dormant" in result and result["dormant"]["id"] in seen:
             del result["dormant"]
-        delivered(receipt, result)
+        account(result)
+        delivered(receipt, result, abbreviated=abbreviated - seen,
+                  current={r["vuid"]: current[r["vuid"]] for r in result["items"] if r["vuid"] in current})
         return result

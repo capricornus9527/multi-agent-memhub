@@ -53,13 +53,14 @@ def frame(method, request_id=None, **params):
 class PipePeer:
     """按字节驱动 stdin，独立读线程为 stdout 的逐帧校验提供超时。"""
 
-    def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT):
+    def __init__(self, case, name, *, killable=False, agent=None, cwd=ROOT, extra_args=()):
         self.case = case
         self.agent = agent
         self.log = case.root / f"{name}.stderr"
         args = arguments(case.root)
         if agent is not None:
             args += ["--agent", agent]
+        args.extend(extra_args)
         if killable:
             # Windows venv 的 Popen.pid 可能仅指向启动器。让实际运行 hub.py
             # 的解释器在 stderr 上报告 PID，强杀不依赖关闭 stdin。
@@ -94,6 +95,7 @@ class PipePeer:
             self.case.fail(f"请求 {request_id} 超时：{self.log.read_text('utf-8')}")
         self.case.assertTrue(data.startswith(b"{") and data.endswith(b"\n"),
                              (data, self.log.read_text("utf-8")))
+        self.last_frame = data
         obj = json.loads(data.decode("utf-8"))
         self.case.assertEqual(obj["jsonrpc"], "2.0")
         self.case.assertEqual(obj["id"], request_id)

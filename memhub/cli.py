@@ -87,6 +87,8 @@ def parser(json_errors=False):
     targets.add_argument("--all", dest="all_platforms", action="store_true")
     p = command("mcp", "启动 stdio 服务")
     p.add_argument("--agent", default="user", help="默认操作者")
+    p.add_argument("--tool-profile", "--profile", choices=("full", "daily", "slim", "read"), default="full",
+                   help="工具公告范围：完整管理、日常可信或精简读取（slim/read），不增加宿主权限")
     p.add_argument("--host-platform", help="本地宿主平台 ID，独立于操作者名称")
     p.add_argument("--host-surface", choices=("desktop", "cli"), help="标题写回绑定的宿主来源")
     mode = p.add_mutually_exclusive_group()
@@ -578,7 +580,8 @@ def _dispatch(command, paths, params):
         from .mcp_server import run, run_participant
         if params.get("work"):
             return run_participant(hub)
-        return run(hub, agent=params["agent"], readonly=params.get("readonly", False),
+        return run(hub, agent=params["agent"], profile=params.get("tool_profile", "full"),
+                   readonly=params.get("readonly", False),
                    propose_only=params.get("propose_only", False), host_platform=params.get("host_platform"),
                    host_surface=params.get("host_surface"))
     if command == "doctor":
