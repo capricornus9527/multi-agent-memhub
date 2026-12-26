@@ -10,8 +10,8 @@ from .coordination import read_state, save_state
 from .db import file_lock
 from .models import compact, invalid, line, now
 from .scope import is_reserved_scope, resolve_scope
-from .search import (INDEPENDENT_SQL, LOCAL_RECALL_SQL, REVIEW_NOTICE, _filters, _queries,
-                     _ranked, tombstone_sql, validated_query)
+from .search import (INDEPENDENT_SQL, LOCAL_RECALL_SQL, REVIEW_NOTICE, _filters,
+                     _retrieve, tombstone_sql, validated_query)
 
 BUDGETS = {"compact": 1200, "standard": 2200, "rich": 3800}
 
@@ -125,7 +125,7 @@ def suggestion(hub, scope, query, mode, receipt):
 
 def _candidates(db, scope, mode, query, clock, tombstones):
     policy = INDEPENDENT_SQL if mode == "independent" else LOCAL_RECALL_SQL
-    where, args = _filters(scope, True, None, (), clock, policy, tombstone_sql(db, tombstones))
+    where, args = _filters(db, scope, True, None, (), clock, policy, tombstone_sql(db, tombstones))
     # 先为最高优先级红线和最新交接各保留一个不受查询影响的名额。
     stable = "(m.state='considering'),v.importance DESC,v.created_at DESC,v.vid DESC"
     reserved = [("红线", "m.constraint_level='redline'", stable)]
@@ -133,14 +133,12 @@ def _candidates(db, scope, mode, query, clock, tombstones):
         reserved.append(("交接", "m.kind='handoff' AND m.state IN ('active','implemented')",
                          "v.created_at DESC,v.vid DESC"))
 
-    # 完整短语优先。散词仅在同重要度内加分。只对有界 FTS 命中核对原文。
+    # 复用召回的槽位、实体和短语层级。散词仅在同重要度内加分。
     relevance, match_args = "0", ()
     if query:
-        terms, tri, identifiers, _ = _queries(query)
-        hits = _ranked(db, where, args, "rrf", terms, tri, identifiers, 10, clock)
-        relevance = """CASE WHEN v.vid IN (SELECT value FROM json_each(?))
-            THEN 1 + (instr(lower(v.title||v.tags_json||v.body),lower(?))>0) ELSE 0 END"""
-        match_args = (compact(list(hits)), query)
+        hits, levels, _ = _retrieve(db, where, args, query, 10, clock)
+        relevance = """coalesce(json_extract(?, '$."' || v.vid || '"'), 0)"""
+        match_args = (compact({vid: 1 + levels.get(vid, 0) for vid in hits}),)
     ordinary = "m.constraint_level='none' AND m.pinned=0 AND m.state<>'rejected'"
     pools = [
         ("红线", "m.constraint_level='redline'", 24),
@@ -173,12 +171,12 @@ def _candidates(db, scope, mode, query, clock, tombstones):
         append(group, db.execute(f"""SELECT {fields} FROM memory m JOIN current_version v USING(mid)
             WHERE {pool} AND {where} ORDER BY {order} LIMIT 1""", args))
 
-    order = "(state='considering'),(relevance=2) DESC,importance DESC,relevance DESC,created_at DESC,vid DESC"
+    order = "(state='considering'),max(1,relevance) DESC,importance DESC,relevance DESC,created_at DESC,vuid DESC"
     for group, pool, limit in pools:
         # 先对窄列按主题轮转再 LIMIT，防止同一主题填满候选池。正文只取最终入选项。
         rank = f"row_number() OVER (PARTITION BY topic ORDER BY {order})" if group == "近期" else "1"
         rows = db.execute(f"""WITH candidates AS (
-                SELECT v.vid,v.importance,v.created_at,m.state,{relevance} AS relevance,
+                SELECT v.vid,v.vuid,v.importance,v.created_at,m.state,{relevance} AS relevance,
                        coalesce(json_extract(v.tags_json,'$[0]'),m.slot,m.kind) AS topic
                 FROM memory m JOIN current_version v USING(mid) WHERE {pool} AND {where}
             ), ranked AS (

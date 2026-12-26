@@ -370,9 +370,16 @@ class V5Tests(HubCase):
         late = self.hub.recall("项目", "src/db.py", reference_time="2099-01-01T00:00:00Z", **opts)["items"]
         self.assertEqual(early[0], late[0])
         self.assertEqual((early[1]["title"], early[1]["recall_reason"]), ("路径", "路径命中"))
+        # 统计仍须落库，但不能用次数改写空查询或路径相关性。
+        before = self.hub.recall("项目", kinds=["fact"], **opts)["items"]
         for _ in range(5):
-            self.hub.recall("项目", "路径", kinds=["fact"])
-        self.assertEqual(self.hub.recall("项目", kinds=["fact"], **opts)["items"][0]["title"], "路径")
+            self.hub.recall("项目", "普通", kinds=["fact"])
+        with self.hub.db.read_strict() as conn:
+            hits = conn.execute("SELECT recall_count FROM memory_usage WHERE mid=?", (early[2]["mid"],))
+            self.assertEqual(hits.fetchone()[0], 5)
+        after = self.hub.recall("项目", kinds=["fact"], **opts)["items"]
+        self.assertEqual([r["mid"] for r in after], [r["mid"] for r in before])
+        self.assertEqual(self.hub.recall("项目", "src/db.py", **opts)["items"][1]["title"], "路径")
 
     def test_usage_readonly_and_compact_scope(self):
         name = self.hub.create_project("项目", str(self.root))["scope"]
