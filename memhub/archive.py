@@ -238,8 +238,18 @@ class Archive:
 
     @staticmethod
     def _rebuild_indexes(db):
-        report = archive_index.verify_archive_indexes(db, repair=True)
-        if report["different"] or report["orphans"]:
+        legacy = not archive_index.is_current(db)
+        report = archive_index.verify_archive_indexes(db, repair=not legacy)
+        if legacy:
+            # 旧库可能只有倒排项损坏。逐章替换既会沿用坏索引，也会反复触发安全删除。
+            # 仅在原事务中重建两张派生表，发布失败连同旧索引一起回滚。
+            for table, columns in (("archive_fts_terms", "terms,singles,identifiers"),
+                                   ("archive_fts_tri", "body,tokenize='trigram'")):
+                db.execute(f"DROP TABLE {table}")
+                db.execute(f"CREATE VIRTUAL TABLE {table} USING fts5({columns})")
+                db.execute(f"INSERT INTO {table}({table},rank) VALUES('secure-delete',1)")
+            archive_index.verify_archive_indexes(db, repair=True)
+        if legacy or report["different"] or report["orphans"]:
             check = archive_index.verify_archive_indexes(db)
             if check["different"] or check["orphans"]:
                 raise HubError("INVALID_INDEX", "档案索引与原文不一致")
@@ -436,6 +446,9 @@ class Archive:
                 with self._write() as db:
                     if self.grants().get(platform) != grant:
                         raise HubError("FORBIDDEN", "枚举期间授权已改变")
+                    if not archive_index.is_current(db):
+                        self._rebuild_indexes(db)
+                        check()
                     identity = compact([grant, account_sig])
                     db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?)", (key, identity))
                     for row in normalized:
@@ -445,9 +458,6 @@ class Archive:
                     check()
                     self._missing(db, platform, surface, account_sig, seen, complete,
                                   confirm_missing=not skipped, check=check)
-                    # 首次同步也覆盖未变化的旧章节，之后搜索不再逐回合扫描旧库。
-                    if not archive_index.is_current(db):
-                        self._rebuild_indexes(db)
                     check()
             except HubError as exc:
                 if exc.code == "CANCELLED":
@@ -492,10 +502,10 @@ class Archive:
         with self._write() as db:
             if "chatgpt" not in self.grants():
                 raise HubError("FORBIDDEN", "ChatGPT 档案已停用")
-            for row in rows:
-                counts[self._put(db, "chatgpt", "export", "export", row)] += 1
             if not archive_index.is_current(db):
                 self._rebuild_indexes(db)
+            for row in rows:
+                counts[self._put(db, "chatgpt", "export", "export", row)] += 1
         return dict(counts)
 
     def _filter(self, scope, platform, include_deleted=False, include_unscoped=None):

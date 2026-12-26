@@ -34,11 +34,16 @@ class RetrievalTests(HubCase):
         self.load([("user", "ＳＱＬ 新手")])
         with self.archive._write() as db:
             db.execute("DELETE FROM archive_meta WHERE key='raw_index'")
-            db.execute("UPDATE archive_fts_tri SET body='ｓｑｌ 新手'")
+            # 模拟旧库可读原文与 FTS 倒排项不一致，逐行比对内容也无法发现。
+            body = db.execute("SELECT body FROM archive_fts_tri").fetchone()[0]
+            db.execute("UPDATE archive_fts_tri SET body='stale index'")
+            db.execute("UPDATE archive_fts_tri_content SET c0=?", (body,))
+            self.assertIn("malformed inverted index", db.execute("PRAGMA integrity_check").fetchone()[0])
         self.load([("user", "ＳＱＬ 新手")])
         self.assertEqual(self.archive.verify_indexes()["different"], 0)
         with self.archive._read() as db:
             self.assertTrue(db.execute("SELECT 1 FROM archive_meta WHERE key='raw_index'").fetchone())
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         self.assertEqual(self.search("SQL")[0]["match_source"], "raw")
 
     def test_legacy_mixed_index_rebuild_is_idempotent(self):
@@ -94,15 +99,16 @@ class RetrievalTests(HubCase):
         import sqlite3
         self.load([("user", "ＳＱＬ")])
         with self.archive._write() as db:
+            db.execute("DELETE FROM archive_meta WHERE key='raw_index'")
+            db.execute("UPDATE archive_fts_tri SET body='旧索引'")
             db.execute("DELETE FROM archive_fts_terms")
-            db.execute("DELETE FROM archive_fts_tri")
             db.execute("""CREATE TRIGGER stop_publish BEFORE INSERT ON archive_meta
                 WHEN new.key='raw_index' BEGIN SELECT RAISE(ABORT,'fault'); END""")
         with self.assertRaisesRegex(sqlite3.IntegrityError, "fault"):
             self.archive.rebuild_indexes()
         with self.archive._read() as db:
-            for table in ("archive_fts_tri", "archive_fts_terms"):
-                self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT body FROM archive_fts_tri").fetchone()[0], "旧索引")
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_fts_terms").fetchone()[0], 0)
 
     def test_rebuild_missing_rows_and_suppression(self):
         cid = self.load([("user", "失效内容")])
