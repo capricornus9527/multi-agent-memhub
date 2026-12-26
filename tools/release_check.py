@@ -45,7 +45,7 @@ FILES = frozenset({
     "docs/DESIGN.md", "docs/USAGE.md", "docs/STEWARD_PLAYBOOK.md", "docs/V1-GUIDE.md", "docs/V1-NOTES.md",
     "memhub/archive_schema.sql", "tools/mb_agent_bridge.py",
     *_py("memhub", """__init__ about_me archive archive_backup archive_collectors archive_index briefing dreaming title_patrol
-        budget catalog cli cloud cloud_devices cloud_history config context_pack
+        budget catalog cli cloud cloud_devices cloud_history config consolidation context_pack
         coordination db evidence external_agent history history_sources importer inbox installation launcher lineage local_state
         markdown mcp_server migration migration_db migration_files migration_snippets models platforms
         model_catalog patrols platform_sync rules_writer

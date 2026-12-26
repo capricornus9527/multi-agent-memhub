@@ -138,10 +138,10 @@ def render_l0_pointer(hub):
             '独立审视须传 mode="independent"。')
 
 
-def suggestion(hub, scope, query, mode, receipt):
+def suggestion(hub, scope, query, mode, receipt, *, shared_routes=()):
     if mode != "independent" and query and Archive(hub).path.exists():
         from .dreaming import Dreaming
-        hint = Dreaming(hub).suggest(scope, query)
+        hint = Dreaming(hub, shared_routes=shared_routes).suggest(scope, query)
         if hint and hint["id"] not in receipt.get("seen", ()):
             return hint
 
@@ -260,7 +260,7 @@ def _brief_window(result, item, budget):
 
 
 def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="standard",
-                session_id=None, query="", actor_instance=None, _agent=None):
+                session_id=None, query="", actor_instance=None, _agent=None, shared_routes=()):
     query = validated_query(query)
     if tier not in BUDGETS:
         invalid("简报档位或查询无效")
@@ -282,10 +282,12 @@ def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="st
         if mode != "independent" and Archive(hub).path.exists():
             from .dreaming import Dreaming
             for fact in Dreaming(hub).current(scope):
+                if fact["kind"] not in ("fact", "decision"):
+                    continue
                 groups["近期"].append((fact["slot"] or fact["kind"], dict(
                     section="近期", cid=fact["cid"], vuid=fact["vuid"], kind=fact["kind"],
                     body=fact["text"], event_time=fact["event_time"])))
-            hint = suggestion(hub, scope, query, mode, {})
+            hint = suggestion(hub, scope, query, mode, {}, shared_routes=shared_routes)
             if hint and len(compact(hint)) <= budget // 3:
                 result["dormant"] = hint
         revalidate(receipt, current)

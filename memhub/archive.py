@@ -76,7 +76,13 @@ class TombstoneFilter:
             return True
         if not self.sources:
             return False
-        refs = json.loads(evidence_json)
+        try:
+            refs = json.loads(evidence_json)
+        except (ValueError, TypeError, RecursionError):
+            return True
+        if not isinstance(refs, list) or any(not isinstance(item, dict)
+                or not isinstance(item.get("ref"), str) for item in refs):
+            return True
         return bool(refs) and all(self._blocks_ref(item["ref"]) for item in refs)
 
     def blocks_memory_belief(self, mid, slot, vuid, title, body):
