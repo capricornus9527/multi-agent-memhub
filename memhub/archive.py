@@ -417,9 +417,10 @@ class Archive:
 
                     with open_collector(self.hub, platform, surface, path=path, binary=binary,
                                         on_skip=mark_skipped, check=check, cancel_event=cancel_event) as source:
-                        account_sig, stream, complete = source
+                        account_sig = source.signature
                         verify_identity(account_sig)
-                        rows = list(stream)
+                        rows = list(source.stream)
+                    complete = source.complete
                 else:
                     verify_identity(account_sig)
                 mapping = self.hub.local_state.project_snapshot()["path_to_scope"]
@@ -456,15 +457,13 @@ class Archive:
                         counts[self._put(db, platform, surface, account_sig, row)] += 1
                     # 损坏的缓存仍可能对应已入库的会话，跳过后不能将其判定为删除。
                     check()
-                    self._missing(db, platform, surface, account_sig, seen, complete,
-                                  confirm_missing=not skipped, check=check)
+                    self._missing(db, platform, surface, account_sig, seen, success=True,
+                                  confirm_missing=complete and not skipped, check=check)
                     check()
             except HubError as exc:
                 if exc.code == "CANCELLED":
                     return dict(status="cancelled")
                 raise
-            if not complete:
-                return dict(status="source_unavailable", code="UNAVAILABLE", reason="来源未完成枚举，已保留旧档案", **counts)
             if skipped:
                 return dict(status="partial_failure", code="INVALID_RESPONSE", reason="部分来源记录无法读取，已保留旧档案", **counts)
             return dict(status="ok", **counts)

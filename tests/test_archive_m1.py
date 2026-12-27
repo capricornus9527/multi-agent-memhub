@@ -1,7 +1,9 @@
 """M1 仅使用隔离项目、模拟宿主和合成对话。"""
 import json
 import sqlite3
+from contextlib import closing, nullcontext
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -179,6 +181,7 @@ class ArchiveTests(HubCase):
 
         def reply(method, params):
             if method == "thread/list":
+                self.assertIs(params["currentAccountOnly"], False)
                 self.assertNotIn("cwd", params)
                 if params["archived"]:
                     return dict(data=[])
@@ -198,6 +201,109 @@ class ArchiveTests(HubCase):
         self.archive.sync("codex", rows=records, account_sig="a")
         item, = self.archive.recent_chats()["items"]
         self.assertEqual([m["text"] for m in item["tail"]], ["提问", "回答"])
+
+    def test_codex_offline_profile_identity(self):
+        profile = self.root / ".codex"
+        profile.mkdir()
+        self.archive.authorize("codex", True)
+
+        def reply(method, params):
+            self.assertEqual(method, "thread/list")
+            return {"data": []}
+
+        client = SimpleNamespace(profile=profile, connection="old", identity=lambda: client.connection,
+                                 _call=reply)
+        with patch("memhub.history_sources.executable", return_value=profile / "codex.exe"), \
+                patch("memhub.history_sources.open_source", return_value=nullcontext(client)):
+            for client.connection in ("old", "updated"):
+                (profile / "config.toml").write_text(client.connection, "utf-8")
+                self.assertEqual(self.archive.sync("codex", path=profile)["status"], "ok")
+
+            def replace_profile(method, params):
+                if not params["archived"]:
+                    profile.rename(self.root / "previous")
+                    profile.mkdir()
+                return {"data": []}
+
+            client._call = replace_profile
+            self.assertEqual(self.archive.sync("codex", path=profile)["status"], "source_unavailable")
+            self.assertEqual(self.archive.sync("codex", path=profile)["code"], "FORBIDDEN")
+
+    def test_archive_token_rotation(self):
+        for platform, relative in (("workbuddy", "projects"), ("dsh", "storages/session_projcache/sessions"),
+                                   ("antigravity", ".gemini/antigravity/conversation_summaries.db")):
+            with self.subTest(platform=platform):
+                root = self.root / platform
+                path = root / relative
+                if platform == "antigravity":
+                    path.parent.mkdir(parents=True)
+                    with closing(sqlite3.connect(path)) as db:
+                        db.executescript("CREATE TABLE conversation_summaries(conversation_id);"
+                                         "CREATE TABLE conversations_fts(chunk_index);")
+                    markers = [path.parent / "auth.json", path.parent.parent / "google_accounts.json"]
+                else:
+                    path.mkdir(parents=True)
+                    markers = [root / "auth.json"]
+                self.archive.authorize(platform, True)
+                for value in ("{}", '{"renewed": true}'):
+                    for marker in markers:
+                        marker.write_text(value, "utf-8")
+                    self.assertEqual(self.archive.sync(platform, path=path)["status"], "ok")
+
+    def test_antigravity_wal_snapshot(self):
+        from memhub.archive_collectors import collect_antigravity
+        self.archive.authorize("antigravity", True)
+        for surface in ("desktop", "cli"):
+            path = self.root / (surface + ".db")
+            def sync():
+                return self.archive.sync("antigravity", surface, path=path)
+
+            with self.subTest(surface=surface), closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    PRAGMA wal_autocheckpoint=0;
+                    CREATE TABLE conversation_summaries(conversation_id, archived);
+                    CREATE TABLE conversations_fts(chunk_index);
+                    INSERT INTO conversation_summaries VALUES ('live',0),('old',1),('missing',0);
+                    PRAGMA wal_checkpoint(TRUNCATE);
+                """)
+                self.assertEqual(sync()["inserted"], 3)
+                db.executescript("DELETE FROM conversation_summaries WHERE conversation_id='missing';"
+                                 "PRAGMA wal_checkpoint(TRUNCATE);")
+                self.assertEqual(sync()["status"], "ok")
+
+                def write():
+                    db.execute("INSERT INTO conversation_summaries VALUES ('pending',0)")
+
+                def during_read(*args, **kwargs):
+                    yield from collect_antigravity(*args, **kwargs)
+                    if surface == "cli":
+                        write()
+
+                if surface == "desktop":
+                    write()
+                with patch("memhub.archive_collectors.collect_antigravity", during_read):
+                    self.assertEqual(sync()["status"], "ok")
+                with self.archive._read() as archive:
+                    rows = archive.execute("SELECT external_id,status,miss_count FROM conversations WHERE surface=?",
+                                           (surface,))
+                    self.assertEqual({tuple(row) for row in rows},
+                                     {("live", "active", 0), ("old", "archived", 0), ("missing", "active", 1)})
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                self.assertEqual(sync()["inserted"], 1)
+                with self.archive._read() as archive:
+                    self.assertEqual(archive.execute("SELECT status FROM conversations WHERE surface=? "
+                                                     "AND external_id='missing'", (surface,)).fetchone()[0],
+                                     "hidden_deleted")
+                # 真正的读取失败仍须告警。随后即使 WAL 非空，原样读回也应恢复状态。
+                db.execute("INSERT INTO conversation_summaries VALUES ('later',0)")
+                with patch("memhub.archive_collectors.collect_antigravity", side_effect=sqlite3.DatabaseError()):
+                    self.assertEqual(sync()["status"], "source_unavailable")
+                self.assertEqual(sync()["status"], "ok")
+                with self.archive._read() as archive:
+                    rows = archive.execute("SELECT external_id,status FROM conversations WHERE surface=?", (surface,))
+                    self.assertEqual(dict(rows), {"live": "active", "old": "archived", "pending": "active",
+                                                  "missing": "hidden_deleted"})
 
     def test_antigravity_both_surfaces(self):
         a = self.archive

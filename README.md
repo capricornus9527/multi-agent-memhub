@@ -1,13 +1,13 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.4.1 发布说明](docs/V1-NOTES.md)
+[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.4.2 发布说明](docs/V1-NOTES.md)
 
-## V1.4.1 更新亮点
+## V1.4.2 更新亮点
 
-- **深度回顾热修复与记忆管家体验优化（Schema v5 冻结）**：兼容 v1.3.x 已覆盖历史进度（避免升级后全量重跑烧额度，新回合照常增量处理），修复模型返回 `"review": null` 导致回顾报错，放宽跨平台 L2/L3 自动记忆已开启判定，并将「高级设置」上移到顶部卡片下方配快捷展开按钮。
-- **V1.4.0 下一代确定性记忆内核与新用户管理台**：标识符检索 `16/16`、负例误命中 `0/8`、禁用内容污染 `0/80`；对话档案统一索引与证据分离；渐进式 MCP 工具面（`slim/daily/full`）；Dreaming V2 差量巩固与独立 L3 原证据复核；物理隔离本机技能试验区及全站去黑话打磨。
+- **四平台档案采集更稳定**。Codex、Antigravity、WorkBuddy 和 DSH 按授权文件或目录识别来源，避免程序升级、凭据续期引发身份误报。Codex 采集授权目录下所有账号的本地对话。
+- **Antigravity 运行时仍可深度回顾**。WAL 非空时，已读对话保持可用，未读到的对话不累计缺失次数。
 
-**主库继续冻结在 Schema v5，支持 v1.1.0–v1.4.0 应用内一键原地升级与无损回退**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
+**主库继续冻结在 Schema v5，档案库保持 Schema v1**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。旧版签名与新签名不同的档案不会自动合并。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
 
 ## 安装与使用
 
