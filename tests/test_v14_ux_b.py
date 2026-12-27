@@ -175,7 +175,9 @@ class NewUserTests(WebCase):
         self.assertRegex(html, r"<details><summary>技术详情</summary>[^\n]+data/catalog.sqlite3</code></p></details>")
         for key in ("stewardAdvanced", "skillTrials", "matrixPanel", "migrationPanel", "stab-cloud"):
             self.assertRegex(html, rf'<details id="{key}"[^>]*?(?<! open)>')
-        advanced = html.split('id="stewardAdvanced"')[1].split("</fieldset>")[0]
+        start, advanced = html.split('id="stewardStart"')[1].split('id="stewardAdvanced"')
+        self.assertIn('id="stewardAdvancedToggle"', start.split("</article>")[0])
+        advanced, _ = advanced.split('id="stewardPending"')
         for key in ("stewardSettings", "modelCards", "builtinCards", "skillTrials"):
             self.assertIn(f'id="{key}"', advanced)
         cloud = html.split('id="encryptedBackupCard"')[1].split("</article>")[0]
@@ -240,6 +242,68 @@ class NewUserTests(WebCase):
         self.assertIn("开发者调试与完整脚本", result["debug"])
         self.assertIn("个人 Plus", result["guide"])
         self.assertNotRegex(result["guide"], r"PowerShell|YAML|expected_vuid|api_key")
+
+    def test_cross_platform_steward_status(self):
+        result = cockpit_script("""
+            const result = {requests:[]};
+            api = async path => { result.requests.push(path); return {available:false}; };
+            const L2 = {enabled:true, platform:'antigravity', runtime_state:'ok'};
+            const L3 = {enabled:true, platform:'workbuddy', runtime_state:'quota_error', reason:'额度查询失败'};
+            const timeline = {enabled:true, runtime_state:'ok'};
+            const dreaming = {enabled:false, runtime_state:'error', reason:'过期异常', progress:{paused:true}};
+            const data = {host:'codex', policy:{enabled:true}, models:{L2,L3}, builtin:{timeline,dreaming}};
+            async function read() {
+              await showStewardStart(data, true);
+              return nodeText($('stewardQuick'));
+            }
+            (async () => {
+              result.timeline = await read();
+              L3.enabled = timeline.enabled = false;
+              dreaming.enabled = true;
+              dreaming.reason = '回顾失败';
+              result.dream = await read();
+              timeline.enabled = true;
+              timeline.runtime_state = 'cooldown';
+              L2.runtime_state = 'paused_quota';
+              result.both = await read();
+              result.activeRequests = result.requests.length;
+              timeline.enabled = dreaming.enabled = false;
+              result.off = await read();
+            })();
+        """)
+        self.assertEqual(result["activeRequests"], 0)
+        for label in ("自动记忆已开启", "Codex", "Antigravity", "WorkBuddy", "额度查询失败", "时间线"):
+            self.assertIn(label, result["timeline"])
+        for label in ("一键开启", "过期异常", "深度回顾"):
+            self.assertNotIn(label, result["timeline"])
+        self.assertIn("回顾失败", result["dream"])
+        self.assertNotIn("额度查询失败", result["dream"])
+        self.assertIn("等待冷却", result["both"])
+        self.assertIn("额度不足", result["both"])
+        self.assertIn("一键开启", result["off"])
+        self.assertEqual(result["requests"], ["/api/steward?action=recommend"])
+
+    def test_advanced_shortcut_loads_models_once(self):
+        result = cockpit_script("const data = " + json.dumps(self.api("/api/steward")) + """;
+            const result = {loads:0, scrolls:0};
+            const panel = $('stewardAdvanced'), button = $('stewardAdvancedToggle');
+            panel.scrollIntoView = () => result.scrolls++;
+            renderModels = () => result.loads++;
+            renderStewardGroups(data);
+            result.before = result.loads;
+            button.onclick();
+            result.open = [panel.open, button.textContent, result.loads];
+            button.onclick();
+            result.closed = [panel.open, button.textContent];
+            panel.open = true;
+            panel.ontoggle();
+            result.manual = button.textContent;
+        """)
+        self.assertEqual(result["before"], 0)
+        self.assertEqual(result["open"], [True, "收起高级设置", 1])
+        self.assertEqual(result["closed"], [False, "打开高级设置"])
+        self.assertEqual(result["manual"], "收起高级设置")
+        self.assertEqual((result["loads"], result["scrolls"]), (1, 1))
 
     def test_start_button_and_manual_about_actions(self):
         result = cockpit_script("""

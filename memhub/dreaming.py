@@ -115,7 +115,7 @@ def _extract(response, turns, *, strict=False):
                            for key in ("action", "condition", "slot", "target_scope"))):
                 invalid("回顾条目字段无效")
             text = obj["text"].strip()
-            if not text or ("review" in obj and type(obj["review"]) is not bool):
+            if not text or (obj.get("review") is not None and type(obj["review"]) is not bool):
                 invalid("回顾条目内容或复核标记无效")
             turn = bind(obj, turns, kind, strict=strict)
             if not turn:
@@ -257,7 +257,9 @@ class Dreaming:
         access = self._access()
         rows = [dict(r, binding=b) for r in rows if (b := self._binding(r, access))]
         waiting = [r for r in rows if r["revision"] == "review:" + self._revision(r)]
-        uncovered = [r for r in rows if r["revision"] != self._revision(r)
+        # V1 的原文指纹只证明已处理，不升级为可供 _merged 发布的 V2 证据。
+        uncovered = [r for r in rows if r["revision"] != r["content_hash"]
+                     and r["revision"] != self._revision(r)
                      and (strong["enabled"] or r["revision"] != "review:" + self._revision(r))]
         cache = self.path.with_name("review_pending.json")
         pending_review = read_state(cache)

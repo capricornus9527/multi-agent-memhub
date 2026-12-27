@@ -7,7 +7,7 @@ from unittest.mock import patch
 from memhub import steward
 from memhub.archive import _hash
 from memhub.consolidation import critical_signature, novelty, select_slots
-from memhub.dreaming import Dreaming, _clean
+from memhub.dreaming import Dreaming, _clean, _extract
 from memhub.models import compact, evidence_json, HubError
 from tests.common import HubCase
 from tests.test_archive_m1 import chat
@@ -173,6 +173,48 @@ class ConsolidationTests(HubCase):
         self.assertIn("撤回授权", self.calls[-1][1])
         self.assertEqual(self.calls[-1][0], "fast")
         self.assertFalse(self.dream.current(None))
+
+    def test_legacy_coverage_skips_model_without_publishing_old_events(self):
+        row = self.sync(("user", "Use A"))
+        self.answers.append(extract(decision=[dict(seq=1, text="Use A")]))
+        self.dream.backfill()
+        self.assertTrue(self.dream.current(None))
+        with self.archive._write() as db:
+            db.execute("UPDATE dream_progress SET revision=:content_hash WHERE cid=:cid", row)
+            db.execute("DELETE FROM dream_extract WHERE cid=:cid", row)
+        self.calls.clear()
+        self.answers.append(extract())
+        state = self.dream.backfill()
+        self.assertEqual(self.calls, [])
+        self.answers.clear()
+        self.assertEqual((state["covered"], state["pending"]), (1, 0))
+        self.assertFalse(self.dream.current(None))
+        self.sync(("user", "Use A"), ("user", "允许共享"))
+        self.dream.pause()
+        self.assertEqual(self.dream.backfill()["pending"], 1)
+        self.dream.resume()
+        self.answers.extend([extract(decision=[dict(seq=2, text="允许共享", review=None)]),
+                             review(2, "允许共享")])
+        self.assertEqual(self.dream.backfill()["covered"], 1)
+        self.assertEqual([level for level, _ in self.calls], ["fast", "deep"])
+        self.assertEqual([i["text"] for i in self.dream.current(None)], ["允许共享"])
+
+    def test_null_review_is_optional(self):
+        self.configure(strong=False)
+        self.sync(("user", "Use A"))
+        self.answers.extend([extract(decision=[dict(seq=1, text="Use A", review=None)])] * 2)
+        self.assertEqual(self.dream.backfill()["covered"], 1)
+        self.assertEqual(self.dream.current(None)[0]["text"], "Use A")
+        (effort, prompt), = self.calls
+        self.assertEqual(effort, "fast")
+        for phrase in ("非空完整原话", "true/false", "勿填 null"):
+            self.assertIn(phrase, prompt)
+
+    def test_invalid_review_and_blank_text_fail_closed(self):
+        for text, flag in [("Use A", "false"), ("Use A", 0), ("Use A", 1), ("  ", None)]:
+            with self.subTest(text=text, flag=flag), self.assertRaisesRegex(HubError, "复核标记无效"):
+                _extract(extract(decision=[dict(seq=1, text=text, review=flag)]),
+                         [dict(event_time="2026-01-01")], strict=True)
 
     def test_missing_fields_and_unknown_format_fail_closed(self):
         self.configure(strong=False)

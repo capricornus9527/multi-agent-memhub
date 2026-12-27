@@ -5375,19 +5375,29 @@ let stewardRecommendation = 0;
 async function showStewardStart(data, configured) {
   const box = $('stewardQuick'), ticket = ++stewardRecommendation;
   const route = data.models && data.models.L2;
-  const active = configured && data.policy.enabled && route && route.enabled && route.platform === data.host
-    && data.builtin.timeline.enabled && data.builtin.dreaming.enabled;
+  const active = configured && data.policy.enabled && route && route.enabled
+    && (data.builtin.timeline.enabled || data.builtin.dreaming.enabled);
   const current = active ? '自动记忆已开启' : configured ?
     (data.policy.enabled ? '管家已开启 · 使用自定义设置' : '自动巡检已暂停') : '自动记忆尚未开启';
   const status = el('strong', '', current + (configured ? ' · ' + (v3Hosts[data.host] || data.host) : ''));
   box.replaceChildren(status);
   if (active) {
-    const issue = [route, data.builtin.timeline, data.builtin.dreaming].find(x => x.runtime_state && x.runtime_state !== 'ok');
-    const progress = data.builtin.dreaming.progress || {};
-    const message = issue ? stewardDiagnostic(issue.reason) || '请在高级设置中核对运行状态' :
-      progress.paused ? '深度回顾已暂停，可在高级设置中继续。' :
-      '按计划整理时间线和回顾已授权的对话。上次巡检 ' + (data.last_run ? fmtDate(data.last_run, true) : '尚未运行');
-    box.append(el('p', 'hint', message));
+    const models = [['日常模型', route], ['复核模型', data.models.L3]].filter(([, item]) => item && item.enabled);
+    const tasks = [['对话时间线', data.builtin.timeline], ['深度回顾', data.builtin.dreaming]]
+      .filter(([, item]) => item.enabled);
+    if (route.platform !== data.host || models.length > 1) {
+      box.append(el('p', 'hint', models.map(([label, item]) =>
+        label + ' ' + (v3Hosts[item.platform] || item.platform)).join(' · ')));
+    }
+    box.append(el('p', 'hint', tasks.map(([label]) => label).join('、') +
+      ' · 上次巡检 ' + (data.last_run ? fmtDate(data.last_run, true) : '尚未运行')));
+    for (const [label, item] of models.concat(tasks)) {
+      if (item.runtime_state && item.runtime_state !== 'ok') {
+        box.append(stewardStatus(item, label));
+      } else if (item.progress && item.progress.paused) {
+        box.append(el('p', 'hint', label + '已暂停，可在高级设置中继续。'));
+      }
+    }
     if (data.standard) box.append(btn('停用自动记忆', () => stewardAction('disable', {host:data.host})));
     return;
   }
@@ -6093,13 +6103,13 @@ function stewardDiagnostic(text) {
     .replace(/\bHEAD\b/g, 'Git 版本') : '';
 }
 
-function stewardStatus(item) {
+function stewardStatus(item, label = '') {
   const states = {ok:item.last_success ? '正常' : '尚无运行记录', error:'上次出错',
     disabled:'已关闭', cooldown:'等待冷却', quota_error:'额度检测异常',
     paused_quota:'额度不足，已暂停', paused:'已暂停'};
   const runtime = item.enabled === false ? 'disabled' :
     item.runtime_state === 'disabled' ? 'error' : item.runtime_state;
-  return el('p', 'hint', [states[runtime] || '尚未运行',
+  return el('p', 'hint', [label, states[runtime] || '尚未运行',
     item.last_success ? '上次成功 ' + fmtDate(item.last_success, true) : '',
     item.backlog ? '待处理 ' + item.backlog + ' 项' : '',
     item.reason === '开关已关闭' ? '' : stewardDiagnostic(item.reason)].filter(Boolean).join(' · '));
@@ -6304,11 +6314,20 @@ function renderStewardGroups(data) {
     builtin.append(card);
   }
   const advanced = $('stewardAdvanced');
+  const toggle = $('stewardAdvancedToggle');
+  let loaded = false;
   function loadModels() {
-    if (!advanced.open) return;
-    advanced.ontoggle = null;
+    toggle.textContent = advanced.open ? '收起高级设置' : '打开高级设置';
+    toggle.setAttribute('aria-expanded', String(!!advanced.open));
+    if (!advanced.open || loaded) return;
+    loaded = true;
     renderModels(data.models, $('modelCards'));
   }
+  toggle.onclick = () => {
+    advanced.open = !advanced.open;
+    loadModels();
+    if (advanced.open) advanced.scrollIntoView({block:'start'});
+  };
   advanced.ontoggle = loadModels;
   loadModels();
   tasks.replaceChildren();

@@ -223,24 +223,12 @@
         <p id="stewardError" class="steward-error" role="alert" hidden></p>
         <fieldset id="stewardControls" class="stack">
           <article class="plate stack onboarding-card" id="stewardStart">
-            <h2>自动记忆</h2>
-            <div class="stack-sm" id="stewardQuick" aria-live="polite"></div>
-          </article>
-          <article class="plate stack">
             <div class="row between wrap gap-xs">
-              <h2 id="stewardPending">待确认</h2>
-              <button id="stewardConflicts" class="btn ghost sm" type="button" hidden></button>
-              <label>来源 <select id="stewardProposalSource" class="select-sm">
-                <option value="all">全部</option><option value="local">本地管家</option><option value="external">外部助手</option>
-              </select></label>
+              <h2>自动记忆</h2>
+              <button id="stewardAdvancedToggle" class="btn ghost sm" type="button"
+                      aria-controls="stewardAdvanced" aria-expanded="false">打开高级设置</button>
             </div>
-            <div id="ruleProposals" class="stack-sm"></div>
-            <div id="stewardCards" class="stack"></div>
-            <div id="externalProposals" class="stack"></div>
-            <p id="stewardNoProposals" class="hint" hidden>暂无待确认提案</p>
-            <h2>近期整理</h2>
-            <div id="ruleJournal" class="stack-sm"></div>
-            <div id="stewardRecent" class="stack"></div>
+            <div class="stack-sm" id="stewardQuick" aria-live="polite"></div>
           </article>
           <details id="stewardAdvanced" class="plate stack">
             <summary>高级设置 · 整理范围、模型、额度与试验区</summary>
@@ -264,6 +252,22 @@
               <div id="skillList" class="stack-sm" aria-live="polite"></div>
             </details>
           </details>
+          <article class="plate stack">
+            <div class="row between wrap gap-xs">
+              <h2 id="stewardPending">待确认</h2>
+              <button id="stewardConflicts" class="btn ghost sm" type="button" hidden></button>
+              <label>来源 <select id="stewardProposalSource" class="select-sm">
+                <option value="all">全部</option><option value="local">本地管家</option><option value="external">外部助手</option>
+              </select></label>
+            </div>
+            <div id="ruleProposals" class="stack-sm"></div>
+            <div id="stewardCards" class="stack"></div>
+            <div id="externalProposals" class="stack"></div>
+            <p id="stewardNoProposals" class="hint" hidden>暂无待确认提案</p>
+            <h2>近期整理</h2>
+            <div id="ruleJournal" class="stack-sm"></div>
+            <div id="stewardRecent" class="stack"></div>
+          </article>
         </fieldset>
       </section>
       <section id="page-external" class="page stack" hidden>
