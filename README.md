@@ -1,11 +1,11 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.4.2 发布说明](docs/V1-NOTES.md)
+[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.4.3 发布说明](docs/V1-NOTES.md)
 
-## V1.4.2 更新亮点
+## V1.4.3 更新亮点
 
-- **四平台档案采集更稳定**。Codex、Antigravity、WorkBuddy 和 DSH 按授权文件或目录识别来源，避免程序升级、凭据续期引发身份误报。Codex 采集授权目录下所有账号的本地对话。
-- **Antigravity 运行时仍可深度回顾**。WAL 非空时，已读对话保持可用，未读到的对话不累计缺失次数。
+- **含图大体积 Codex 会话稳定采集**。放宽历史 CLI 单帧响应上限至 `64 MiB` 并细化 Codex 分页批量，避免单条含多张生成图的线程中断整库同步。
+- **四平台档案采集更稳定（V1.4.2）**。Codex、Antigravity、WorkBuddy 和 DSH 按授权文件或目录识别来源，避免程序升级、凭据续期引发身份误报；Codex 采集授权目录下全部本地对话；Antigravity 运行时 WAL 非空仍可正常深度回顾。
 
 **主库继续冻结在 Schema v5，档案库保持 Schema v1**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。旧版签名与新签名不同的档案不会自动合并。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
 

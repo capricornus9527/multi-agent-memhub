@@ -105,7 +105,7 @@ def collect_codex(client, *, check=lambda: None):
                 _unavailable()
             seen.add(key)
             turns = []
-            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=32, check=check):
+            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
                 item = entry.get("item", entry)
                 if not isinstance(item, dict):
                     _unavailable()
