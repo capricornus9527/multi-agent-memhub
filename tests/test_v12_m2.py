@@ -90,32 +90,41 @@ class BriefTests(HubCase):
         self.assertEqual(second["items"], [])
 
     def test_explicit_reuse_route_and_shared_dismissal(self):
+        from tests.test_dreaming_m2 import reviewed
+
         hub = self.hub
         hub.create_project("甲", str(self.root))
+        for name in ("乙", "丙"):
+            path = self.root.parent / name
+            path.mkdir()
+            hub.create_project(name, str(path))
         hub.archive.authorize("codex", True)
-        hub.archive.sync("codex", rows=[chat(key, cwd=str(self.root)) for key in ("1", "2")],
+        turns = [dict(role="user", text="可复用离线检查", created_at=1700000000)]
+        hub.archive.sync("codex", rows=[chat(key, cwd=str(self.root), turns=turns) for key in ("1", "2")],
                          account_sig="test")
         def extract(payload):
-            return dict(keywords=["打包", "发布", "部署"], dormant_candidates=[
-                dict(text="可复用离线检查", tags=["打包"], slot=payload["cid"], target_scope=scope)
+            return reviewed(payload, dormant_candidates=[
+                dict(seq=1, text="可复用离线检查", tags=["打包"], slot=payload["cid"], target_scope=scope)
                 for scope in ("乙", "丙")])
         dream = Dreaming(hub, extract, shared_routes=[("甲", "乙")])
         dream.backfill(limit=2)
-        self.assertNotIn("dormant", hub.brief("丙", query="打包"))
-        hint = hub.brief("乙", query="打包")["dormant"]
+        self.assertNotIn("dormant", hub.brief("丙", query="打包", shared_routes=dream.shared_routes))
+        hint = hub.brief("乙", query="打包", shared_routes=dream.shared_routes)["dormant"]
         dream.dismiss(hint["id"])
-        self.assertNotIn("dormant", hub.brief("乙", query="打包"))
+        self.assertNotIn("dormant", hub.brief("乙", query="打包", shared_routes=dream.shared_routes))
 
     def test_dormant_resurface(self):
+        from tests.test_dreaming_m2 import reviewed
+
         hub = self.hub
         hub.create_project("项目", str(self.root))
         hub.archive.authorize("codex", True)
         old = chat("old", cwd=str(self.root), created_at="2026-06-21T00:00:00Z",
                    updated_at="2026-06-21T00:00:00Z", turns=[
-                       dict(role="user", text="显存不够，先搁置训练", created_at="2026-06-21T00:00:00Z")])
+                       dict(role="user", text="显存不足时先搁置训练，之后可再试训练", created_at="2026-06-21T00:00:00Z")])
         hub.archive.sync("codex", rows=[old], account_sig="test")
-        dream = Dreaming(hub, lambda payload: dict(keywords=["显存", "训练", "GPU"],
-            dormant_candidates=[dict(text="可再试训练", tags=["GPU"], condition="显存不足")]))
+        dream = Dreaming(hub, lambda payload: reviewed(payload, dormant_candidates=[
+            dict(seq=1, text="显存不足时先搁置训练，之后可再试训练", tags=["GPU"], condition="显存不足")]))
         dream.backfill()
         args = dict(workspace_path=str(self.root), query="现在有云 GPU", session_id="s")
         self.assertNotIn("dormant", hub.brief(**args, mode="independent"))

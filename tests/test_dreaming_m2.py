@@ -3,12 +3,21 @@
 from memhub.about_me import build_about_me
 from memhub.archive import _hash
 from memhub.briefing import build_brief
-from memhub.dreaming import Dreaming
+from memhub.consolidation import apply_review
+from memhub.dreaming import Dreaming, _extract
 from memhub import steward
 from memhub.coordination import read_state
 from memhub.models import HubError
 from tests.common import HubCase
 from tests.test_archive_m1 import chat
+
+
+def reviewed(payload, **items):
+    turn = payload["turns"][0]
+    raw = _extract(dict(keywords=["计算资源", "显存", "云算力"], **items), payload["turns"])
+    return apply_review(raw, dict(format_version=2, supported_claims=[
+        dict(seq=turn["seq"], text=turn["text"])], source_ranges=[turn["seq"]],
+        contradictions=[], unknowns=[]), payload["turns"])
 
 
 class DreamingTests(HubCase):
@@ -20,9 +29,9 @@ class DreamingTests(HubCase):
 
         def extract(payload):
             self.calls.append(payload)
-            return dict(keywords=["计算资源", "显存", "云算力"],
-                        decision=[dict(slot="gpu", text=payload["turns"][0]["text"])],
-                        dormant_candidates=[dict(text="可以重试轻量训练", tags=["云算力"], condition="曾缺显存")])
+            text = payload["turns"][0]["text"]
+            return reviewed(payload, decision=[dict(slot="gpu", text=text)],
+                            dormant_candidates=[dict(text="曾缺显存，可以重试轻量训练", tags=["云算力"], condition="曾缺显存")])
         self.dream = Dreaming(self.hub, extract)
 
     def sync(self, *rows):
@@ -37,7 +46,7 @@ class DreamingTests(HubCase):
             chat("normal", updated_at=1720000000))
         steward.configure_groups(self.hub, models={"L2": dict(enabled=True, max_chars=1600, daily_calls=1)})
         runner = SimpleNamespace(headless=True, health=lambda: dict(remaining=90, idle_minutes=60), adapter=Mock())
-        runner.adapter.run_turn.return_value = SimpleNamespace(raw_text='{"keywords":["部署","索引","发布"]}')
+        runner.adapter.run_turn.return_value = SimpleNamespace(raw_text='{"format_version":2,"keywords":["部署","索引","发布"]}')
         dream = Dreaming(self.hub, steward.dream_executor(self.hub))
 
         with patch("memhub.steward._executor", return_value=runner):
@@ -111,13 +120,20 @@ class DreamingTests(HubCase):
         self.assertEqual((state["pending"], state["failed"]), (0, 1))
 
     def test_incremental_keywords_and_dismiss(self):
-        old = chat("1")
+        old = chat("1", turns=[dict(role="user", text="曾缺显存，可以重试轻量训练", created_at=1700000000)])
         self.sync(old, chat("bot", origin_kind="machine"))
         self.dream.pause()
         self.assertEqual(self.dream.backfill()["pending"], 1)
         self.dream.resume()
         self.assertEqual(self.dream.backfill()["covered"], 1)
-        self.assertTrue(self.archive.conversation_search("云算力")["items"])
+        hit, = self.archive.conversation_search("云算力")["items"]
+        self.assertEqual((hit["match_source"], hit["match_field"]), ("generated", "keywords"))
+        with self.archive._write() as db:
+            db.execute("DELETE FROM archive_fts_tri WHERE rowid=?", (hit["chid"],))
+        calls = len(self.calls)
+        self.assertEqual(self.archive.rebuild_indexes()["different"], 1)
+        self.assertEqual(self.dream.backfill()["pending"], 0)
+        self.assertEqual(len(self.calls) - calls, 0)
         hint = self.dream.suggest(None, "已可用云算力")
         self.assertEqual(hint["condition"], "曾缺显存")
         self.dream.dismiss(hint["id"])
@@ -197,7 +213,7 @@ class DreamingTests(HubCase):
         self.assertTrue(self.archive.is_suppressed("training.time", "retracted_belief", _hash(old)))
         self.assertCountEqual([p["known_slots"] for p in self.calls], [
             [dict(slot="training.time", title="训练时段")],
-            [dict(slot="training.epochs", title="训练轮数"), dict(slot="training.time", title="训练时段")],
+            [dict(slot="training.time", title="训练时段"), dict(slot="training.epochs", title="训练轮数")],
         ])
 
     def test_rebound_account_does_not_extract_previous_history(self):
@@ -249,8 +265,7 @@ class DreamingTests(HubCase):
         bodies = {"deferred": "暂缓继续扩展", "rejected": "撤回使用旧数据"}
         self.sync(*(chat(state, turns=[dict(role="user", text=body, created_at=1700000000)])
                     for state, body in bodies.items()))
-        dream = Dreaming(self.hub, lambda payload: dict(
-            keywords=["进度", "计划", "数据"], decision=[payload["turns"][0]["text"]]))
+        dream = Dreaming(self.hub, lambda payload: reviewed(payload, decision=[payload["turns"][0]["text"]]))
         dream.backfill(limit=2)
         self.assertEqual({clue["text"] for clue in dream.current(None)}, set(bodies.values()))
         for state, body in bodies.items():
@@ -278,10 +293,11 @@ class DreamingTests(HubCase):
         self.assertEqual(self.dream.backfill(idle=lambda: False)["pending"], 1)
         self.assertFalse(self.calls)
         self.dream.backfill()
-        self.assertEqual([r["text"] for r in self.calls[0]["turns"]], ["保留决定"])
+        self.assertEqual([(r["role"], r["text"]) for r in self.calls[0]["turns"]],
+                         [("user", "保留决定"), ("assistant", "保留决定")])
         self.sync(chat("new", updated_at=1720000000,
                        turns=[dict(role="user", text="不再执行", created_at=1720000000)]))
-        Dreaming(self.hub, lambda _: dict(keywords=["训练", "GPU", "显存"],
+        Dreaming(self.hub, lambda payload: reviewed(payload,
             decision=[dict(slot="gpu", text="不再执行", action="fade")])).backfill()
         self.assertFalse(self.dream.current(None))
     def test_resume_after_executor_interruption(self):

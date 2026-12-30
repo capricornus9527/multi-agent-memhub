@@ -10,10 +10,10 @@ import zipfile
 
 if __package__:
     from . import build_desktop as builder
-    from .release_check import CHANNEL, FILES, ROOT, VERSION, _manifest
+    from .release_check import CHANNEL, FILES, PET_FILES, ROOT, VERSION, _manifest, check_links
 else:
     import build_desktop as builder
-    from release_check import CHANNEL, FILES, ROOT, VERSION, _manifest
+    from release_check import CHANNEL, FILES, PET_FILES, ROOT, VERSION, _manifest, check_links
 
 
 def digest(data):
@@ -77,8 +77,13 @@ def inspect(details=False, folder=None):
             cache, compiled = builder.bytecode(name, data)
             expected[prefix + cache] = ("bytecode", digest(compiled))
 
-    for name in FILES:
-        add(name, (ROOT / name).read_bytes(), "core")
+    files = FILES if legacy else FILES - PET_FILES
+    links, cross_links = set(), set()
+    for name in files:
+        source = (ROOT / name).read_bytes()
+        if name.endswith(".md"):
+            check_links(name, source.decode("utf-8-sig"), files, links, cross_links)
+        add(name, source, "core")
     with zipfile.ZipFile(sdk) as source:
         for name, member in builder.BINARIES.items():
             add(name, source.read(member), "WebView2")
@@ -96,9 +101,10 @@ def inspect(details=False, folder=None):
         if not legacy:
             inner = {name.removeprefix(prefix): value for name, value in hashes.items()
                      if name.startswith(prefix) and name != prefix + "MANIFEST.json"}
-            expected[prefix + "MANIFEST.json"] = ("metadata", digest(_manifest(dict(version=VERSION, files=inner))))
+            expected[prefix + "MANIFEST.json"] = ("metadata", digest(_manifest(
+                dict(version=VERSION, files=inner), component="core")))
             expected["active.json"] = ("metadata", digest(json.dumps(dict(active=VERSION, previous=None)).encode()))
-            if raw != _manifest(dict(version=VERSION, files=hashes)):
+            if raw != _manifest(dict(version=VERSION, files=hashes), component="core"):
                 raise ValueError("桌面包清单、渠道或数据兼容范围异常")
         if set(names) != set(hashes) | {"MANIFEST.json"} or "MANIFEST.json" in hashes:
             raise ValueError("实物与内嵌清单不符")
@@ -138,6 +144,17 @@ def inspect(details=False, folder=None):
         expected_record = dict(builder.provenance(), outputs={"MANIFEST.json": digest(raw),
                                **{name: hashes.get(name) for name in executables},
                                installer.name: digest(setup), portable.name: digest(payload)})
+        report.update(broken_link_files=sorted(links), cross_component_link_files=sorted(cross_links))
+        if links or cross_links:
+            raise ValueError("核心文档链接失效或指向桌宠组件")
+        sums = {name: expected_record["outputs"][name] for name in
+                (installer.name, portable.name, external.name)}
+        sums[proof.name] = digest(proof.read_bytes())
+        if {p.name for p in folder.iterdir()} != {*sums, "SHA256SUMS.txt"}:
+            raise ValueError("核心发行目录必须恰有五项产物")
+        if builder.read_file(folder, "SHA256SUMS.txt") != "".join(
+                f"{value}  {name}\n" for name, value in sums.items()).encode("ascii"):
+            raise ValueError("外部校验和与构建产物不符")
         if (json.dumps(record, sort_keys=True) != json.dumps(expected_record, sort_keys=True)
                 or report["changed"] or report["review"]
                 or report["version"] != VERSION or report["channel"] != CHANNEL):

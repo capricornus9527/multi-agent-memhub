@@ -1,5 +1,7 @@
 """平台授权后的只读枚举。调用方只在完整消费且正常退出后确认缺失。"""
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -96,14 +98,14 @@ def collect_codex(client, *, check=lambda: None):
     kinds = ["cli", "vscode", "appServer", "exec", "subAgent", "subAgentReview",
              "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"]
     for archived in (False, True):
-        for row in _pages(client, "thread/list", modelProviders=[], currentAccountOnly=True,
+        for row in _pages(client, "thread/list", modelProviders=[], currentAccountOnly=False,
                           sourceKinds=kinds, archived=archived, limit=64, check=check):
             key = _id(row.get("id"))
             if key in seen:
                 _unavailable()
             seen.add(key)
             turns = []
-            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=32, check=check):
+            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
                 item = entry.get("item", entry)
                 if not isinstance(item, dict):
                     _unavailable()
@@ -343,28 +345,15 @@ def _default_path(runtime, platform, surface):
     invalid("未知档案来源")
 
 
-def _identity(path, markers=()):
-    # 目录变化时间随正常会话写入而变，只比较目录身份。授权标记仅 stat。
+def _identity(path):
+    # 授权绑定本机档案文件或目录，正常写入、程序升级和凭据续期不改变身份。
     info = checked_path(path).stat()
     parts = [os.path.normcase(path), info.st_dev, info.st_ino]
-    for marker in markers:
-        try:
-            info = checked_path(marker).stat()
-        except FileNotFoundError:
-            continue
-        parts.append((marker.name, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
     return hashlib.sha256(compact(parts).encode()).hexdigest()
 
 
 def _codex_identity(client):
-    if client.identity() != client.connection:
-        _unavailable()
-    account = client._call("account/read", dict(refreshToken=False)).get("account") or {}
-    if not isinstance(account, dict):
-        _unavailable()
-    user = account.get("accountId") or account.get("email")
-    profile = _identity(client.profile) if user else client.connection
-    return hashlib.sha256(compact([profile, user]).encode()).hexdigest(), bool(user)
+    return _identity(client.profile), True
 
 
 def _checkpointed(path):
@@ -374,10 +363,17 @@ def _checkpointed(path):
         return True
 
 
+@dataclass
+class _Snapshot:
+    signature: str
+    stream: Iterator[dict]
+    complete: bool
+
+
 @contextmanager
 def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=lambda: None, check=lambda: None,
                    cancel_event=None):
-    """产出 (账户/配置身份, 单次枚举, 可否确认缺失)。授权在调用方核验。"""
+    """退出上下文后，快照的 complete 才能用于判断是否可确认缺失。"""
     runtime = hub.runtime
     if path is None:
         path = _default_path(runtime, platform, surface)
@@ -388,7 +384,7 @@ def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=la
                                          isolated=runtime.isolated, scratch_root=hub.db.directory,
                                          cancel_event=cancel_event) as client:
             signature, complete = _codex_identity(client)
-            yield signature, collect_codex(client, check=check), complete
+            yield _Snapshot(signature, collect_codex(client, check=check), complete)
             check()
             if _codex_identity(client) != (signature, complete):
                 _unavailable()
@@ -396,25 +392,15 @@ def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=la
     collectors = {"antigravity": collect_antigravity, "workbuddy": collect_workbuddy, "dsh": collect_dsh}
     if platform not in collectors:
         invalid("未知档案来源")
-    markers = []
-    complete = True
-    if platform == "antigravity":
-        markers.append(path.parent / "auth.json")
-        if path.parent.parent.name == ".gemini":
-            markers.append(path.parent.parent / "google_accounts.json")
-        # immutable 不回放 WAL，主文件快照可以建档，但不能据此确认删除。
-        complete = _checkpointed(path)
-    elif platform == "workbuddy" and path.name == "projects":
-        markers.append(path.parent / "auth.json")
-    elif platform == "dsh" and path.parent.name == "session_projcache" and path.parent.parent.name == "storages":
-        markers.append(path.parents[2] / "auth.json")
-    markers = [runtime.external(marker) for marker in markers]
-    signature = _identity(path, markers)
+    signature = _identity(path)
+    # immutable 不回放 WAL。任一端有待合并写入时，只采信已读出的对话。
+    complete = platform != "antigravity" or _checkpointed(path)
     stream = (collect_dsh(path, on_skip=on_skip, check=check) if platform == "dsh"
               else collectors[platform](path, check=check))
-    yield signature, stream, complete
+    snapshot = _Snapshot(signature, stream, complete)
+    yield snapshot
     check()
-    if signature != _identity(path, markers):
+    if signature != _identity(path):
         _unavailable()
-    if platform == "antigravity" and complete and not _checkpointed(path):
-        _unavailable()
+    if platform == "antigravity" and complete:
+        snapshot.complete = _checkpointed(path)

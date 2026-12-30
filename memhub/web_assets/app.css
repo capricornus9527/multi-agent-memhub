@@ -263,6 +263,8 @@ svg {
 .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
 .dot.error { background: var(--danger); box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.16); }
 .onboarding-card { background: linear-gradient(125deg, var(--card), var(--plate-user)); border-color: var(--primary-soft); }
+.onboarding-card .v3-grid { align-items: stretch; }
+.ob-step { height: 100%; display: flex; flex-direction: column; justify-content: space-between; }
 .ob-step.done { border-color: var(--ok); background: var(--ok-soft); }
 .steward-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 #stewardSettings > .steward-actions { order: 2; }
@@ -320,6 +322,21 @@ svg {
 #stewardControls, #externalAgents fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
 #externalAgents label { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
 #externalAgents .tunnel-controls { border-top: 1px solid var(--border); padding-top: 8px; }
+#externalAgents { grid-template-columns: 1fr; }
+#externalAgents .tunnel-guide { grid-column: 1 / -1; }
+#externalAgents .tunnel-guide > .card { padding: 16px; border: 1px solid var(--border); }
+#externalAgents .tunnel-guide > fieldset:disabled { background: var(--surface); }
+#externalAgents .tunnel-guide legend { font-size: 1rem; }
+#externalAgents .tunnel-guide a { color: var(--primary); text-decoration: underline; }
+#externalAgents .tunnel-guide .tunnel-controls label { display: flex; align-items: stretch; }
+#externalAgents .tunnel-guide .tunnel-controls { border: 0; padding: 0; }
+.platform-recommended { border-color: var(--primary); box-shadow: inset 3px 0 var(--primary); }
+#stewardQuick { align-items: flex-start; }
+#stewardQuick button { white-space: normal; }
+#matrixPanel > summary, #migrationPanel > summary, #stewardAdvanced > summary,
+#stab-cloud > summary { cursor: pointer; font-weight: 600; }
+#backupStatus button, #stewardQuick > button { align-self: flex-start; }
+#packPreview { white-space: pre-wrap; line-height: 1.75; font-family: inherit; }
 .tunnel-controls legend { font-weight: 600; padding-right: 6px; }
 .tunnel-account, .external-review-reason { font-weight: 600; }
 .tunnel-account { background: var(--warn-soft); border-radius: var(--radius-sm); padding: 6px 8px; }
@@ -331,6 +348,10 @@ svg {
 }
 #stewardPanel { background: linear-gradient(120deg, var(--card), var(--surface)); }
 .steward-heading { display: grid; gap: 3px; }
+#skillTrials summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere; }
+#skillTrials .hint, #skillList { margin-top: 8px; overflow-wrap: anywhere; }
+#skillList > details { padding: 10px 0; border-top: 1px solid var(--border); }
+#skillList textarea { margin-top: 6px; }
 #modelCards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); }
 #builtinCards > .card, #modelCards > .card { gap: 8px; }
 #modelCards > .card label:has(> input:not([type="checkbox"]), > select),
@@ -345,13 +366,17 @@ svg {
   word-break: keep-all;
 }
 .tunnel-controls input.input { width: 100%; }
-#backupForm details label { display: flex; flex-direction: column; gap: 5px; }
+#backupForm details label { display: flex; flex-direction: column; align-items: stretch; gap: 5px; width: 100%; }
 #stewardPanel label { display: inline-flex; align-items: center; gap: 6px; }
 #stewardPanel input[type=number] { width: 6em; padding: 5px; }
 #stewardRecent pre, #stewardCards pre, #ruleProposals pre, #externalProposals pre, #upgradeResult pre, #externalPromptText { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; margin: 0; }
 #stewardRecent mark { background: var(--primary-soft); color: var(--primary); padding: 4px 8px; border-radius: 6px; }
 #stewardCards > div, #stewardRecent > div { padding: 12px; border-left: 2px solid var(--border-strong); background: var(--card); }
 .stack-sm { display: flex; flex-direction: column; gap: 10px; }
+#petControls { min-width: 0; border: 0; margin: 0; padding: 0; overflow-wrap: anywhere; }
+#petFeedback:empty, #petStage:empty { display: none; }
+#petFeedback progress { width: 100%; height: 8px; accent-color: var(--primary); }
+#petStage:not(:empty) { margin-top: 10px; }
 .stack > .btn, .stack-sm > .btn, .plate > .btn, .card > .btn { align-self: flex-start; }
 .plate label:has(> input, > select) {
   display: inline-flex;
@@ -371,8 +396,11 @@ svg {
 #archiveSearch > label, #archiveSearch .archive-dates label, #backupForm > label {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 5px;
+  width: 100%;
 }
+#backupForm input:not([type="checkbox"]) { width: 100%; }
 #archiveSearch label:has(> :is(select, input:not([type=checkbox]))) { align-items: stretch; }
 @media (max-width: 660px) {
   #archiveSearch { grid-template-columns: 1fr; }

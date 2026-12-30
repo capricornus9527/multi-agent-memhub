@@ -68,6 +68,38 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "MemoBridge-portable.zip"):
                 build_desktop.write_checksums(folder)
 
+    def test_only_fixed_dist_pet_is_readable_for_audit(self):
+        from unittest.mock import patch
+        root = Path(self.enterContext(isolated()))
+        target = root / "dist" / "MemoBridge-pet.zip"
+        target.parent.mkdir()
+        release_check.build(target, component="pet")
+        with patch.object(release_check, "ROOT", root):
+            self.assertEqual(release_check.verify(target, component="pet")["component"], "pet")
+            with self.assertRaisesRegex(ValueError, "非隔离目录"):
+                release_check.build(target, component="pet")
+            with self.assertRaisesRegex(ValueError, "非隔离目录"):
+                release_check.verify(target.with_name("other.zip"), component="pet")
+            target.with_name("alias.zip").hardlink_to(target)
+            with self.assertRaisesRegex(ValueError, "路径重定向"):
+                release_check.verify(target, component="pet")
+
+    def test_refuse_old_pet_in_core_output(self):
+        import subprocess
+        import tempfile
+        from tests.common import FLAGS, PYTHON
+
+        with tempfile.TemporaryDirectory(dir=release_check.ROOT, prefix=".test-mixed-") as temp:
+            old = Path(temp) / "MemoBridge-pet.zip"
+            old.write_bytes(b"historical")
+            for option in ("--output-dir", "--write-checksums"):
+                result = subprocess.run([PYTHON, *FLAGS, "tools/build_desktop.py", option, temp],
+                                        capture_output=True, encoding="utf8", cwd=release_check.ROOT)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MemoBridge-pet.zip", result.stderr)
+                self.assertEqual(list(old.parent.iterdir()), [old])
+                self.assertEqual(old.read_bytes(), b"historical")
+
     def test_desktop_output_boundary_and_named_resource(self):
         root = Path(self.enterContext(isolated()))
         for value in (release_check.ROOT / "dist", root / ".test-nested", release_check.ROOT.parent / ".test-other"):
@@ -123,7 +155,10 @@ class ReleaseTests(unittest.TestCase):
             manifest = json.loads(archive.read("MANIFEST.json"))
             self.assertEqual((manifest["version"], manifest["channel"]), (VERSION, CHANNEL))
             self.assertEqual((manifest["data_schema_min"], manifest["data_schema_max"]), (5, 5))
+            self.assertEqual((manifest["schema_version"], manifest["archive_schema_version"]), (5, 1))
             self.assertIs(manifest["requires_exclusive_upgrade"], False)
+            self.assertNotIn("tools/bench_mcp_startup.py", manifest["files"])
+            self.assertNotIn("tests/test_mcp_startup.py", manifest["files"])
             self.assertIn("memhub/evidence.py", manifest["files"])
             self.assertFalse(any(name.endswith(".pyc") for name in manifest["files"]))
             self.assertIn("MIT License", archive.read("LICENSE").decode())
@@ -182,12 +217,12 @@ class ReleaseTests(unittest.TestCase):
         for name in release_check.FILES:
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            if path.suffix in (".ico", ".webp", ".svg"):
+            if path.suffix in (".ico", ".webp", ".svg") or name in ("memhub/db.py", "memhub/archive_schema.sql"):
                 path.write_bytes(release_check._local(name, workspace=True).read_bytes())
             else:
                 path.write_bytes(b"{}" if path.suffix == ".json" else b"public")
         for name in ("data/hub.sqlite3", "views/old.md", "integrations/generated/mcp.json",
-                     "memhub/notes.py", "addons/pet/packs/default/personal/pack.json", "tests/cache.py"):
+                     "memhub/notes.py", "studio/private.webp", "addons/pet/packs/default/personal/pack.json", "tests/cache.py"):
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(release_check.CANARY)
@@ -209,3 +244,11 @@ class ReleaseTests(unittest.TestCase):
             archive.writestr("views/injected.md", "oops")
         with self.assertRaises(ValueError):
             release_check.verify(output)
+
+    def test_rehearsal_rejects_schema_drift_before_packaging(self):
+        from unittest.mock import patch
+        for change in (dict(schema_version=6), dict(archive_schema_version=True),
+                       dict(data_schema_max=6), dict(requires_exclusive_upgrade=True)):
+            with self.subTest(change=change), patch.dict(release_check.COMPATIBILITY, change):
+                with self.assertRaisesRegex(ValueError, "Schema"):
+                    release_check._manifest(dict(version=release_check.VERSION, files={}))

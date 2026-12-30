@@ -4,11 +4,46 @@ import os
 from pathlib import Path
 import uuid
 
-from .config import DESKTOP_NAMES, data_path, overlaps
-from .coordination import journal, key
+from .config import DESKTOP_NAMES, data_path, desktop_root, overlaps
+from .coordination import check_schema, journal, key
 from .models import HubError, compact, invalid, is_uuid4
 
 LAYOUT = 1
+
+
+def semantic_status(paths, *, fault=None):
+    """只在显式诊断时读取本地清单。A6 不加载 worker，也不以元数据代替文件校验。"""
+    def fallback(reason):
+        return dict(route="A", available=False, reason=reason)
+
+    if fault is not None:
+        reasons = ("model_checksum", "index_missing", "timeout", "worker_crashed",
+                   "dimension_mismatch", "source_changed", "authorization_changed")
+        return fallback(fault if fault in reasons else "component_error")
+
+    def read(path):
+        from .local_state import unique_keys
+        with path.open("rb") as f:
+            content = f.read(65537)
+        if len(content) > 65536:
+            raise ValueError
+        return json.loads(content, object_pairs_hook=unique_keys)
+
+    try:
+        folder = data_path(paths.user_root, "components", "semantic")
+        active = read(data_path(folder, "active.json"))
+        from .updates import semantic_manifest, _version
+        if not isinstance(active, dict) or not _version(active.get("component_version")):
+            raise ValueError
+        version = active["component_version"]
+        manifest = semantic_manifest(read(data_path(folder, "versions", version, "MANIFEST.json")))
+        if manifest["component_version"] != version:
+            raise ValueError
+        return dict(fallback("metadata_only"), component_version=version)
+    except FileNotFoundError:
+        return fallback("not_installed")
+    except (HubError, OSError, ValueError, RecursionError):
+        return fallback("invalid_manifest")
 
 
 def layout_path(root):
@@ -16,12 +51,16 @@ def layout_path(root):
 
 
 def read_layout(root):
+    from .local_state import unique_keys
+
     try:
-        data = json.loads(layout_path(root).read_text("utf-8"))
+        data = json.loads(layout_path(root).read_text("utf-8"), object_pairs_hook=unique_keys)
     except FileNotFoundError:
         return None
     except (ValueError, RecursionError) as exc:
         raise HubError("RECOVERY_REQUIRED", "安装状态损坏，请核验恢复点") from exc
+    if isinstance(data, dict):
+        check_schema(data)
     if (not isinstance(data, dict) or type(data.get("layout")) is not int
             or type(data.get("has_main", True)) is not bool
             or data["layout"] != LAYOUT or not is_uuid4(data.get("dataset"))
@@ -75,11 +114,46 @@ def _legacy_roots(install):
                     and not n.startswith(".test-") and not (folder / n).is_junction()]
 
 
+def _check_install(install):
+    """直接启动旧版本也要服从稳定入口及其目标版本的独占声明。"""
+    import re
+    from .local_state import unique_keys
+
+    def read(path):
+        if path.stat().st_size > 8 * 1024**2:
+            raise ValueError
+        doc = json.loads(path.read_bytes(), object_pairs_hook=unique_keys)
+        if not isinstance(doc, dict):
+            raise ValueError
+        check_schema(doc)
+        return doc
+
+    try:
+        manifest = data_path(install, "MANIFEST.json")
+        if not manifest.is_file():
+            return
+        read(manifest)
+        base = desktop_root(install)
+        if base is None:
+            return
+        pointer = data_path(base, "active.json")
+        if not pointer.exists():  # 稳定入口可能已核验 previous.json 后临时启动回退版本。
+            return
+        active = read(pointer).get("active")
+        if not isinstance(active, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", active):
+            raise ValueError
+        if active != install.name:
+            read(data_path(base, "versions", active, "MANIFEST.json"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise HubError("RECOVERY_REQUIRED", "安装清单或版本指针不可读，请用匹配的 Setup 修复程序入口") from exc
+
+
 def preflight(paths):
     from .db import Database, SCHEMA_VERSION
     from .local_state import LocalState
 
     root = paths.user_root
+    _check_install(paths.install_root)
     record = journal(paths)
     if record and record["phase"] not in ("active", "rolled_back"):
         return dict(state="pending", phase=record["phase"], batch=record["batch"])
@@ -102,6 +176,8 @@ def preflight(paths):
             raise HubError("RECOVERY_REQUIRED", "数据集缺少主库，禁止重新初始化")
         with db.read_strict() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                check_schema({"schema_version": version})
             if version == 4:
                 from .migration_db import _main
                 _main(conn, version)

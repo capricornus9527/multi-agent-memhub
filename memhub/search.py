@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 import re
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 from .budget import HAN, _center, fold_text, pack, select_groups, validate_budget
 from .models import KINDS, compact, expiration, invalid, line, meta_revision, now, validate_body, validate_tags
@@ -16,9 +16,63 @@ _GUARD = "(m.pinned=1 OR m.constraint_level IN ('core','redline'))"
 _VETO = f"""(m.state='rejected' AND ({_GUARD} OR
     (m.kind='decision' AND v.supersedes IS NOT NULL AND v.actor IN ('user','human') AND trim(v.reason)<>'')))"""
 _CURRENT_STATE = "m.state IN ('active','implemented')"
+_MACHINE_SLOTS = ("steward.", "draft.", "inference.", "dreaming.")
+_PERSONAL_SLOTS = ("user_card", "prompt.", "profile.")
+
+# Unicode 15.0 离线按 NFKC 后 casefold 分组，仅保留能构成上述命名空间的单字符映射。
+_SLOT_FORMS = {
+    # 句点只在前缀末尾出现，展开为多个点的字符也满足命名空间边界。
+    ".": ".․﹒．‥…︙︰",
+    "a": "AaªᴬᵃₐⒶⓐＡａ𝐀𝐚𝐴𝑎𝑨𝒂𝒜𝒶𝓐𝓪𝔄𝔞𝔸𝕒𝕬𝖆𝖠𝖺𝗔𝗮𝘈𝘢𝘼𝙖𝙰𝚊🄰",
+    "c": "CcᶜℂℭⅭⅽⒸⓒꟲＣｃ𝐂𝐜𝐶𝑐𝑪𝒄𝒞𝒸𝓒𝓬𝔠𝕔𝕮𝖈𝖢𝖼𝗖𝗰𝘊𝘤𝘾𝙘𝙲𝚌🄫🄲",
+    "d": "DdᴰᵈⅅⅆⅮⅾⒹⓓＤｄ𝐃𝐝𝐷𝑑𝑫𝒅𝒟𝒹𝓓𝓭𝔇𝔡𝔻𝕕𝕯𝖉𝖣𝖽𝗗𝗱𝘋𝘥𝘿𝙙𝙳𝚍🄳",
+    "e": "EeᴱᵉₑℯℰⅇⒺⓔＥｅ𝐄𝐞𝐸𝑒𝑬𝒆𝓔𝓮𝔈𝔢𝔼𝕖𝕰𝖊𝖤𝖾𝗘𝗲𝘌𝘦𝙀𝙚𝙴𝚎🄴",
+    "f": "FfᶠℱⒻⓕꟳＦｆ𝐅𝐟𝐹𝑓𝑭𝒇𝒻𝓕𝓯𝔉𝔣𝔽𝕗𝕱𝖋𝖥𝖿𝗙𝗳𝘍𝘧𝙁𝙛𝙵𝚏🄵",
+    "g": "GgᴳᵍℊⒼⓖＧｇ𝐆𝐠𝐺𝑔𝑮𝒈𝒢𝓖𝓰𝔊𝔤𝔾𝕘𝕲𝖌𝖦𝗀𝗚𝗴𝘎𝘨𝙂𝙜𝙶𝚐🄶",
+    "i": "IiᴵᵢⁱℐℑℹⅈⅠⅰⒾⓘＩｉ𝐈𝐢𝐼𝑖𝑰𝒊𝒾𝓘𝓲𝔦𝕀𝕚𝕴𝖎𝖨𝗂𝗜𝗶𝘐𝘪𝙄𝙞𝙸𝚒🄸",
+    "l": "LlˡᴸₗℒℓⅬⅼⓁⓛＬｌ𝐋𝐥𝐿𝑙𝑳𝒍𝓁𝓛𝓵𝔏𝔩𝕃𝕝𝕷𝖑𝖫𝗅𝗟𝗹𝘓𝘭𝙇𝙡𝙻𝚕🄻",
+    "m": "MmᴹᵐₘℳⅯⅿⓂⓜＭｍ𝐌𝐦𝑀𝑚𝑴𝒎𝓂𝓜𝓶𝔐𝔪𝕄𝕞𝕸𝖒𝖬𝗆𝗠𝗺𝘔𝘮𝙈𝙢𝙼𝚖🄼",
+    "n": "NnᴺⁿₙℕⓃⓝＮｎ𝐍𝐧𝑁𝑛𝑵𝒏𝒩𝓃𝓝𝓷𝔑𝔫𝕟𝕹𝖓𝖭𝗇𝗡𝗻𝘕𝘯𝙉𝙣𝙽𝚗🄽",
+    "o": "OoºᴼᵒₒℴⓄⓞＯｏ𝐎𝐨𝑂𝑜𝑶𝒐𝒪𝓞𝓸𝔒𝔬𝕆𝕠𝕺𝖔𝖮𝗈𝗢𝗼𝘖𝘰𝙊𝙤𝙾𝚘🄾",
+    "p": "PpᴾᵖₚℙⓅⓟＰｐ𝐏𝐩𝑃𝑝𝑷𝒑𝒫𝓅𝓟𝓹𝔓𝔭𝕡𝕻𝖕𝖯𝗉𝗣𝗽𝘗𝘱𝙋𝙥𝙿𝚙🄿",
+    "r": "RrʳᴿᵣℛℜℝⓇⓡＲｒ𝐑𝐫𝑅𝑟𝑹𝒓𝓇𝓡𝓻𝔯𝕣𝕽𝖗𝖱𝗋𝗥𝗿𝘙𝘳𝙍𝙧𝚁𝚛🄬🅁",
+    "s": "SsſˢₛⓈⓢＳｓ𝐒𝐬𝑆𝑠𝑺𝒔𝒮𝓈𝓢𝓼𝔖𝔰𝕊𝕤𝕾𝖘𝖲𝗌𝗦𝘀𝘚𝘴𝙎𝙨𝚂𝚜🅂",
+    "t": "TtᵀᵗₜⓉⓣＴｔ𝐓𝐭𝑇𝑡𝑻𝒕𝒯𝓉𝓣𝓽𝔗𝔱𝕋𝕥𝕿𝖙𝖳𝗍𝗧𝘁𝘛𝘵𝙏𝙩𝚃𝚝🅃",
+    "u": "UuᵁᵘᵤⓊⓤＵｕ𝐔𝐮𝑈𝑢𝑼𝒖𝒰𝓊𝓤𝓾𝔘𝔲𝕌𝕦𝖀𝖚𝖴𝗎𝗨𝘂𝘜𝘶𝙐𝙪𝚄𝚞🅄",
+    "w": "WwʷᵂⓌⓦＷｗ𝐖𝐰𝑊𝑤𝑾𝒘𝒲𝓌𝓦𝔀𝔚𝔴𝕎𝕨𝖂𝖜𝖶𝗐𝗪𝘄𝘞𝘸𝙒𝙬𝚆𝚠🅆",
+    "_": "_︳︴﹍﹎﹏＿",
+    "nf": "㎋",
+    "in": "㏌",
+    "pr": "㏚",
+    "fi": "ﬁ",
+    "st": "ﬅﬆ",
+}
+
+
+def _slot_patterns(name):
+    if not name:
+        yield ""
+        return
+    # 兼容字符最多展开为这里的两个字母，例如 ﬁ → fi、㎋ → nf。
+    for size in range(1, min(len(name), 2) + 1):
+        forms = _SLOT_FORMS.get(name[:size])
+        if forms:
+            for tail in _slot_patterns(name[size:]):
+                yield f"[{forms}]{tail}"
+
+
+def _exclude_slots(names):
+    """共享谓词只使用 SQLite 原生 GLOB，普通连接也能排除兼容拼写。"""
+    clauses = []
+    for name in names:
+        suffix = "*" if name.endswith(".") else ""
+        for pattern in _slot_patterns(name):
+            clauses.append(f"m.slot NOT GLOB '{pattern}{suffix}'")
+    return "(m.slot IS NULL OR (" + " AND ".join(clauses) + "))"
+
+
 # 管家也会对既有事实做复查、纠错和回滚。普通模式保留此类修订，冷审从严排除。
-_SOURCE = """(m.slot IS NULL OR (m.slot NOT LIKE 'steward.%' AND m.slot NOT LIKE 'draft.%'
-    AND m.slot NOT LIKE 'inference.%' AND m.slot NOT LIKE 'dreaming.%'))
+_SOURCE = f"""{_exclude_slots(_MACHINE_SLOTS)}
     AND v.actor NOT LIKE 'dreaming/%' AND v.actor NOT LIKE 'inference/%' AND v.actor NOT LIKE 'draft/%'
     AND (v.actor NOT LIKE 'steward/%' OR v.supersedes IS NOT NULL)"""
 LOCAL_SQL = f"{_SOURCE} AND ({_CURRENT_STATE} OR {_VETO})"
@@ -39,15 +93,24 @@ _MAINTAINED = """EXISTS (
     SELECT 1 FROM origin WHERE actor IN ('user','human'))"""
 INDEPENDENT_SQL = f"""{OUTBOUND_SQL} AND (v.actor NOT LIKE 'steward/%' OR {_MAINTAINED})
     AND m.kind<>'handoff'
-    AND m.slot IS NOT 'user_card'
-    AND coalesce(m.slot,'') NOT GLOB 'prompt.*'
-    AND coalesce(m.slot,'') NOT GLOB 'profile.*'
+    AND {_exclude_slots(_PERSONAL_SLOTS)}
     AND (m.constraint_level='redline' OR
          (m.kind='fact' AND m.constraint_level='none' AND m.pinned=0))"""
 _CHINESE = re.compile(f"[{HAN}]+")
 _WORD = re.compile(r"[a-zA-Z0-9]+(?:[._/-][a-zA-Z0-9]+)*(?:\+\+|#)?")
+# 独立于 v5 索引分词，保留命名空间和连续分隔符的种类、顺序及数量。
+_ENTITY = re.compile(r"[a-zA-Z0-9]+(?:(?:[._/-]+|:{2,})[a-zA-Z0-9]+)*(?:\+\+|#)?")
 _PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
 _MAX_TERMS = 48
+_QUESTION = re.compile(r"^(?:(?:请问|请教|如何|怎样|怎么)[\s,:]*)+")
+_COMPARISON = re.compile(r"(?<![a-z0-9_.])(?:[a-z0-9_.]+[ \t]*)?(?:[<>!=]=?|[≤≥≠])[ \t]*[+-]?\d+(?:\.\d+)*")
+_NUMBER = re.compile(r"[+-]?\d+(?:\.\d+)*")
+_NEGATION = re.compile(
+    r"禁止|严禁|拒绝|禁用|不可|不能|不得|不|未|无|没|勿|否决"
+    r"|(?<![a-z0-9_])(?:not|never|no|without|cannot|deny|disabled)(?![a-z0-9_])|n't(?![a-z])"
+)
+_ABBREVIATION = re.compile(r"[A-Z]{2,4}")
+_FTS_OPERATORS = {"AND", "OR", "NOT", "NEAR"}
 NORM_VER = 1
 _HALF_LIFE = {"decision": 365, "preference": 365, "pitfall": 180, "fact": 90, "handoff": 7}
 _HALF_SQL = "CASE m.kind " + " ".join(
@@ -160,7 +223,17 @@ def active_sql(conn, tombstones):
                AND {OUTBOUND_SQL} AND {tombstone_sql(conn, tombstones)}"""
 
 
-def _filters(scope, include_global, kinds, tags, clock, policy="1", allowed="1"):
+def _filters(conn, scope, include_global, kinds, tags, clock, policy="1", allowed="1"):
+    if policy in (LOCAL_RECALL_SQL, INDEPENDENT_SQL):
+        # 查询入口额外覆盖 NFKC 可折叠的其他字符（如圈字、连字），与槽位匹配同口径。
+        reserved = _MACHINE_SLOTS + (_PERSONAL_SLOTS if policy == INDEPENDENT_SQL else ())
+
+        def slot_allowed(value):
+            slot = fold_text(value)
+            return not any(slot.startswith(name) if name.endswith(".") else slot == name for name in reserved)
+
+        conn.create_function("memhub_slot_allowed", 1, slot_allowed, deterministic=True)
+        allowed += " AND CASE WHEN m.slot GLOB '*[^ -~]*' THEN memhub_slot_allowed(m.slot) ELSE 1 END"
     where = ["m.archived_at IS NULL", "(v.expires_at IS NULL OR v.expires_at > ?)", policy, allowed]
     params = [clock]
     if policy == LOCAL_RECALL_SQL:
@@ -188,21 +261,24 @@ def _filters(scope, include_global, kinds, tags, clock, policy="1", allowed="1")
     return " AND ".join(where), params
 
 
+def _route(conn, filters, params, table, match, limit):
+    bm25 = "bm25(fts_terms, 1.0, 0.5, 3.0)" if table == "fts_terms" else "bm25(fts_tri)"
+    return conn.execute(f"""
+        SELECT v.vid FROM {table} JOIN current_version v ON v.vid={table}.rowid
+        JOIN memory m ON m.mid=v.mid WHERE {table} MATCH ? AND {filters}
+        ORDER BY {bm25}, v.vuid LIMIT ?
+    """, (match, *params, limit))
+
+
 def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock):
     scores = defaultdict(float)
     # 在获取候选名次之前应用可见性过滤。两路从 1 开始计名次。
-    routes = (("unicode61", "fts_terms", terms, 1.0, "bm25(fts_terms, 1.0, 0.5, 3.0)"),
-              ("trigram", "fts_tri", tri, 0.8, "bm25(fts_tri)"))
-    for name, table, match, weight, bm25 in routes:
+    routes = (("unicode61", "fts_terms", terms, 1.0), ("trigram", "fts_tri", tri, 0.8))
+    for name, table, match, weight in routes:
         if not match or variant not in (name, "rrf", "weighted"):
             continue
-        sql = f"""
-            SELECT v.vid FROM {table} JOIN current_version v ON v.vid={table}.rowid
-            JOIN memory m ON m.mid=v.mid WHERE {table} MATCH ? AND {filters}
-            ORDER BY {bm25}, v.vid DESC LIMIT ?
-        """
         # 浏览需要两路完整的并集计数，召回仍只取有限候选。
-        hits = conn.execute(sql, (match, *params, -1 if limit is None else max(200, limit * 4)))
+        hits = _route(conn, filters, params, table, match, -1 if limit is None else max(200, limit * 4))
         for rank, (vid,) in enumerate(hits, start=1):
             scores[vid] += weight / (60 + rank)
     if variant == "weighted" and scores:
@@ -216,6 +292,169 @@ def _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, cloc
             exact = 1.20 if identifiers and identifiers.intersection(codes.split()) else 1.0
             scores[vid] *= base * exact
     return scores
+
+
+def _slot_hits(conn, filters, params, query):
+    # 只在符合资格的槽位之间消歧。第九条用于探测溢出，禁止先截断再推断唯一性。
+    # 显式给出中间列 kind，使 v5 的 (scope,kind,slot) 部分索引能按完整键查找。
+    kinds = ",".join("?" for _ in KINDS)
+    exact = [vid for vid, in conn.execute(f"""
+        SELECT v.vid FROM memory m JOIN current_version v USING(mid)
+        WHERE m.kind IN ({kinds}) AND m.slot=? AND {filters}
+        ORDER BY v.vuid LIMIT 8
+    """, (*KINDS, query, *params))]
+    if exact:
+        return exact, 1.5
+    if _CHINESE.fullmatch(query):
+        return [], 0
+    conn.create_function("memhub_fold", 1, fold_text, deterministic=True)
+    rows = conn.execute(f"""
+        SELECT v.vid,m.slot FROM memory m JOIN current_version v USING(mid)
+        WHERE m.slot IS NOT NULL AND (m.slot=? COLLATE NOCASE OR
+              (m.slot GLOB '*[^ -~]*' AND memhub_fold(m.slot)=?)) AND {filters}
+        ORDER BY v.vuid LIMIT 9
+    """, (query.casefold(), query.casefold(), *params)).fetchall()
+    if len(rows) > 8 or len({slot for _, slot in rows}) > 1:
+        return None, 0
+    return [vid for vid, _ in rows], 0.95
+
+
+def _prefix_hits(conn, filters, params, prefix):
+    match = f"terms:{_quote(prefix)}*"
+    ids = [vid for vid, in _route(conn, filters, params, "fts_terms", match, 9)]
+    if not ids or len(ids) > 8:
+        return {}
+    # 拆出的片段不算完整补全。一条记录也可能同时包含 GPU 和 GPS。
+    completions = defaultdict(set)
+    for vid, raw in conn.execute("""SELECT rowid,raw FROM fts_tri
+            WHERE rowid IN (SELECT value FROM json_each(?))""", (compact(ids),)):
+        for word in _ENTITY.findall(raw):
+            if word.startswith(prefix) and len(word) > len(prefix):
+                completions[word].add(vid)
+    if len(completions) != 1:
+        return {}
+    matched = next(iter(completions.values()))
+    return {vid: 0.45 / (60 + rank) for rank, vid in enumerate(ids, 1) if vid in matched}
+
+
+def _required_words(query):
+    words = _ENTITY.findall(query)[:_MAX_TERMS]
+    mixed = _CHINESE.search(query)
+    required, technical = set(), set()
+    for word in words:
+        # 句中的冠词和代词不要求逐字出现。独立单字母和比较式中的变量仍有边界。
+        if word in ("a", "A", "I", "i") and len(words) > 1 and not re.search(
+                rf"(?<![a-zA-Z0-9_]){word}\s*[<>=!≤≥≠]", query):
+            continue
+        if not word.isalnum() or (len(word) == 1 and word.isalpha()) or word in _FTS_OPERATORS:
+            required.add(word.casefold())
+        elif mixed and (len(words) == 1 or word.isupper()):
+            technical.add(word.casefold())
+    return required, technical
+
+
+def _comparisons(text):
+    return {re.sub(r"[ \t]", "", s) for s in _COMPARISON.findall(text)}
+
+
+def _matches_numbers(text, numbers, comparisons):
+    return ((not numbers or numbers.issubset(_NUMBER.findall(text)))
+            and (not comparisons or comparisons <= _comparisons(text)))
+
+
+def _chinese_core(query):
+    # 仅调整复核窗口，原始 FTS、结构和否定条件不删词。
+    start, end = 0, len(query)
+    while start < end and (query[start].isspace() or category(query[start]).startswith("P")):
+        start += 1
+    while end > start and (query[end - 1].isspace() or category(query[end - 1]).startswith("P")):
+        end -= 1
+    text = query[start:end]
+    core = _QUESTION.sub("", text).strip()
+    if not _CHINESE.fullmatch(core):
+        return ""
+    # “如何处理超时问题”保留“处理”和“超时”两段，避免“问题”给无关回答加分。
+    if core != text and len(core) >= 6 and core.endswith("问题"):
+        core = core[:-2]
+    return core
+
+
+def _retrieve(conn, filters, params, query, limit, clock, variant="weighted"):
+    """在 v5 两路原始投影上复核有限候选。消融、浏览和查重仍可单独取词法名次。"""
+    terms, tri, identifiers, needles = _queries(query.replace("\\", "/"))
+    if variant != "weighted":
+        return _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock), {}, needles
+
+    slots, slot_weight = _slot_hits(conn, filters, params, query)
+    if slots is None:
+        return {}, {}, needles
+    query = query.replace("\\", "/")
+    folded = query.casefold()
+    # 保留单个英文词和驼峰标识符的原评分尺度。句子与结构短语不乘通用权重。
+    single = query.isascii() and query.isalnum()
+    scores = _ranked(conn, filters, params, "weighted" if single else "rrf",
+                     terms, tri, identifiers, limit, clock)
+    words = _ENTITY.findall(query)[:_MAX_TERMS]
+    required, technical = _required_words(query)
+    variants = {form for w in words if w.endswith(("#", "++")) and len(w) <= 128
+                for form in (w.lower(), w.upper()) if form != w}
+    if variants:
+        match = " OR ".join('identifiers:"x' + w.encode("ascii").hex() + '"'
+                            for w in sorted(variants)[:_MAX_TERMS])
+        for rank, (vid,) in enumerate(_route(conn, filters, params, "fts_terms", match, 32), 1):
+            scores[vid] = max(scores[vid], 0.9 / (60 + rank))
+
+    levels = {}
+    short = _CHINESE.fullmatch(query) and len(query) <= 2
+    prefix = _ABBREVIATION.fullmatch(query) and query not in _FTS_OPERATORS
+    phrase = _chinese_core(query)
+    pairs = set()
+    if 3 <= len(phrase) <= 8:
+        pairs = {phrase[i:i + 2] for i in range(len(phrase) - 1)}
+    comparisons = _comparisons(folded)
+    numbers = set(_NUMBER.findall(folded))
+    negations = set(_NEGATION.findall(folded))
+    if short and scores:
+        rows = conn.execute(f"""SELECT v.vid, 1 + 0.045 * pow(2,
+                -max(0, julianday(?) - julianday(v.created_at)) / ({_HALF_SQL}))
+                + 0.008 * (v.importance - 0.5)
+            FROM json_each(?) ids JOIN version v ON v.vid=ids.value JOIN memory m USING(mid)
+        """, (clock, compact(list(scores))))
+        for vid, factor in rows:
+            scores[vid] *= factor
+            levels[vid] = 1
+    elif scores:
+        # trigram 已折叠大小写，terms 还包含拼接词。只对混排候选按原拼写拆驼峰。
+        source = """(SELECT title || char(10) || body || char(10) || tags_json
+                     FROM version WHERE vid=fts_tri.rowid)""" if technical else "NULL"
+        for vid, raw, original in conn.execute(f"""SELECT rowid,raw,{source} FROM fts_tri
+                WHERE rowid IN (SELECT value FROM json_each(?))""", (compact(list(scores)),)):
+            raw = raw.replace("\\", "/")
+            if required or technical or prefix or single:
+                tokens = set(_ENTITY.findall(raw))
+                missing = technical - tokens
+                if (not required <= tokens or (prefix and folded not in tokens)
+                        or (missing and not missing.issubset(
+                            part.lower() for part in _PART.findall(normalize("NFKC", original))))):
+                    del scores[vid]
+                    continue
+                if folded in tokens:
+                    levels[vid] = 2
+            if (not _matches_numbers(raw, numbers, comparisons)
+                    or (negations and not negations.issubset(_NEGATION.findall(raw)))
+                    or (0 < len(phrase) <= 2 and phrase not in raw)
+                    or (pairs and sum(pair in raw for pair in pairs) * 2 < len(pairs)
+                        and not (phrase[:2] in raw and phrase[-2:] in raw))):
+                del scores[vid]
+                continue
+            if not single and folded in raw:
+                levels.setdefault(vid, 1)
+    for rank, vid in enumerate(slots, 1):
+        scores[vid] += slot_weight / (60 + rank)
+        levels[vid] = 3
+    if prefix and not scores:
+        scores = _prefix_hits(conn, filters, params, folded)
+    return scores, levels, needles
 
 
 def _items(conn, scores, successors):
@@ -240,14 +479,37 @@ def _items(conn, scores, successors):
     return result
 
 
-def _duplicate_key(text):
-    text = fold_text(text)
-    normalized = "".join(c for c in text if c.isalnum() or c in "+#")
-    return normalized, re.findall(r"\d+", text)
+def _normalized_content(text):
+    return "".join(c for c in text if c.isalnum() or c in "+#")
 
 
 def _fingerprint(text):
-    return sha256(compact(_duplicate_key(text)).encode()).hexdigest()
+    # v5 快照和迁移校验使用已发布的 norm_ver=1 投影。指纹只找候选，不能证明等价。
+    text = fold_text(text)
+    key = _normalized_content(text), re.findall(r"\d+", text)
+    return sha256(compact(key).encode()).hexdigest()
+
+
+_CRITICAL = re.compile(
+    r"(?:v|[+-])?\d+(?:\.\d+)+(?:[-+][a-z0-9.]+)?|[+-]?\d+"
+    # 中英文排版分隔符和句末感叹号仍可忽略，保留负号、表达式和英文复合词的差异。
+    r"|[<>!=]=|&&|\|\||[<>=≤≥≠+*/%−&|^]|[-!](?=[ \t]*[a-z0-9_(])"
+    + r"|(?P<negative>切勿|不要|别|" + _NEGATION.pattern + ")"
+)
+
+
+def _duplicate_key(text):
+    folded = fold_text(text)
+    signature = []
+    for index, clause in enumerate(re.split(r"[,;。\n]", folded)):
+        for match in _CRITICAL.finditer(clause):
+            if match.lastgroup == "negative":
+                # 保留否定所在分句与紧随的对象，防止相同词袋中许可和禁止互换。
+                subject = clause[match.end():match.end() + 8].lstrip()[:4]
+                signature.append((index, match.start(), match.group(), subject))
+            else:
+                signature.append(match.group())
+    return _normalized_content(folded), signature
 
 
 def rebuild_dedup(conn):
@@ -266,16 +528,16 @@ def dedup_differences(conn):
 
 
 def _features(text):
-    normalized, numbers = _duplicate_key(text)
+    normalized, signature = _duplicate_key(text)
     pairs = {normalized[i:i + 2] for i in range(len(normalized) - 1)}
-    return normalized, pairs, numbers
+    return normalized, pairs, signature
 
 
 def _similarity(left, right):
-    # Dice 系数。编号、版本号等不同的模板文本不能仅凭其他部分相同判重。
-    a, x, numbers = left
-    b, y, other_numbers = right
-    if numbers != other_numbers:
+    # 先保护关键差异，再计算 Dice 系数。标题和正文分别复核。
+    a, x, signature = left
+    b, y, other_signature = right
+    if signature != other_signature:
         return 0.0
     if a == b:
         return 1.0 if a else 0.0
@@ -303,7 +565,7 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
     terms, _, identifiers, _ = _queries(sample)
     phrases = dict.fromkeys(s[:48] for s in sample.casefold().split() if len(s) >= 3)
     tri = " OR ".join(_quote(s) for s in list(phrases)[:_MAX_TERMS])
-    filters, params = _filters(line(scope, "scope"), False, [kind], [], clock)
+    filters, params = _filters(conn, line(scope, "scope"), False, [kind], [], clock)
     scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, limit, clock)
     # FTS 候选有上限。另走指纹索引找旧模板，哈希相同仍须核对原文。
     added = 0
@@ -438,28 +700,30 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     return {"items": items, "total_matched": total}
 
 
-def _path_hit(tags, query):
-    target = fold_text(query).replace("\\", "/")
+def _path_factor(tags, query):
+    targets = _ENTITY.findall(query.casefold().replace("\\", "/"))
+    factor = 1.0
     for tag in tags:
         if tag.lower().startswith("path:"):
             path = fold_text(tag[5:]).replace("\\", "/").strip("/")
-            if path and path in target:
-                return True
-    return False
+            if path in targets:
+                return 1.08
+            if path and any(target.startswith(path + "/") for target in targets):
+                factor = 1.03
+    return factor
 
 
-def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
+def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode, levels):
     """分组前只取排序字段，避免把 FTS 全部候选的正文和证据读入内存。"""
     groups = dict(constraint=[], related=[], handoff=[], review=[])
     reasons = {}
     for r in conn.execute(f"""SELECT v.vid,v.tags_json,v.review_after,m.kind,m.constraint_level,m.mid,
                 {_VETO} AS veto,m.pinned,m.state,
-                v.importance,coalesce(u.recall_count,0) AS hits
+                v.importance,v.vuid
             FROM json_each(?) ids JOIN version v ON v.vid=ids.value JOIN memory m USING(mid)
-            LEFT JOIN memory_usage u USING(mid)""", (compact(list(scores)),)):
+            """, (compact(list(scores)),)):
         vid, level = r["vid"], r["constraint_level"]
         due = bool(r["review_after"] and r["review_after"] <= clock)
-        path = bool(query and _path_hit(json.loads(r["tags_json"]), query))
         if vid in successors:
             group, reason = "related", "历史命中"
         elif r["veto"]:
@@ -482,14 +746,13 @@ def _rank_groups(conn, scores, successors, query, clock, limit, variant, mode):
             order = (level == "redline", scores[vid], r["mid"])
         else:
             if variant == "weighted":
-                if path and r["state"] != "considering":
-                    scores[vid] *= 1.6
+                factor = _path_factor(json.loads(r["tags_json"]), query) if query else 1
+                if factor > 1 and r["state"] != "considering":
+                    scores[vid] *= factor
                     reason = "路径命中"
                 if due and level != "redline":
                     scores[vid] *= 0.85
-                if len(scores) > 1 and r["hits"] and vid not in successors:
-                    scores[vid] *= 1 + min(20, r["hits"]) / 100
-            order = (scores[vid], vid)
+            order = (levels.get(vid, 0), scores[vid], r["vuid"])
         reasons[vid] = (reason, due)
         groups[group].append((order, vid))
     for key, candidates in groups.items():
@@ -529,15 +792,15 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         policy = INDEPENDENT_SQL
     else:
         policy = "1" if include_superseded else LOCAL_RECALL_SQL
-    filters, params = _filters(scope, include_global, kinds, validate_tags(tags), clock, policy,
+    filters, params = _filters(conn, scope, include_global, kinds, validate_tags(tags), clock, policy,
                                tombstone_sql(conn, tombstones))
     if exclude_vuids:
         filters += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
         params.append(compact(exclude_vuids))
     successors = {}
+    levels = {}
     if query:
-        terms, tri, identifiers, needles = _queries(query)
-        scores = _ranked(conn, filters, params, variant, terms, tri, identifiers, limit, clock)
+        scores, levels, needles = _retrieve(conn, filters, params, query, limit, clock, variant)
     else:
         needles = []
         scores = {}
@@ -551,23 +814,30 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
         bounds = (clock,) if "?" in pool else ()
         for vid, score in conn.execute(f"""
                 SELECT v.vid, {_WEIGHT_SQL} AS score FROM memory m JOIN current_version v USING(mid)
-                LEFT JOIN memory_usage u USING(mid)
                 WHERE m.constraint_level='none' AND m.pinned=0 AND {filters} AND {pool}
-                ORDER BY score * (1 + min(20, coalesce(u.recall_count,0)) / 100.0) DESC, v.vid DESC LIMIT ?
+                ORDER BY score DESC, v.vuid DESC LIMIT ?
                 """, (clock, *params, *bounds, limit)):
             scores.setdefault(vid, score / 100 if query else score)
     if include_superseded:
-        # SQLite 内置 lower 仅处理 ASCII。与当前版 trigram 统一使用 NFKC 和 casefold。
-        conn.create_function("memhub_fold", 1, fold_text, deterministic=True)
-        target = query.casefold()
+        # 历史版没有 FTS 投影，连续原文也要复核结构，避免 C 命中 C#。
+        target = query.casefold().replace("\\", "/")
+        required, _ = _required_words(query.replace("\\", "/"))
+        numbers = set(_NUMBER.findall(target))
+        comparisons = _comparisons(target)
+
+        def contains(value):
+            text = fold_text(value).replace("\\", "/")
+            return (target in text and (not required or required.issubset(_ENTITY.findall(text)))
+                    and _matches_numbers(text, numbers, comparisons))
+
+        conn.create_function("memhub_contains", 1, contains, deterministic=True)
         history = conn.execute(f"""
             SELECT v.vid, n.vid, {_WEIGHT_SQL} * 0.05 / 61.0 AS score
             FROM version n JOIN version v ON v.vid=n.supersedes JOIN memory m ON m.mid=v.mid
-            WHERE {filters} AND (instr(memhub_fold(v.title), ?) > 0
-                OR instr(memhub_fold(v.body), ?) > 0
-                OR EXISTS (SELECT 1 FROM json_each(v.tags_json) WHERE instr(memhub_fold(value),?) > 0))
-            ORDER BY score DESC, v.vid DESC LIMIT ?
-        """, (clock, *params, target, target, target, limit))
+            WHERE {filters} AND (memhub_contains(v.title) OR memhub_contains(v.body)
+                OR EXISTS (SELECT 1 FROM json_each(v.tags_json) WHERE memhub_contains(value)))
+            ORDER BY score DESC, v.vuid DESC LIMIT ?
+        """, (clock, *params, limit))
         for vid, successor, score in history:
             successors[vid] = successor
             scores[vid] = score
@@ -587,7 +857,7 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
     """, (*params, limit))}
     for vid in pinned:
         scores.setdefault(vid, 0.0)
-    selection, reasons = _rank_groups(conn, scores, successors, query, clock, limit, variant, mode)
+    selection, reasons = _rank_groups(conn, scores, successors, query, clock, limit, variant, mode, levels)
     chosen = {vid: scores[vid] for _, vid in selection}
     items = {r["vid"]: r for r in _items(conn, chosen, successors)}
     rows = []

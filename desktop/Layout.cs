@@ -90,13 +90,13 @@ internal static class Layout
     }
 
     internal static void Switch(string root, string active, string previous,
-                                bool pendingHealth = false, string rollbackPrevious = null)
+                                string pendingRoot = null, string rollbackPrevious = null)
     {
         // 独立保留上次可用版本号，active.json 丢失或被截断时也可解析。
         Atomic(Path.Combine(root, "previous.json"), new { previous = previous });
-        if (pendingHealth) {
+        if (pendingRoot != null) {
             Atomic(Path.Combine(root, "active.json"), new { active = Version(active), previous = Version(previous),
-                   pending_health = true, rollback_previous = rollbackPrevious });
+                   pending_health = true, pending_root = pendingRoot, rollback_previous = rollbackPrevious });
         } else Confirm(root, active, previous);
     }
 
@@ -111,12 +111,98 @@ internal static class Layout
         return doc.TryGetValue("pending_health", out value) && !Object.Equals(value, false);
     }
 
+    // v1.4 能识别独占升级，但不能执行迁移，也不能用旧程序指针掩盖它。
+    sealed class RecoveryBlocked : IOException
+    {
+        internal RecoveryBlocked(string message) : base(message) {}
+    }
+
+    internal static void CheckSchema(Dictionary<string, object> doc, bool manifest = false)
+    {
+        object lo, hi, schema, archive, required, exclusive;
+        doc.TryGetValue("data_schema_min", out lo);
+        doc.TryGetValue("data_schema_max", out hi);
+        bool hasSchema = doc.TryGetValue("schema_version", out schema);
+        bool hasArchive = doc.TryGetValue("archive_schema_version", out archive);
+        bool hasRequired = doc.TryGetValue("requires_exclusive_upgrade", out required);
+        bool hasExclusive = doc.TryGetValue("exclusive_migration", out exclusive);
+        if ((lo is int && (int)lo > 5) || (schema is int && (int)schema > 5)
+            || (archive is int && (int)archive > 1) || Object.Equals(required, true)
+            || Object.Equals(exclusive, true))
+            throw new RecoveryBlocked("EXCLUSIVE_MIGRATION：请退出全部客户端，用支持目标数据版本的 Setup 独占数据根，核验成对的程序和数据恢复点。禁止仅切回 v5 程序。");
+        if ((hasSchema && !Object.Equals(schema, 5)) || (hasArchive && !Object.Equals(archive, 1))
+            || ((manifest || hasRequired) && !Object.Equals(required, false))
+            || (hasExclusive && !Object.Equals(exclusive, false))
+            || ((manifest || doc.ContainsKey("data_schema_min") || doc.ContainsKey("data_schema_max"))
+                && (!(lo is int) || !(hi is int) || (int)lo < 1 || (int)hi < 5)))
+            throw new InvalidDataException("数据结构声明无效，请使用正式安装包。");
+    }
+
+    // 预检、MCP 和管理台收到相同的参数。路径本身允许包含等号。
+    internal static string[] NormalizeOptions(IEnumerable<string> args)
+    {
+        var result = new List<string>();
+        foreach (var arg in args) {
+            int eq = arg.IndexOf('=');
+            if (arg.StartsWith("--root=", StringComparison.Ordinal)
+                || arg.StartsWith("--local-app-data=", StringComparison.Ordinal)
+                || arg.StartsWith("--extract=", StringComparison.Ordinal)) {
+                result.Add(arg.Substring(0, eq));
+                result.Add(arg.Substring(eq + 1));
+            } else result.Add(arg);
+        }
+        return result.ToArray();
+    }
+
+    // 只读核验，并返回与 Python 协调目录一致的根身份。隔离夹具交由 Python 校验。
+    internal static string CheckRoot(IList<string> args, string target = null)
+    {
+        string root = null, local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        for (int i = 0; i < args.Count; ++i) {
+            if (args[i] == "--isolated") return null;
+            if (args[i] != "--root" && args[i] != "--local-app-data") continue;
+            if (i + 1 == args.Count) throw new IOException("数据目录参数缺少值。");
+            string path = Plain(args[i+1].TrimEnd('\\'));
+            if (File.Exists(path)) throw new IOException("数据路径必须为目录。");
+            if (args[i++] == "--root") root = path;
+            else local = path;
+        }
+        if (String.IsNullOrEmpty(local) && root == null) throw new IOException("缺少数据根。");
+        root = Plain((root ?? Path.Combine(local, "MemHub")).TrimEnd('\\'));
+        if (target != null && ((target + "\\").StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)
+                            || (root + "\\").StartsWith(target + "\\", StringComparison.OrdinalIgnoreCase)))
+            throw new IOException("请将程序与用户资料安装在互相独立的目录。");
+        string layout = Plain(Path.Combine(root, @"data\installation.json"));
+        if (File.Exists(layout)) CheckSchema(Read(layout));
+        using (var hash = SHA256.Create()) {
+            var key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant())))
+                                  .Replace("-", "").ToLowerInvariant();
+            var parents = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetDirectoryName(root) };
+            if (!String.IsNullOrEmpty(local)) parents.Add(local);
+            foreach (string parent in parents) {
+                string journal = Plain(Path.Combine(parent, "MemHub-Control", key + ".json"));
+                if (File.Exists(journal)) CheckSchema(Read(journal));
+            }
+            return key;
+        }
+    }
+
+    static void CheckPending(string root, Dictionary<string, object> doc, string dataKey)
+    {
+        string path = Plain(Path.Combine(root, "versions", Version(Get(doc, "active")), "MANIFEST.json"));
+        if (File.Exists(path)) CheckSchema(Read(path));
+        if (dataKey == null || (doc.ContainsKey("pending_root") && Get(doc, "pending_root") != dataKey))
+            throw new RecoveryBlocked("DATA_ROOT_REQUIRED：无法确认待恢复版本的数据根。请用原来的 --root 或 --local-app-data 核验后重试。");
+    }
+
     // 仅在持有更新锁时调用。锁内重读，避免撤销刚刚完成健康检查的切换。
-    internal static Dictionary<string, object> Recover(string root)
+    internal static Dictionary<string, object> Recover(string root, string dataKey)
     {
         string path = Path.Combine(root, "active.json");
         var doc = Read(path);
+        CheckSchema(doc);
         if (!Pending(doc)) return doc;
+        CheckPending(root, doc, dataKey);
         string stable = Version(Get(doc, "previous"));
         string previous = Get(doc, "rollback_previous");
         if (previous != null) Version(previous);
@@ -154,10 +240,8 @@ internal static class Layout
         string path = Plain(Path.Combine(folder, "MANIFEST.json"));
         if (expected != null && Hash(path) != expected) throw new InvalidDataException("清单摘要不符。");
         var doc = Read(path);
-        if (Get(doc, "version") != Version(version) || Get(doc, "channel") != "stable"
-            || !(doc["data_schema_min"] is int) || !(doc["data_schema_max"] is int)
-            || (int)doc["data_schema_min"] > 5 || (int)doc["data_schema_max"] < 5
-            || !Object.Equals(doc["requires_exclusive_upgrade"], false))
+        CheckSchema(doc, true);
+        if (Get(doc, "version") != Version(version) || Get(doc, "channel") != "stable")
             throw new InvalidDataException("版本或数据结构不兼容，请使用正式安装包。");
         var files = (Dictionary<string, object>)doc["files"];
         foreach (string name in bundle ? Entries : Required) CheckFile(folder, files, name);
@@ -174,21 +258,29 @@ internal static class Layout
 
     internal static string Select(Action<string> warn)
     {
+        string dataKey = CheckRoot(NormalizeOptions(Environment.GetCommandLineArgs()));
         string previous = null;
         try {
             var doc = Read(Path.Combine(Home, "active.json"));
+            CheckSchema(doc);
             previous = Get(doc, "previous");
             if (Pending(doc)) {
+                CheckPending(Home, doc, dataKey);
                 FileStream guard;
                 try { guard = Lock(Home); }
                 catch (IOException) { return CheckedVersion(previous); } // 更新器仍在核验，不改指针。
-                using (guard) doc = Recover(Home);
+                using (guard) doc = Recover(Home, dataKey);
                 previous = Get(doc, "previous");
             }
             return CheckedVersion(Get(doc, "active"));
-        } catch (Exception ex) {
-            if (previous == null && File.Exists(Path.Combine(Home, "previous.json")))
-                previous = Get(Read(Path.Combine(Home, "previous.json")), "previous");
+        } catch (RecoveryBlocked) { throw; }
+        catch (Exception ex) {
+            if (dataKey == null) throw;
+            if (previous == null && File.Exists(Path.Combine(Home, "previous.json"))) {
+                var info = Read(Path.Combine(Home, "previous.json"));
+                CheckSchema(info);
+                previous = Get(info, "previous");
+            }
             if (previous == null) throw new IOException("活动版本不可用，且无回退版本，请重新安装。\n" + ex.Message);
             string fallback = CheckedVersion(previous);
             warn("活动版本无法使用，已改用上一个稳定版本 " + previous + "。请运行安装程序修复。\n" + ex.Message);
@@ -224,7 +316,7 @@ internal static class Layout
 
     internal static Process Start(string file, IEnumerable<string> args)
     {
-        return Process.Start(new ProcessStartInfo(Plain(file), Args(args)) {
+        return Process.Start(new ProcessStartInfo(Plain(file), Args(NormalizeOptions(args))) {
             WorkingDirectory = Home, UseShellExecute = false, CreateNoWindow = true
         });
     }

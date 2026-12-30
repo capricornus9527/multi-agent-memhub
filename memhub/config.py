@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
+import threading
 
 from .models import HubError, invalid
 
@@ -21,6 +23,111 @@ DESKTOP_NAMES = ("MemoBridge.exe", "MemHub.exe")
 ENTRY = ROOT / "hub.py"
 WAL_LIMIT = 16 * 1024**2
 LOCK_TIMEOUT = 20.0
+PET_API_VERSION = 1
+_pet_lock = threading.Lock()
+_pet_paths = []
+_pet_manifest = None
+
+
+def builtin_pet(core):
+    entry = checked_path(core / "addons/pet/cli.py")
+    if not entry.is_file() and not checked_path(entry.with_suffix(".pyc")).is_file():
+        return False
+    manifest = core / "MANIFEST.json"
+    try:
+        manifest.lstat()
+    except FileNotFoundError:
+        return True  # 源码根没有清单，不做额外 realpath；存在时由 read 逐级检查链接。
+    from .pet_component import read
+    return read(manifest, 8 * 1024**2).get("component") != "core"
+
+
+def _pet_location(details=None, *, resource=False):
+    builtin = False
+    try:
+        builtin = builtin_pet(ROOT)
+        if builtin:
+            from .pet_component import builtin_compatible
+            return ("installed" if builtin_compatible(ROOT, details) else "incompatible"), ROOT
+        base = desktop_root(ROOT)
+        if base is None:
+            return "absent", None
+        from .pet_component import probe
+        return probe(base, details, resource=resource)
+    except (OSError, HubError, ValueError, TypeError, KeyError, SyntaxError, RecursionError):
+        from .pet_component import invalidate
+        invalidate()
+        return "broken", ROOT if builtin else None
+
+
+def _pet_stale(folder, digest):
+    loaded = sys.modules.get("addons.pet")
+    return (loaded is not None and
+            (Path(loaded.__file__).parents[2] != folder or _pet_manifest is not None and _pet_manifest != digest))
+
+
+def pet_component_status(user_root=None):
+    from .version import VERSION
+    result = dict(component_version=None, api_version=None, core_version=VERSION, core_compatible=False,
+                  verification=None, update_available=None, restart_required=False)
+    state, folder = _pet_location(result)
+    installed = state == "installed"
+    builtin = folder == ROOT
+    digest = result.pop("manifest_sha256", None)
+    if installed and not builtin:
+        result["restart_required"] = _pet_stale(folder, digest)
+    try:
+        saved = user_root is not None and data_path(user_root, "data/pet/enabled").is_file()
+    except (HubError, OSError):
+        saved = False  # 不跟随异常用户路径，也不阻断核心管理台。
+    result.update(state=state, installed=installed, builtin=builtin, version=result["component_version"],
+                  mode="builtin" if builtin else "absent" if state == "absent" else "component",
+                  saved_enabled=saved, enabled=installed and saved)
+    return result
+
+
+def pet_installed():
+    return pet_component_status()["installed"]
+
+
+def pet_root(details=None, *, resource=False):
+    """正常缺席返回 None，损坏或不兼容时给调用方明确错误。"""
+    state, folder = _pet_location(details, resource=resource)
+    if state == "broken":
+        raise HubError("PET_BROKEN", "桌宠组件指针、清单或文件校验失败，请修复组件。")
+    if state == "incompatible":
+        raise HubError("PET_INCOMPATIBLE", "桌宠组件与当前核心版本或接口不兼容。")
+    return folder
+
+
+def ensure_pet_importable(*, resource=False):
+    """入口进程各自验包。已经导入的模块不能在同一进程中混用另一版本。"""
+    global _pet_manifest
+    with _pet_lock:
+        paths = []
+        try:
+            details = {}
+            folder = pet_root(details, resource=resource and "addons.pet.web_api" in sys.modules)
+            digest = details.get("manifest_sha256")
+            if folder and folder != ROOT and _pet_stale(folder, digest):
+                raise HubError("PET_RESTART_REQUIRED", "桌宠组件已切换，请重启当前进程。")
+            if folder:
+                paths = [str(folder), str(checked_path(folder / "addons/pet/providers"))]
+                if folder != ROOT:
+                    # 孤立解释器忽略 PYTHONDONTWRITEBYTECODE；不得污染只读组件清单。
+                    sys.dont_write_bytecode = True
+                    _pet_manifest = digest
+        finally:
+            for path in _pet_paths.copy():
+                if path not in paths:
+                    if path in sys.path:
+                        sys.path.remove(path)
+                    _pet_paths.remove(path)
+        for path in reversed(paths):
+            if path not in sys.path:
+                sys.path.insert(0, path)
+                _pet_paths.append(path)
+        return folder
 
 
 def checked_path(raw):

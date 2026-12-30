@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 
-from memhub.config import PYTHON, ROOT, data_path, runtime
+from memhub.config import PYTHON, ROOT, checked_path, data_path, desktop_root, pet_root, runtime
 from memhub.models import HubError
 from memhub.platforms import validate_platform_id
 
@@ -28,6 +28,9 @@ from .protocol import (SUPPORTED_STATES, _validate_preference, clean_metadata, c
 
 _MAX_BYTES = 256 * 1024
 _TOKENS = re.compile(r"\{(python|repo|root|pool)\}")
+_PROVIDER_DIR = Path("addons/pet/providers")
+_COMPONENT = Path(__file__).resolve().parents[2]
+_SCRIPTS = {"codex_cli.py", "agy_cli.py", "workbuddy_cli.py", "qoder_cn_cli.py"}
 
 
 class _ProbePool:
@@ -156,7 +159,7 @@ def _defaults(paths):
         ("workbuddy", "WorkBuddy", "workbuddy_cli", ("--data-dir", "{root}/data/pet/workbuddy")),
         ("qoder_cn", "Qoder CN", "qoder_cn_cli", ("--data-dir", "{root}/data/pet/qoder_cn", "--no-cli")),
     ):
-        base = ("{python}", "-B", "-u", "-X", "utf8", "{repo}/addons/pet/providers/" + script + ".py",
+        base = ("{python}", "-B", "-u", "-X", "utf8", str(_COMPONENT / _PROVIDER_DIR / (script + ".py")),
                 *paths.arguments())
         args = data_args if paths.isolated else ()
         pools = ("gemini", "claude") if key == "antigravity" else ("",)
@@ -183,12 +186,67 @@ def _invalid_constant(_):
     raise ValueError("JSON 数值须为有限数")
 
 
+def _old_version(path, *, component=False):
+    from memhub.updates import _version
+    base = desktop_root(ROOT)
+    if base is None or not _version(path.name.casefold()):
+        return False
+    return path.parent == base / "versions" or component and path.parent == base / "components/pet/versions"
+
+
+def _bundled_script(arg, folder):
+    """仅识别当前组件和同一安装根下的旧版路径，不从旧目录执行代码。"""
+    path = Path(arg.replace("{repo}", str(ROOT)))
+    if not path.parent.match("addons/pet/providers"):
+        if "addons/pet/providers/" in path.as_posix().casefold():
+            raise ValueError("内置探针路径无效")
+        return None
+    name = path.name.casefold()
+    if name not in _SCRIPTS or ".." in path.parts:
+        raise ValueError("内置探针脚本无效")
+    if path.parent not in (folder, ROOT / _PROVIDER_DIR) and not _old_version(path.parents[3], component=True):
+        raise ValueError("探针不属于当前安装目录")
+    checked_path(path)
+    script = checked_path(folder / name)
+    if not script.is_file():
+        raise ValueError("内置探针不存在")
+    return script
+
+
 def _command(paths, args):
-    # 覆盖配置会整体替换默认数组。调用随程序分发的探针时仍由父进程绑定授权根。
-    folder = ROOT / "addons/pet/providers"
-    if not any((arg.lower().endswith(".py") and Path(os.path.normpath(arg.replace("{repo}", str(ROOT)))).parent == folder)
-               or arg.startswith("addons.pet.providers.") for arg in args):
+    # 自定义数组中的旧内置入口也须由父进程绑定当前解释器、授权根和隔离模式。
+    folder = _COMPONENT / _PROVIDER_DIR
+    args = list(args)
+    for index, arg in enumerate(args):
+        if arg.startswith("addons.pet.providers."):
+            script = arg.removeprefix("addons.pet.providers.") + ".py"
+            if index < 2 or args[index - 1] != "-m" or script not in _SCRIPTS:
+                raise ValueError("内置探针模块无效")
+            index -= 1
+            args[index:index + 2] = [str(checked_path(folder / script))]
+            break
+        if arg.lower().endswith(".py") and (script := _bundled_script(arg, folder)):
+            if _COMPONENT != ROOT or Path(arg.replace("{repo}", str(ROOT))) != script:
+                args[index] = str(script)
+            break
+    else:
         return tuple(args)
+
+    # 只给真正作为 Python 入口的脚本绑定授权，不能把它当成其他程序的参数。
+    flags = iter(args[1:index])
+    for flag in flags:
+        if flag == "-X" and next(flags, None) == "utf8":
+            continue
+        if flag not in ("-B", "-u", "-Xutf8", "-I", "-S", "-E", "-s"):
+            raise ValueError("内置探针的解释器参数无效")
+    if args[0] != "{python}" and Path(args[0]) != PYTHON:
+        exe = Path(args[0].replace("{repo}", str(ROOT)))
+        if (not exe.match("runtime/python.exe") or not _old_version(exe.parents[1])):
+            raise ValueError("内置探针解释器不属于当前安装目录")
+        checked_path(exe)
+        args[0] = "{python}"
+    if "-B" not in args[:index]:
+        args.insert(1, "-B")
     command = []
     pending = iter(args)
     for arg in pending:
@@ -524,6 +582,11 @@ def probe_provider(root, provider, mode="quota", pool=None, *, force=False):
                 return
             values = dict(python=str(PYTHON), repo=str(ROOT), root=str(root), pool=pool)
             argv = [_TOKENS.sub(lambda m: values[m[1]], arg) for arg in cmd]
+            # 注册表可能被长期缓存。启动独立解释器前确认活动组件未切换或损坏。
+            if _COMPONENT != ROOT and any(arg.lower().endswith(".py") and
+                                           Path(arg).parent == _COMPONENT / _PROVIDER_DIR for arg in argv):
+                if pet_root() != _COMPONENT:
+                    return
             raw = _capture(argv, paths, provider.timeout_sec, revision=revision)
             if sampling_revision(paths) == revision:
                 result = _normalize(raw, provider, mode, pool)

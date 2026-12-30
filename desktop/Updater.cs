@@ -10,6 +10,7 @@ internal static class Updater
 {
     static int Main(string[] args)
     {
+        args = Layout.NormalizeOptions(args);
         bool quiet = Array.IndexOf(args, "--quiet") >= 0;
         try {
             string stage = null, version = null, digest = null;
@@ -61,7 +62,15 @@ internal static class Updater
 
     static void Apply(string stage, string version, string digest, List<string> launch)
     {
-        var doc = Layout.Recover(Layout.Home);
+        // 在恢复旧指针、移动目录前先排除需要专用 Setup 的包。
+        string dataKey = Layout.CheckRoot(launch);
+        string target = Layout.Plain(Path.Combine(Layout.Home, "versions", version));
+        bool reuse = Directory.Exists(target);
+        bool staged = Directory.Exists(stage);
+        if (reuse) Layout.Verify(target, version, digest, false, true);
+        if (!reuse || staged) Layout.Verify(stage, version, digest, false, true);
+
+        var doc = Layout.Recover(Layout.Home, dataKey);
         string active = Layout.Version(Layout.Get(doc, "active"));
         string previous = Layout.Get(doc, "previous");
         string source = Layout.CheckedVersion(active);
@@ -71,23 +80,22 @@ internal static class Updater
         if (next.Major != current.Major || next <= current)
             throw new InvalidDataException("不支持降级、重复安装或跨主版本自动迁移。");
 
-        string target = Layout.Plain(Path.Combine(Layout.Home, "versions", version));
-        bool reuse = Directory.Exists(target);
         // 上轮可能在移动目录后、写指针前中止。只接受与本次发布逐文件一致的目录。
-        if (reuse) Layout.Verify(target, version, digest, false, true);
-        if (!reuse || Directory.Exists(stage)) {
-            Layout.Verify(stage, version, digest, false, true);
-            if (reuse) Directory.Delete(stage, true); // 本次重试下载的已核验副本。
-            else Directory.Move(stage, target);
-        }
+        if (!reuse) Directory.Move(stage, target);
+        else if (staged) Directory.Delete(stage, true);
         bool switched = false;
         try {
-            Layout.Switch(Layout.Home, version, active, true, previous);
+            Layout.CheckRoot(launch);
+            Layout.Switch(Layout.Home, version, active, dataKey, previous);
             switched = true;
             CheckStartup(target, launch);
+            Layout.CheckRoot(launch);
             Layout.Confirm(Layout.Home, version, active);
         } catch (Exception ex) {
-            if (switched) Layout.Switch(Layout.Home, active, previous);
+            if (switched) {
+                Layout.CheckRoot(launch);
+                Layout.Recover(Layout.Home, dataKey);
+            }
             if (!reuse) {
                 try { Directory.Move(target, stage); } catch (IOException) { }
             }

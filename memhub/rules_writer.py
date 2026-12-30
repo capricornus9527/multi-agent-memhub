@@ -88,7 +88,23 @@ def _finish(root, op):
         raise HubError("RULE_CONFLICT", "规则文件已变化，已停止写回")
 
 
+def _rule_path(root, name, roots):
+    path = Path(root) / name
+    known = {".gemini", ".codex", ".claude", ".cursor", ".dsh", ".workbuddy", ".antigravity", ".agents"}
+    for folder in path.parents:
+        if folder.name.casefold() not in ("skills", ".skills"):
+            continue
+        if folder.parent.name.casefold() in known or folder.parent.match(".gemini/antigravity"):
+            invalid("禁止向宿主技能目录写入规则")
+    for host, base in roots.items():
+        directory = prompts.resolve_host_layout(host).skills_dir or "skills"
+        if path.is_relative_to(Path(base) / directory):
+            invalid("禁止向宿主技能目录写入规则")
+    return path
+
+
 def _target(hub, host, workspace):
+    roots = prompts.get_prompt_roots(hub.runtime)["host_roots"]
     if workspace is not None:
         if host is not None:
             invalid("宿主与项目只能选择一个")
@@ -97,17 +113,17 @@ def _target(hub, host, workspace):
         scope = state["path_to_scope"].get(root)
         if not scope or scope in state["archived_scopes"]:
             invalid("仅接受已绑定的活跃项目目录")
-        return Path(root) / "AGENTS.md"
+        return _rule_path(root, "AGENTS.md", roots)
     layout = prompts.resolve_host_layout(host)
     if layout.rules_file is None:
         invalid("该宿主不支持通用规则写入")
-    source = prompts.get_prompt_roots(hub.runtime)["host_roots"].get(host)
+    source = roots.get(host)
     if not source:
         invalid("未绑定规则宿主")
     root = prompts.resolve_host_root_dir(source, hub_root=hub.runtime)
     if str(root).lower() in hub.local_state.project_snapshot()["path_to_scope"]:
         invalid("不能将项目目录用作全局宿主")
-    return root / layout.rules_file
+    return _rule_path(root, layout.rules_file, roots)
 
 
 def _hunks(before, after):
@@ -144,6 +160,8 @@ def _encode(raw, text):
 
 
 def _publish(hub, root, op):
+    from .skills import forbid_export
+
     path = _target(hub, op["host_id"], op["workspace_path"])
     key = op["op_id"]
     before = _read(path)
@@ -152,6 +170,16 @@ def _publish(hub, root, op):
     after = _apply_hunks(before, op)
     if _sha(after) != op["after_sha256"]:
         invalid("规则差异校验失败")
+    # 提案后可能新增候选。重建完整目标分区，包含未变的上下文和删除后相邻的行。
+    def section(raw):
+        text = raw.decode("utf-8-sig")
+        ranges = prompts.managed_ranges(text)
+        if op["zone"] == "project" and not ranges:
+            return text
+        start, end = ranges.get(op["zone"], (0, 0))
+        return text[start:end]
+
+    forbid_export(hub, section(after), before=section(before))
     if op["zone"] == "l0" and op.get("confirmed_at"):
         from .briefing import render_l0_pointer
 
@@ -261,6 +289,9 @@ def _discard_proposals(previous, keep=None):
 
 def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                      content, change="new_principle", reason, expected_sha256=None, automatic=False):
+    from .skills import forbid_export
+
+    forbid_export(hub, content)
     if change not in ("explicit", "mechanical", "routine", "redline", "authorization",
                       "cross_layer", "conflict", "new_principle", "invalid_path"):
         invalid("无效规则变更类别")

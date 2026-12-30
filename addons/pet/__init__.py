@@ -4,7 +4,11 @@ from .protocol import (
     read_config_readonly, read_state_readonly, record_mcp_activity, set_enabled,
 )
 
-__version__ = "0.1.0"
+try:
+    from .version import VERSION as __version__
+except (ImportError, SyntaxError):
+    __version__ = None  # 内置模式由核心读取版本声明并报告 broken。
+
 __all__ = (
     "__version__", "PetState", "SUPPORTED_STATES", "INTERACTION_SCRIPTS",
     "is_enabled", "read_config_readonly", "read_state_readonly", "append_event",

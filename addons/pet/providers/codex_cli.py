@@ -2,11 +2,15 @@
 import argparse
 import hashlib
 import json
+import sys
 import time
 
 if __package__:
     from . import _common
 else:
+    if sys.flags.isolated:
+        from memhub.config import ensure_pet_importable
+        ensure_pet_importable()
     import _common
 
 from addons.pet.collectors import _system_quota, read_codex_sessions

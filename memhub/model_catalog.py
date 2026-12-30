@@ -68,7 +68,7 @@ def discover(hub, platform, *, custom_id=None, refresh=False, source_identity=No
                             ORDER BY updated_at DESC LIMIT 200""", (platform,)):
                         add("observed", row[0])
             if live and platform == "workbuddy":
-                from addons.pet.providers.workbuddy_cli import _records
+                from .workbuddy_records import _records
                 for _, provider in _records(checked_path(_default_path(hub.runtime, platform, "").parent)):
                     add("observed", provider.get("model"))
             if live and platform == "dsh":
@@ -103,7 +103,7 @@ def cockpit():
 
 
 def codex_quota(hub, binary):
-    from addons.pet.collectors import _live_windows
+    from .host_readers import _live_windows
 
     runtime = hub.runtime
     profile = history_sources.default_profile(runtime, "codex")
@@ -135,7 +135,7 @@ def codex_quota(hub, binary):
 
 
 def local_health(hub, platform, model):
-    """沿用 agy_cli 和 workbuddy_cli 的窗口解析，积分消耗不能当成剩余百分比。"""
+    """仅读取实际额度窗口，积分消耗不能当成剩余百分比。"""
     if platform == "dsh":
         return dict(quota_state="quota_unexposed")
     if hub.runtime.isolated or test_host() is not None:
@@ -143,7 +143,7 @@ def local_health(hub, platform, model):
             return dict(quota_state="quota_unexposed")
         return dict(reason="隔离运行未连接余额探针")
     if platform == "antigravity":
-        from addons.pet.providers.agy_cli import read_antigravity_quota
+        from .host_readers import read_antigravity_quota
         directory = cockpit()
         if directory is None:
             return dict(quota_state="quota_unexposed")
@@ -156,7 +156,7 @@ def local_health(hub, platform, model):
             values.extend(100 - window["used_percent"] for window in windows.values())
         return dict(remaining=min(values))
     if platform == "workbuddy" and platform in Archive(hub).grants():
-        from addons.pet.providers.workbuddy_cli import _records, _usage
+        from .workbuddy_records import _records, _usage
         report = _usage(_records(checked_path(_default_path(hub.runtime, platform, "").parent)), time.time())
         values = [item["remaining_percent"] for item in report["items"]
                   if type(item.get("remaining_percent")) in (int, float)

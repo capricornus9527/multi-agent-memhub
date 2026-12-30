@@ -1,45 +1,11 @@
 """从 Codex 分页历史读取回合元数据。只查询固定列，不读取对话或工具正文。"""
-from contextlib import closing, contextmanager, ExitStack
-import os
 from pathlib import Path
 import sqlite3
 
-from addons.pet.collectors import _plain_file
-from addons.pet.protocol import clean_metadata
+from memhub.host_readers import _reader, clean_metadata
 
 
 _STATES = {"inProgress": "working", "completed": "done", "failed": "error", "interrupted": "idle"}
-
-
-@contextmanager
-def _reader(path):
-    if not _plain_file(path):
-        raise OSError("无可读数据库")
-    wal, shm, journal = (Path(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))
-    uri = path.as_uri() + "?mode=ro&readonly_shm=1"
-    with ExitStack() as stack:
-        if wal.exists() or shm.exists():
-            # Windows 的 rb 句柄不共享删除；保持原旁文件到查询结束，避免 WAL 切换。
-            # readonly_shm 让 SQLite VFS 以只读方式打开 SHM，不能创建或修改 WAL 索引。
-            for sidecar in (wal, shm):
-                if not _plain_file(sidecar):
-                    raise OSError("数据库旁文件不可用")
-                stack.enter_context(sidecar.open("rb"))
-        else:
-            if os.name == "nt":
-                import _winapi
-                handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 1, 0,
-                                            _winapi.OPEN_EXISTING, 0, 0)
-                stack.callback(_winapi.CloseHandle, handle)
-            if any(p.exists() for p in (wal, shm, journal)):
-                raise OSError("数据库日志正在切换")
-            # 已完成检查点的 WAL 库可能没有旁文件，普通 mode=ro 打开可能创建它们。
-            uri += "&immutable=1"
-        db = stack.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=0.1)))
-        db.execute("PRAGMA temp_store=MEMORY")
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("BEGIN")
-        yield db
 
 
 def _columns(db, table):

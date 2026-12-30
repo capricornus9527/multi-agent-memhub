@@ -12,6 +12,30 @@ from memhub.config import ENTRY, PYTHON, checked_path, runtime, test_host
 from .protocol import atomic_write_json, is_enabled, permission, pet_dir, read_config_readonly, set_enabled
 
 
+@contextmanager
+def _component_start():
+    """父进程从校验到发布 PID 期间排斥组件切换，子进程接票不重复加锁。"""
+    from memhub.config import ROOT, desktop_root, ensure_pet_importable
+    from memhub.db import file_lock
+    from memhub.models import HubError
+    component = Path(__file__).resolve().parents[2]
+    if component == ROOT:
+        yield
+        return
+    base = desktop_root(ROOT)
+    if base is None:
+        raise HubError("PET_BROKEN", "无法定位桌宠安装目录。")
+    try:
+        with file_lock(base / ".pet.lock", timeout=0):
+            if ensure_pet_importable() != component:
+                raise HubError("PET_RESTART_REQUIRED", "桌宠组件已切换，请重启管理台。")
+            yield
+    except HubError as exc:
+        if exc.code == "LOCK_TIMEOUT":
+            raise HubError("PET_BUSY", "桌宠组件正在变更中，请稍后重试。") from exc
+        raise
+
+
 def isolated_environment(paths):
     host = test_host()
     if not paths.isolated or host is None:
@@ -144,6 +168,7 @@ def _wait_for(root, token, *, stopping):
     raise TimeoutError("等待采样进程停止超时" if stopping else "等待采样进程就绪超时")
 
 
+@_component_start()
 def switch_pet(root, enabled, *, start_sampler=False):
     """串行执行开关、采样器操作与失败回滚，返回这次操作的配置和采样器状态。"""
     if enabled:
@@ -168,6 +193,7 @@ def switch_pet(root, enabled, *, start_sampler=False):
         return config, status
 
 
+@_component_start()
 def start_daemon(root, *, sessions_dir=None):
     if not pet_dir(root).is_dir():
         raise ValueError("请先启用桌宠")
@@ -255,6 +281,12 @@ def _active(root, token):
 
 def run_daemon_loop(root, *, sessions_dir=None, _token=None):
     """前台运行直至停用或收到停止请求；后台启动器另传实例标识。"""
+    from memhub.pet_process import lease
+    with lease(Path(__file__).resolve().parents[2], root, "daemon"):
+        return _run_daemon_loop(root, sessions_dir=sessions_dir, _token=_token)
+
+
+def _run_daemon_loop(root, *, sessions_dir=None, _token=None):
     from .collectors import collect_snapshot
     from .provider_runner import provider_session, sampling_revision
 

@@ -47,9 +47,9 @@ def read_file(base, relative):
     return path.read_bytes()
 
 
-# 旧预演 184B629E… 的 2662 个运行时相对路径及 SHA256，按本机来源逐项比对。
+# 沿用已核验的 2662 项，仅从 python312._pth 去掉旧版 providers 行。
 # 依赖或解释器变动后先复核差异，不在构建时自动接受新基线。
-RUNTIME_SHA = "2818d64f5def76afded821562c0140f53e936f7fd554fc5a6321ae863867e2ac"
+RUNTIME_SHA = "0e91225433b931a5a4f79874f72a59b31db2c0c91b1b3875543162cfe39e51e6"
 
 
 def verify_runtime(hashes):
@@ -73,9 +73,9 @@ def _runtime_candidates():
     for name in ("python.exe", "pythonw.exe", "python3.dll", "python312.dll", "vcruntime140.dll",
                  "vcruntime140_1.dll", "LICENSE.txt"):
         yield name, read_file(base, name)
-    # 独立解释器不自动加入脚本目录。内置桌宠探针允许按脚本路径直接启动。
+    # 仅挂核心。独立桌宠和脚本子进程在各自入口验证活动槽后加载。
     yield "python312._pth", (b".\nDLLs\nLib\nLib/site-packages\nLib/site-packages/win32\n"
-                             b"Lib/site-packages/win32/lib\n..\n../addons/pet/providers\n")
+                             b"Lib/site-packages/win32/lib\n..\n")
     for path in sorted((base / "DLLs").iterdir()):
         if path.suffix in (".pyd", ".dll") and not path.name.startswith(("_test", "_ctypes_test")):
             yield "DLLs/" + path.name, read_file(base, path.relative_to(base))
@@ -166,7 +166,7 @@ def compile_binaries(folder):
 
 def make_zip(folder, sdk, prebuilt=None):
     core = folder / "source.zip"
-    build(core)
+    build(core, component="core")
     extract_sdk(folder, sdk)
     if prebuilt is None:
         compile_binaries(folder)
@@ -202,11 +202,12 @@ def make_zip(folder, sdk, prebuilt=None):
         for name, data in runtime_files():
             add_version("runtime/" + name, data)
         version_files = {name.removeprefix(PREFIX): value for name, value in hashes.items()}
-        add(PREFIX + "MANIFEST.json", _manifest(dict(version=VERSION, files=version_files)))
+        add(PREFIX + "MANIFEST.json", _manifest(dict(version=VERSION, files=version_files), component="core"))
         for name in ENTRIES:
             add(name, (folder / name).read_bytes())
         add("active.json", json.dumps(dict(active=VERSION, previous=None)).encode())
-        archive.writestr(zipfile.ZipInfo("MANIFEST.json"), _manifest(dict(version=VERSION, files=hashes)))
+        archive.writestr(zipfile.ZipInfo("MANIFEST.json"), _manifest(dict(version=VERSION, files=hashes),
+                                                                    component="core"))
     with zipfile.ZipFile(target) as check:
         if (len({name.casefold() for name in check.namelist()}) != len(hashes) + 1 or
                 any(sha256(check.read(name)).hexdigest() != digest for name, digest in hashes.items())):
@@ -227,21 +228,27 @@ def provenance():
              *("desktop/" + source for source in ENTRIES.values()),
              "desktop/app.manifest",
              "tools/build_desktop.py", "tools/release_check.py", "memhub/web_assets/icon.ico",
-             "memhub/version.py"]
+             "memhub/version.py", "memhub/config.py", "memhub/pet_component.py"]
     return dict(version=VERSION, channel=CHANNEL, python=sys.version.split()[0], architecture="x64",
                 compiler=CSC.name, compiler_sha256=sha256(CSC.read_bytes()).hexdigest(),
                 sdk=SDK, sdk_sha256=SDK_SHA, runtime_sha256=RUNTIME_SHA, **COMPATIBILITY,
                 sources={name: sha256((ROOT / name).read_bytes()).hexdigest() for name in files})
 
 
+def check_core_output(folder):
+    if os.path.lexists(folder / "MemoBridge-pet.zip"):
+        raise ValueError("发现旧版 MemoBridge-pet.zip，禁止混用发行目录，请换用干净的输出目录。")
+
+
 def write_checksums(folder):
+    check_core_output(folder)
     # 第二次签名只允许安装器摘要变化。便携包与清单必须仍属于原构建。
     record = json.loads(read_file(folder, "BUILD.json"))
     setup = "MemoBridge-Setup.exe"
-    hashes = {name: sha256(read_file(folder, name)).hexdigest()
-              for name in (setup, "MemoBridge-portable.zip", "MANIFEST.json")}
+    names = [setup, "MemoBridge-portable.zip", "MANIFEST.json"]
+    hashes = {name: sha256(read_file(folder, name)).hexdigest() for name in names}
     for name, digest in hashes.items():
-        if name != setup and record["outputs"][name] != digest:
+        if name != setup and record["outputs"].get(name) != digest:
             raise ValueError(f"构建产物已变化 {name}")
     with tempfile.TemporaryDirectory(dir=folder) as temp:
         if record["outputs"][setup] != hashes[setup]:
@@ -270,17 +277,18 @@ def main():
     if (args.compile_binaries_only or args.prebuilt_binaries_dir) and not args.output_dir:
         parser.error("分段构建须指定 --output-dir")
     if (sys.version_info[:3] != (3, 12, 3) or sys.maxsize < 2**32 or
-            Path(sys.executable) != ROOT / ".venv/Scripts/python.exe" or metadata.version("mcp") != "2.3.0"):
+            not Path(sys.executable).samefile(ROOT / ".venv/Scripts/python.exe") or metadata.version("mcp") != "2.3.0"):
         raise SystemExit("请使用已核验的项目环境")
     sdk = ROOT / ".build/webview2/sdk.nupkg"
     if not sdk.is_file() or sha256(sdk.read_bytes()).hexdigest() != SDK_SHA:
         raise SystemExit(f"缺少已核验的 Microsoft.Web.WebView2 {SDK}，请参阅 desktop/README.md")
     output = args.output_dir or ROOT / "dist"
+    if output.resolve() != output or output.is_junction():
+        raise ValueError("不允许重定向发行目录")
+    check_core_output(output)
     if args.output_dir and output.exists():
         raise ValueError("隔离输出目录已存在，保留原件")
     record = provenance()
-    if output.resolve() != output or output.is_junction():
-        raise ValueError("不允许重定向发行目录")
     with tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-desktop-") as temp:
         folder = Path(temp)
         if args.compile_binaries_only:
@@ -303,17 +311,20 @@ def main():
                              for name in (*ENTRIES, PREFIX + WINDOW)}
         with zipfile.ZipFile(portable) as archive:
             manifest = archive.read("MANIFEST.json")
+        check_core_output(output)
         output.mkdir(exist_ok=args.output_dir is None)
         (folder / "MANIFEST.json").write_bytes(manifest)
         (folder / "MANIFEST.json").replace(output / "MANIFEST.json")
         record["outputs"]["MANIFEST.json"] = sha256(manifest).hexdigest()
-        for file in (portable, folder / "MemoBridge-Setup.exe"):
+        products = [portable, folder / "MemoBridge-Setup.exe"]
+        for file in products:
             name = "MemoBridge-portable.zip" if file == portable else file.name
             digest = sha256(file.read_bytes()).hexdigest()
             record["outputs"][name] = digest
             file.replace(output / name)
             print(name, digest)
         (output / "BUILD.json").write_text(json.dumps(record, sort_keys=True, indent=2), encoding="utf-8")
+        write_checksums(output)
 
 
 if __name__ == "__main__":

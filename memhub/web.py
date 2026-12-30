@@ -25,7 +25,7 @@ from urllib.parse import parse_qsl
 from . import external_agent, launcher, platforms, portable, prompts, tunnel_manager
 from .catalog import Catalog
 from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
-from .config import checked_path, data_path, test_host
+from .config import checked_path, data_path, ensure_pet_importable, pet_component_status, test_host
 from .coordination import read_state, save_state
 from .context_pack import attachment_revision, prepare_outbound, redact_outbound_text, web_brief
 from .db import SCHEMA_VERSION, file_lock
@@ -59,10 +59,12 @@ _STATUS = {
     "SNAPSHOT_RECLAIMED": 410, "RETENTION_BLOCKED": 409,
     "INVALID_STATE": 409, "INVALID_SNAPSHOT": 422, "CLOUD_SYNCING": 503, "CLOUD_IO_ERROR": 503,
     "MULTIPLE_HEADS": 409, "DEVICE_RETIRED": 409,
-    "RECOVERY_REQUIRED": 409,
+    "RECOVERY_REQUIRED": 409, "PET_BROKEN": 409, "PET_INCOMPATIBLE": 409, "PET_RESTART_REQUIRED": 409,
     "RULE_CONFLICT": 409, "CLI_REVERIFY_REQUIRED": 409, "NOT_ENABLED": 404,
     "UNAVAILABLE": 503, "CLI_ERROR": 502, "CANCELLED": 499, "TIMEOUT": 504,
+    "UPDATE_PAGE_LIMIT": 409, "PET_SCAN_LIMIT": 409,
     "UPDATE_CONNECTION": 503, "UPDATE_TIMEOUT": 504, "UPDATE_HTTP": 502,
+    "PET_BUSY": 503, "PET_BUILTIN": 409, "PET_HEALTH": 409,
     "UPDATE_CHECKSUM": 422, "UPDATE_EXTRACT": 422, "UPDATE_SWITCH": 503,
 }
 
@@ -95,7 +97,8 @@ _LOCAL_PARAMS = {
 _UI_THEMES = ("auto", "light", "dark")
 _V12_PARAMS = {
     "conversation_archive": {"action", "q", "scope", "platform", "date_from", "date_to",
-                             "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn"},
+                             "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn",
+                             "text_offset", "max_bytes", "revision"},
     "about_me": {"mid", "cid"},
     "steward": {"action", "platform", "source_identity", "task_id", "cid", "op_id"},
     "platform_migrate": {"source", "target"},
@@ -308,10 +311,12 @@ def _overview(server):
                    (SELECT count(*) FROM sync_conflict WHERE resolved_at IS NULL)
         """).fetchone()
     active_handoffs = sum(s["active_handoff_count"] for s in scopes if s["archived_at"] is None)
+    pet = server.pet_status()
     return dict(memories=sum(kinds.values()), versions=versions, scopes=scopes, kinds=kinds, actors=actors,
                 conflicts=conflicts, pending=pending, views_dir=str(hub.root / "views"),
                 open_sync_conflicts=sync_conflicts, active_handoff_count=active_handoffs,
-                app_mode=server.auto_exit, writable=bool(hub._writable), csrf_token=server.csrf_token)
+                pet_installed=pet["installed"], pet_component=pet, app_mode=server.auto_exit,
+                writable=bool(hub._writable), csrf_token=server.csrf_token)
 
 
 def _memories(hub, args):
@@ -1131,9 +1136,13 @@ def _archive_view(hub, args):
     if action == "chapter":
         seq = _query_int(args, "chapter_seq")
         turn = _query_int(args, "around_turn")
+        page = {key: _query_int(args, key) for key in ("offset", "text_offset", "max_bytes") if key in args}
+        page["limit"] = _query_int(args, "limit", 50)
+        page["revision"] = args.pop("revision", None)
         if args.keys() != {"cid"}:
             invalid("请指定档案编号")
-        return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn, include_deleted=include)
+        return archive.conversation_chapter(line(args["cid"], "cid"), seq, around_turn=turn,
+                                            include_deleted=include, **page)
     limit = _limit(_query_int(args, "limit", 30))
     offset = _query_int(args, "offset", 0)
     if action == "recent" and args.keys() <= {"scope", "platform"} and not include and not offset:
@@ -1167,10 +1176,10 @@ def _archive_view(hub, args):
 
 
 def _archive_search_page(archive, query, where, values, lower, upper, limit, offset):
+    from . import archive_index
     from .archive import _COLUMNS, _public
-    from .search import _queries
 
-    terms, tri, _, _ = _queries(line(query, "query", 512))
+    query, terms, tri = archive_index.archive_queries(line(query, "query", 512))
     if lower:
         where += " AND h.ended_at>=?"
         values.append(lower)
@@ -1180,17 +1189,23 @@ def _archive_search_page(archive, query, where, values, lower, upper, limit, off
     if not archive.path.exists():
         return []
     scores, hits = defaultdict(float), {}
+    columns = "h.chid,c.scope,c.cwd,c.title_display"
     with archive._read() as db:
         for table, match in (("archive_fts_terms", terms), ("archive_fts_tri", tri)):
             if not match:
                 continue
-            rows = db.execute(f"""SELECT h.chid,c.scope,c.cwd,c.title_display FROM {table}
+            rows = db.execute(f"""SELECT {columns} FROM {table}
                 JOIN chapters h ON h.chid={table}.rowid JOIN conversations c ON c.cid=h.cid
                 WHERE {table} MATCH ? AND {where}
                 ORDER BY bm25({table}),h.started_at DESC,h.chid""", [match, *values])
             for rank, row in enumerate(rows, 1):
                 scores[row["chid"]] += 1 / (60 + rank)
                 hits[row["chid"]] = row
+        # Web 分页不截断候选池。-1 使 SQLite LIMIT 不设上限。
+        extra = columns + ",h.generated_by,h.keywords_json,h.summary"
+        for rank, row in enumerate(archive_index.extra_hits(db, extra, where, values, query, -1), 1):
+            scores.setdefault(row["chid"], 1 / (60 + rank))
+            hits.setdefault(row["chid"], row)
         ranked = sorted(scores, key=scores.get, reverse=True)
         counts = Counter()
 
@@ -1202,12 +1217,24 @@ def _archive_search_page(archive, query, where, values, lower, upper, limit, off
 
         # 项目间轮取，完整排序后再切页。后续页沿用同一排序，避免候选池扩大导致重复。
         ranked.sort(key=project_rank)
-        page = ranked[offset:offset + limit + 1]
-        return [dict(_public(row), score=scores[row["chid"]]) for row in db.execute(f"""
-            SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,h.start_seq,h.end_seq,h.started_at,h.ended_at
-            FROM json_each(?) AS page JOIN chapters h ON h.chid=page.value
-            JOIN conversations c ON c.cid=h.cid ORDER BY page.key
-        """, (json.dumps(page),))]
+        page = []
+        for chid in ranked:
+            row = db.execute(f"""SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,
+                h.start_seq,h.end_seq,h.started_at,h.ended_at,h.generated_by,h.keywords_json,h.summary
+                FROM chapters h JOIN conversations c ON c.cid=h.cid WHERE h.chid=?""", (chid,)).fetchone()
+            basis = archive_index.match_basis(db, row, query)
+            if not basis:
+                continue
+            if offset:
+                offset -= 1
+                continue
+            item = _public(row)
+            for field in ("generated_by", "keywords_json", "summary"):
+                del item[field]
+            page.append(dict(item, score=scores[chid], **basis))
+            if len(page) > limit:
+                break
+        return page
 
 
 def _project_rules(hub, args):
@@ -1247,12 +1274,43 @@ def _about_view(hub, args):
     return _timeline(hub, value)
 
 
+def _backup_schedule(hub):
+    # Cloud.config 同时开启未加密快照。加密备份单独记住用户选择，绝不隐式开启明文推送。
+    return data_path(hub.db.directory, "encrypted_schedule.json")
+
+
+def _scheduled_backup(hub):
+    from .archive_backup import _root
+    path = _backup_schedule(hub)
+    if not path.exists():
+        return
+    with file_lock(path.with_suffix(".lock"), timeout=0):
+        schedule = read_state(path) or {}
+        if not schedule.get("enabled"):
+            return
+        stamp = now()
+        if datetime.fromisoformat(stamp) - datetime.fromisoformat(schedule["checked"]) < timedelta(hours=1):
+            return
+        try:
+            root = _root(hub, schedule["directory"])
+            if not (root / "manifest.enc").is_file():
+                raise OSError("备份目录离线或清单缺失")
+            hub.backup_machine(str(root.parent))
+        except (OSError, HubError, ValueError, KeyError, sqlite3.Error):
+            schedule.update(failed=True)
+        else:
+            schedule.update(failed=False, last_success=stamp)
+        save_state(path, dict(schedule, checked=stamp))
+
+
 def _backup_status(hub, args):
     from . import archive_backup, retention
     pending = read_state(data_path(hub.db.directory, "pending_rebind.json"))
     configured = hub.local_state.read_readonly().get("cloud_dir")
-    directory = args.get("cloud_dir") or configured
+    schedule = read_state(_backup_schedule(hub)) or {}
+    directory = args.get("cloud_dir") or schedule.get("directory") or configured
     state = dict(configured=bool(directory), directory=directory, pending_rebind=pending,
+                 automatic=schedule, legacy_directory=configured,
                  key_configured=False, backed_up=False, clock=0, retention=None)
     if directory:
         root = archive_backup._root(hub, directory)
@@ -1410,6 +1468,11 @@ def _backup_write(hub, body):
     args = _confirmed(hub, body)
     action = body.get("action")
     cloud = Cloud(hub)
+    if action == "pause_auto" and not args:
+        path = _backup_schedule(hub)
+        with file_lock(path.with_suffix(".lock")):
+            save_state(path, dict(read_state(path) or {}, enabled=False))
+        return dict(status="paused")
     if action in ("retention_enable", "retention_disable") and not args:
         if action == "retention_enable" and not retention.run(cloud)["verified_recovery"]:
             raise HubError("RETENTION_BLOCKED", "请先通过当前云盘的沙箱恢复演练")
@@ -1430,7 +1493,7 @@ def _backup_write(hub, body):
                 pending["status"] = "complete"
             save_state(path, pending)
         return dict(status=pending["status"], scope=scope, pending_rebind=pending)
-    if action not in ("set_key", "backup", "verify", "restore"):
+    if action not in ("start_auto", "set_key", "backup", "verify", "restore"):
         invalid("未知换机备份操作")
     allowed = {"cloud_dir", "secret", "target_root"}
     if action in ("verify", "restore"):
@@ -1440,7 +1503,8 @@ def _backup_write(hub, body):
     expected_clock = args.get("expected_clock", 0)
     if type(expected_clock) is not int or expected_clock < 0:
         invalid("expected_clock 必须为非负整数")
-    directory = args.get("cloud_dir", hub.local_state.read_readonly().get("cloud_dir"))
+    default = (read_state(_backup_schedule(hub)) or {}).get("directory")
+    directory = args.get("cloud_dir", default or hub.local_state.read_readonly().get("cloud_dir"))
     if not directory:
         raise HubError("NOT_CONFIGURED", "请先选择备份目录")
     directory = line(directory, "cloud_dir", 4096)
@@ -1449,6 +1513,18 @@ def _backup_write(hub, body):
             not isinstance(secret, str) or not secret.strip() or len(secret.encode("utf-8")) > 1024):
         invalid("请输入换机口令或离线恢复码")
     try:
+        if action == "start_auto":
+            path = _backup_schedule(hub)
+            with file_lock(path.with_suffix(".lock")):
+                folder = cloud._directory(dict(cloud_dir=directory))
+                report = hub.backup_machine(str(folder), secret)
+                stamp = now()
+                try:
+                    save_state(path, dict(enabled=True, directory=str(folder), checked=stamp, last_success=stamp))
+                except (OSError, HubError):
+                    # 首次生成的离线恢复码只能返回一次。
+                    report["schedule_error"] = True
+                return report
         if action in ("backup", "set_key"):
             return hub.backup_machine(directory, secret)
         if action == "verify":
@@ -1463,6 +1539,8 @@ def _steward_view(hub, args):
     from . import model_catalog, patrols, rules_writer, steward
     from .dreaming import Dreaming
     action = args.pop("action", None)
+    if action == "recommend" and not args:
+        return steward.recommend(hub)
     if action == "models" and "platform" in args and args.keys() <= {"platform", "source_identity"}:
         return model_catalog.discover(hub, **args)
     if action == "patrol_logs" and args.keys() <= {"task_id"}:
@@ -1496,15 +1574,51 @@ def _steward_view(hub, args):
                                     for item in external_agent.list_proposals(hub)],
                 external_recent=external_agent.list_recent(hub)[:20])
     data["hosts"] = [{"id": k, "name": v["name"], "models": k in model_catalog.PLATFORMS}
-                     for k, v in platforms._read(hub.root).items()]
+                     for k, v in (platforms._HOST_DEFAULTS | platforms._read(hub.root)).items()]
     return data
 
 
+def _skill_write(hub, route, key, body):
+    from . import skills, steward
+
+    if route == "skill_match":
+        if body.keys() != {"scope", "task_family", "environment"} or not isinstance(body["environment"], dict):
+            invalid("预览需要项目、任务族和环境")
+        return dict(items=skills.preview(hub, **body))
+    params = _confirmed(hub, body)
+    if "action" in body:
+        invalid("请使用指定的候选操作")
+    if route == "skills":
+        required = {"scope", "title", "task_family", "environment", "body", "sources", "generator"}
+        if params.keys() - {"risk", "review_after"} != required:
+            invalid("请检查项目、来源、任务族和候选内容")
+        return steward.skill_candidate(hub, **params)
+    if route == "skill_edit" and params.keys() == {"revision", "body"}:
+        return skills.edit(hub, key, **params)
+    if params.keys() == {"revision"}:
+        if route == "skill_approve":
+            return skills.approve(hub, key, confirm=True, **params)
+        if route in ("skill_reject", "skill_withdraw"):
+            return skills.dismiss(hub, key, action=route.removeprefix("skill_"), **params)
+    invalid("只接受当前修订和操作所需字段")
+
+
 def _write(server, route, key, body):
+    if route == "skills" or route.startswith("skill_"):
+        return _skill_write(server.hub, route, key, body)
     if route == "conversation_archive":
         return _archive_write(server.hub, body)
     if route in ("platform_matrix", "platform_migrate"):
         return _platform_write(server.hub, route, body)
+    if route == "platform_connect":
+        from .platform_sync import connect_platform
+        params = _confirmed(server.hub, body)
+        action = body.get("action")
+        if ((action in ("preview", "verify") and params.keys() == {"host"})
+                or (action == "apply" and params.keys() == {"host", "revision"})):
+            return connect_platform(server.hub, platforms.validate_platform_id(params["host"]), action,
+                                    revision=params.get("revision"), confirm=True)
+        invalid("请先预览，再确认接入配置")
     if route == "platform_roots":
         return _platform_roots(server.hub, body)
     if route == "platform_external":
@@ -1561,6 +1675,8 @@ def _write(server, route, key, body):
             hub.archive.conversation_chapter(params["cid"])
             titles = TitlePatrol(hub)
             return titles.set_locked(**params) if action == "title_lock" else titles.undo(**params)
+        if action == "enable_standard" and params.keys() == {"platform"}:
+            return steward.enable_standard(hub, platform=params["platform"], confirm=True)
         if action == "configure_groups" and params and params.keys() <= {"builtin", "models"}:
             return steward.configure_groups(hub, **params)
         if (action == "discover" and "platform" in params
@@ -1592,6 +1708,16 @@ def _write(server, route, key, body):
         if action == "idle" and hub._writable:
             result["background"] = hub.steward_tick()
         return result
+    if route == "pet_component":
+        options = _confirmed(server.hub, body)
+        action = body.get("action")
+        if action == "install_local" and options.keys() in ({"path"}, {"path", "sha256"}):
+            return server.manage_pet(action, path=options["path"], sha256_digest=options.get("sha256"))
+        if action == "install_online" and options.keys() in (set(), {"version"}):
+            return server.manage_pet(action, **options)
+        if action in ("check", "uninstall") and not options:
+            return server.manage_pet(action)
+        invalid("桌宠组件操作或参数无效")
     if route == "pet":
         from addons.pet.web_api import write
         return write(server.hub.root, body)
@@ -1612,6 +1738,9 @@ def _write(server, route, key, body):
             invalid("须同时提供请求编号和版本标识")
         with hub.db.read_strict() as conn:
             return verify_version(conn, line(body["request_id"], "request_id"), body["vuid"])
+    if route in ("private_draft", "promote", "move-scope") and "body" in body:
+        from .skills import forbid_export
+        forbid_export(hub, body["body"])
     if route == "private_draft":
         fields = {"scope", "kind", "slot", "title", "body", "source", "request_id", "confirm"}
         if (body.keys() - {"force"} != fields or body["confirm"] is not True
@@ -1714,6 +1843,15 @@ def _write(server, route, key, body):
         return undo_inbox_batch(hub.runtime, body["batch_id"], desktop_dir=server.desktop_dir,
                                 on_conflict=body.get("on_conflict", "error"))
     if route == "import_apply":
+        from .importer import parse_import_payload
+        from .skills import forbid_export
+
+        # 导入逐条提交。先按同一解析规则核对整批，避免遇到试验条目前已经写入前缀。
+        for item in parse_import_payload(body):
+            if item.keys() & {"skill_id", "skill_revision", "revision_digest"}:
+                invalid("技能试验对象不能导入正式记忆")
+            if item.get("body") is not None:
+                forbid_export(hub, item["body"])
         return hub.apply_import(body)
     if route in ("promote", "move-scope"):
         required = {"expected_vuid", "target_scope"}
@@ -1821,6 +1959,16 @@ class _Server(ThreadingHTTPServer):
         self.desktop_host = desktop_host
         self.update_pending = False
         self.update_progress = {}
+        self.pet_progress = {}
+        self.pet_latest = None
+        self.pet_incompatible = None
+        self.pet_restart = False
+        self.pet_pending = False
+        self.pet_warnings = []
+        if hub._writable:
+            from .pet_install import recover
+            with suppress(HubError):
+                self.pet_warnings = recover(hub.runtime)
         self.cleanup_message = ""
         self.cleanup_busy_sources = []
         self.startup_update_cleanup = False
@@ -1875,6 +2023,55 @@ class _Server(ThreadingHTTPServer):
                 with suppress(HubError, OSError, sqlite3.Error):
                     history.refresh(scope=scope, force=False)
 
+    def pet_status(self):
+        from .updates import _version, progress_state
+        result = pet_component_status(self.hub.root)
+        with self.condition:
+            result.update(progress=dict(progress_state(), **self.pet_progress),
+                          latest_version=self.pet_latest, latest_incompatible=self.pet_incompatible,
+                          warnings=list(self.pet_warnings))
+            if self.pet_latest:
+                result["update_available"] = _version(self.pet_latest) > _version(result["component_version"])
+            if self.pet_restart:
+                result["restart_required"] = True
+        return result
+
+    def manage_pet(self, action, **options):
+        from . import pet_install, updates
+        with self.condition:
+            if self.pet_pending or self.update_pending:
+                raise HubError("PET_BUSY", "桌宠组件正在变更中，请稍后重试。")
+            self.pet_pending = True
+            self.pet_progress = updates.progress_state()
+
+        def progress(snapshot):
+            with self.condition:
+                self.pet_progress = snapshot
+
+        try:
+            result = pet_install.manage(self.hub.runtime, action, progress=progress, **options)
+            with self.condition:
+                if "latest_version" in result:
+                    self.pet_latest = result["latest_version"]
+                    self.pet_incompatible = result["latest_incompatible"]
+                if result["changed"]:
+                    self.pet_restart = result["restart_required"]
+                    self.pet_start_error = None
+                self.pet_warnings = result["warnings"]
+            return self.pet_status()
+        except HubError as exc:
+            with self.condition:
+                if action in ("check", "install_online"):
+                    self.pet_latest = self.pet_incompatible = None
+                if hasattr(exc, "restart_required"):
+                    self.pet_restart = exc.restart_required
+                    self.pet_warnings = exc.warnings
+                self.pet_progress.update(stage="failed", error_code=exc.code, error_detail=exc.message, speed_bps=0)
+            raise
+        finally:
+            with self.condition:
+                self.pet_pending = False
+
     def updates(self, action="status", **options):
         from . import updates
         paths = self.hub.runtime
@@ -1882,7 +2079,7 @@ class _Server(ThreadingHTTPServer):
             if not self.desktop_host:
                 raise HubError("FORBIDDEN", "请通过 MemoBridge.exe 打开管理台后再更新")
             with self.condition:
-                if self.update_pending:
+                if self.update_pending or self.pet_pending:
                     raise HubError("CONFLICT", "正在下载或重启，请稍候")
                 self.update_pending = True
                 self.update_progress = updates.progress_state()
@@ -1966,6 +2163,10 @@ class _Server(ThreadingHTTPServer):
         from . import steward
         while not self.steward_stop.wait(self.steward_interval):
             with suppress(HubError), self.activity():
+                try:
+                    _scheduled_backup(self.hub)
+                except Exception as exc:
+                    _log_failure("加密自动备份", exc)
                 try:
                     self.hub.steward_tick(cancel_event=self.steward_stop)
                 except Exception as exc:
@@ -2054,6 +2255,7 @@ class _Server(ThreadingHTTPServer):
 
 _ROUTES = {
     "/api/pet": ("pet", "GET, POST"),
+    "/api/pet/component": ("pet_component", "GET, POST"),
     "/api/pet/providers": ("pet_providers", "GET"),
     "/api/roundtable/appearance": ("rt_appearance", "GET, POST"),
     "/api/roundtable/seats": ("rt_seats", "GET"),
@@ -2084,6 +2286,8 @@ _ROUTES = {
     "/api/catalog/open": ("catalog_open", "POST"),
     "/api/ui-prefs": ("ui_prefs", "GET, POST"),
     "/api/steward": ("steward", "GET, POST"),
+    "/api/skills": ("skills", "GET, POST"),
+    "/api/skills/match": ("skill_match", "POST"),
     "/api/archive": ("conversation_archive", "GET, POST"),
     "/api/about-me": ("about_me", "GET"),
     "/api/platforms/matrix": ("platform_matrix", "GET, POST"),
@@ -2091,6 +2295,7 @@ _ROUTES = {
     "/api/platforms/external": ("platform_external", "POST"),
     "/api/platforms/tunnel": ("platform_tunnel", "GET, POST"),
     "/api/settings/tray-startup": ("tray_startup", "GET, POST"),
+    "/api/platforms/connect": ("platform_connect", "POST"),
     "/api/platforms/roots": ("platform_roots", "POST"),
     "/api/platforms/probe": ("platform_probe", "POST"),
     "/api/platforms/migrate": ("platform_migrate", "GET, POST"),
@@ -2130,6 +2335,10 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/skills/([0-9a-f]{32})", "skill_detail", "GET"),
+    (r"/api/skills/([0-9a-f]{32})/preview", "skill_preview", "GET"),
+    *((r"/api/skills/([0-9a-f]{32})/" + action, "skill_" + action, "POST")
+      for action in ("edit", "reject", "withdraw", "approve")),
     (r"/api/pet/(.+)", "pet_resource", "GET"),
     (r"/api/roundtable/meetings/([0-9a-f]{32})/ingest", "rt_ingest", "POST"),
     (r"/api/roundtable/meetings/([0-9a-f]{32})/interject", "rt_interject", "POST"),
@@ -2327,6 +2536,15 @@ class _Handler(BaseHTTPRequestHandler):
                 data = rule_slimming(hub, redact=_config_label)
             elif route == "steward":
                 data = _steward_view(hub, args)
+            elif route == "skills":
+                from .skills import list_candidates
+                data = dict(items=list_candidates(hub))
+            elif route in ("skill_detail", "skill_preview"):
+                from .skills import details
+                data = details(hub, key)
+                if route == "skill_preview":
+                    data = {k: data[k] for k in ("revision", "content_hash", "status", "sources_valid",
+                                                "summary", "receipts", "approval")}
             elif route == "conversation_archive":
                 data = _archive_view(hub, args)
             elif route == "project_rules":
@@ -2354,11 +2572,13 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _read_ui_prefs(hub.root)
             elif route == "updates":
                 data = server.updates()
-            elif route == "pet":
-                from addons.pet.web_api import overview
-                data = overview(hub.root)
-                if getattr(server, "pet_start_error", None):
-                    data["start_error"] = server.pet_start_error
+            elif route in ("pet_component", "pet"):
+                data = server.pet_status()
+                if route == "pet" and data["installed"] and not data["restart_required"] and ensure_pet_importable():
+                    from addons.pet.web_api import overview
+                    data = dict(overview(hub.root), **data)
+                    if getattr(server, "pet_start_error", None):
+                        data["start_error"] = server.pet_start_error
             elif route == "pet_providers":
                 from addons.pet.provider_runner import provider_catalog
                 data = provider_catalog(hub.root)
@@ -2385,7 +2605,7 @@ class _Handler(BaseHTTPRequestHandler):
             if re.search(r"%(?![a-fA-F0-9]{2})", query):
                 invalid("查询参数编码无效")
             pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict",
-                              max_num_fields=64 if route == "context_pack" else 8)
+                              max_num_fields={"context_pack": 64, "conversation_archive": 9}.get(route, 8))
             args = _unique(pairs, repeated="playbook" if route == "context_pack" else None)
         except ValueError:
             invalid("查询参数无效")
@@ -2406,6 +2626,11 @@ class _Handler(BaseHTTPRequestHandler):
             invalid("不支持额外查询参数")
         if route in _V12_PARAMS and args.keys() - _V12_PARAMS[route]:
             invalid("不支持的查询参数")
+        if route in ("pet_providers", "pet_resource") or route == "pet" and writing:
+            if server.pet_pending and writing:
+                raise HubError("PET_BUSY", "桌宠组件正在变更中，请稍后重试。")
+            if not ensure_pet_importable(resource=route == "pet_resource"):
+                raise HubError("NOT_FOUND", "未安装桌宠组件。")
         if route == "import_preview":
             body = self._body(route)
             server.hub.local_state.read_readonly()
@@ -2516,7 +2741,7 @@ def _autostart(server, root, enabled=True):
                     break
                 if monotonic() >= deadline or server.stop_event.wait(0.5):
                     return
-        if enabled:
+        if enabled and ensure_pet_importable():
             _start_pet_desktop(root)
     except Exception:
         server.pet_start_error = "浮窗未能自动启动，请在办公区核对设置或手动重试。"
@@ -2546,9 +2771,13 @@ def serve(hub, port=0, *, open_browser=False, app_mode=False, idle_grace=3.0,
         server.startup_update_cleanup = desktop_root(hub.runtime.install_root) is not None
         enabled = False
         if autostart_pet:
-            with suppress(Exception):
-                from addons.pet.protocol import is_enabled, permission
-                enabled = is_enabled(hub.root) and permission(hub.root, "background")
+            try:
+                if ensure_pet_importable():
+                    from addons.pet.protocol import is_enabled, permission
+                    enabled = is_enabled(hub.root) and permission(hub.root, "background")
+            except Exception as exc:
+                _log_failure("读取桌宠启动设置", exc)
+                server.pet_start_error = "桌宠组件或配置异常，请在办公区检查。"
         if enabled or server.startup_update_cleanup:
             threading.Thread(target=_autostart, args=(server, hub.root, enabled), daemon=True).start()
         server.serve_forever()

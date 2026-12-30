@@ -346,8 +346,8 @@
         data = next;
         render();
       }).catch(function (err) { if (seq === reading) notice(err.message); }).then(function () {
-        if (!alive || reading !== seq || pendingWrites) return;
-        const delay = data && data.enabled ? Math.max(0.5, Number(data.config.poll_interval_sec) || 2) : 5;
+        if (!alive || reading !== seq || pendingWrites || !data || !data.enabled) return;
+        const delay = Math.max(0.5, Number(data.config.poll_interval_sec) || 2);
         timer = setTimeout(refresh, Math.min(300000, delay * 1000));
       });
     }
@@ -357,6 +357,12 @@
       pendingWrites++;
       writes = writes.then(function () {
         return api('/api/pet', body).then(function (res) {
+          if (alive && body.action === 'disable' && data) {
+            clearTimeout(timer);
+            data.enabled = data.config.enabled = false;
+            if (res.daemon) data.daemon = res.daemon;
+            render();
+          }
           if (alive && accepted) accepted(res);
           if (message) notice(message);
         }).catch(function (err) { notice(err.message); });

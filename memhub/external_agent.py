@@ -13,7 +13,8 @@ import uuid
 
 from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, local_app_data_path
 from .context_pack import filter_outbound_rows, redact_outbound_text
-from .search import OUTBOUND_SQL, tombstone_sql
+from .budget import fold_text
+from .search import OUTBOUND_SQL, _MACHINE_SLOTS, _PERSONAL_SLOTS, tombstone_sql
 from .coordination import read_state, save_state
 from .db import file_lock
 from .models import (HubError, KINDS, REQUIRED_SLOT, compact, evidence_json, invalid, is_uuid4,
@@ -42,13 +43,28 @@ _TARGET = {"mid", "expected_vuid", "expected_meta"}
 _FIELDS = {"create": set(_EDIT) | {"kind", "slot"}, "revise": set(_EDIT) | _TARGET,
            "withdraw": _TARGET | {"reason"}}
 _HEAD = "FROM memory m JOIN current_version v USING(mid)"
-_ACTIVE = f"{OUTBOUND_SQL} AND m.visibility='shareable' AND m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)"
 _PROJECTION = """m.mid,m.scope,m.kind,m.slot,m.visibility,m.pinned,m.archived_at,
     m.meta_updated_at,m.meta_device,m.constraint_level,m.state,v.vuid,v.title,v.body,
     v.tags_json,v.reason,v.evidence_json,v.created_at"""
 _CONFLICT = "提案的目标、槽位或授权已发生变化，请刷新后重新确认"
 _CONFLICT_HINT = "冲突提案无法一键采纳，也不可精核。请先忽略，再在本机核对最新内容，或让外部助手重读最新版本后重提。"
 _UNSET = object()
+
+
+def _slot_allowed(slot):
+    if slot is None:
+        return True
+    name = fold_text(slot.strip())
+    return not any(name.startswith(key) if key.endswith(".") else name == key
+                   for key in _MACHINE_SLOTS + _PERSONAL_SLOTS)
+
+
+def _active(conn):
+    # 外部查询、计数、按 mid 展开及提案目标复核共用同一边界，先过滤再 LIMIT。
+    conn.create_function("memhub_external_slot", 1, _slot_allowed, deterministic=True)
+    return f"""{OUTBOUND_SQL} AND m.visibility='shareable' AND m.archived_at IS NULL
+        AND (v.expires_at IS NULL OR v.expires_at>?)
+        AND (m.slot IS NULL OR memhub_external_slot(m.slot))"""
 
 
 def _path(hub, name):
@@ -200,7 +216,7 @@ def external_meta(hub, agent_id, *, scope=None, session_id=None):
     stones = hub.archive.tombstone_filter()
     with hub.db.read_strict() as conn:
         counts = dict(conn.execute(f"""SELECT m.scope, count(*) {_HEAD}
-            WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?))
+            WHERE {_active(conn)} AND m.scope IN (SELECT value FROM json_each(?))
             AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
                                    (now(), compact(scopes))).fetchall())
     result = {"scopes": [{"scope": _redact(name), "count": counts.get(name, 0)} for name in scopes]}
@@ -212,7 +228,7 @@ def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=Fals
         invalid("limit 范围为 1..100")
     if not isinstance(query, str) or len(query) > 512 or kind is not None and kind not in KINDS:
         invalid("query 或 kind 无效")
-    where = [_ACTIVE, "m.scope IN (SELECT value FROM json_each(?))"]
+    where = ["m.scope IN (SELECT value FROM json_each(?))"]
     params = [now(), compact(scopes)]
     if mid is not None:
         where.append("m.mid=?")
@@ -227,6 +243,7 @@ def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=Fals
         params.append(limit)
     items = []
     with hub.db.read_strict() as conn:
+        where.insert(0, _active(conn))
         where.append(tombstone_sql(conn, stones))
         statement = f"SELECT {_PROJECTION} {_HEAD} WHERE {' AND '.join(where)} ORDER BY {ordering}v.vid DESC"
         if not needle:
@@ -343,7 +360,7 @@ def _target(hub, conn, payload):
     # 墓碑在副库中，主库版本与元数据未变化也必须在写事务里重新读取。
     allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
     row = conn.execute(f"""SELECT m.*,v.vuid,v.title,v.body,v.reason,v.tags_json,v.evidence_json,v.expires_at
-        {_HEAD} WHERE m.mid=? AND m.scope=? AND {_ACTIVE} AND {allowed}""",
+        {_HEAD} WHERE m.mid=? AND m.scope=? AND {_active(conn)} AND {allowed}""",
                        (payload["mid"], payload["scope"], now())).fetchone()
     if row is None:
         _forbidden()
@@ -461,6 +478,8 @@ def submit_proposal(hub, agent_id, **args):
     assert_authorized(hub, agent_id, capability="propose")
     _canonical(args)
     payload = _payload(args)
+    if payload["operation"] == "create" and not _slot_allowed(payload.get("slot")):
+        _forbidden()
     digest = sha256(_canonical(payload)).hexdigest()
     scope, operation = payload["scope"], payload["operation"]
     path = _path(hub, "proposals")
@@ -666,6 +685,9 @@ def _accept_write(hub, card, request_id, *, automatic=False):
             raise HubError("TARGET_CHANGED", _REVIEW_REASONS["TARGET_CHANGED"])
         row = None
         if operation == "create":
+            # 旧队列和中断恢复也必须在主库写事务中重验槽位。
+            if not _slot_allowed(payload.get("slot")):
+                _forbidden()
             # Service 会解析作用域别名。原样核对授权范围后才允许同事务写入。
             if hub._scope(conn, scope, None)["scope"] != scope:
                 raise HubError("VERSION_CONFLICT", _CONFLICT)
@@ -843,7 +865,7 @@ def refine_proposal(hub, proposal_id, *, executor=None):
     if target["mid"]:
         with hub.db.read_strict() as conn:
             eligible = conn.execute(f"""SELECT v.title,v.body {_HEAD}
-                WHERE {_ACTIVE} AND m.mid=? AND m.scope=? AND v.vuid=?
+                WHERE {_active(conn)} AND m.mid=? AND m.scope=? AND v.vuid=?
                 AND {tombstone_sql(conn, hub.archive.tombstone_filter())}""",
                                     (now(), target["mid"], card["scope"], target["expected_vuid"])).fetchone()
         if eligible:
@@ -933,7 +955,7 @@ def coordinator_check(hub, agent_id=None, *, advance_watermark=True, persist=Tru
             stones = hub.archive.tombstone_filter()
             with hub.db.read_strict() as conn:
                 maxima = dict(conn.execute(f"""SELECT m.scope,max(v.vid) {_HEAD}
-                    WHERE {_ACTIVE} AND m.scope IN (SELECT value FROM json_each(?))
+                    WHERE {_active(conn)} AND m.scope IN (SELECT value FROM json_each(?))
                     AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
                                            (stamp, compact(visible))).fetchall())
         pending = Counter((card["source"]["agent_id"], card["scope"]) for card in list_proposals(hub))
@@ -985,7 +1007,7 @@ def record_agent_outcome(hub, agent_id, scope, *, ok, error="", max_vid=None):
             if max_vid is not None and max_vid > state["last_seen_max_vid"]:
                 with hub.db.read_strict() as conn:
                     allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
-                    seen = conn.execute(f"SELECT 1 {_HEAD} WHERE {_ACTIVE} AND m.scope=? AND v.vid=? AND {allowed}",
+                    seen = conn.execute(f"SELECT 1 {_HEAD} WHERE {_active(conn)} AND m.scope=? AND v.vid=? AND {allowed}",
                                         (stamp, scope, max_vid)).fetchone()
                 if seen is None:
                     invalid("max_vid 必须对应当前作用域内的可分享版本")

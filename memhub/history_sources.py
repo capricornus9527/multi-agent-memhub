@@ -27,7 +27,7 @@ _AGY = ("acp", "--stdio", "--disable-telemetry", "--include-default-customizatio
         "--gemini-dir=.gemini", "--app-data-dir=antigravity-cli",
         "--cloud_code_endpoint=http://127.0.0.1:1")
 _TIMEOUT = 20
-_MAX_BYTES = 8 * 1024 * 1024
+_MAX_BYTES = 64 * 1024 * 1024
 
 
 _COMMANDS = {"codex": "codex.exe", "antigravity": "agy.exe"}

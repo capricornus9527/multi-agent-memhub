@@ -29,6 +29,25 @@ class TitleTests(HubCase):
             turns=[dict(role="user", text=t, created_at=updated) for t in messages])], account_sig="test")
         return self.archive.recent_chats()["items"][0]["cid"]
 
+    def test_retitle_preserves_sources_and_drops_old_local_keywords(self):
+        from memhub.dreaming import Dreaming
+
+        cid = self.load("codex", "oldTopic", ["ＳＱＬ 语句", "实验选题", "讨论图卷积网络"])
+        self.patrol.run(at=self.at)
+        self.assertFalse(self.archive.conversation_search("oldTopic")["items"])
+        self.assertEqual(self.archive.conversation_search("图学习")["items"][0]["match_source"], "title")
+        Dreaming(self.hub, lambda _: dict(keywords=["量子桥", "光谱仪", "粒子束"])).backfill()
+
+        def matches():
+            return [self.archive.conversation_search(q)["items"][0]["match_source"]
+                    for q in ("SQL", "量子桥")]
+
+        self.assertEqual(matches(), ["raw", "generated"])
+        self.patrol.undo(cid)
+        self.assertEqual(matches(), ["raw", "generated"])
+        self.assertFalse(self.archive.conversation_search("图学习")["items"])
+        self.assertEqual(self.archive.verify_indexes()["different"], 0)
+
     def test_drift_lock_and_undo(self):
         cid = self.load("codex", "我的安装笔记", ["安装软件", "实验选题", "讨论图卷积网络"])
         self.patrol.set_locked(cid)

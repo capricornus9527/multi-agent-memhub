@@ -1,19 +1,21 @@
 # 让 AI 配置忆桥桌宠
 
-在包含 `hub.py` 的项目中，把下面这段话发给能访问本机文件和终端的 AI。
+在已安装桌宠的桌面版或完整源码树中，把下面这段话发给能访问本机文件和终端的 AI。
 
 > 请按 addons/pet/AI_SETUP.md 为我配置 Windows 桌宠。先检查现有环境，保留我的角色、平台、Hook 和密钥。启用并验证基础桌宠，按本机已有客户端接入。涉及安装、外部配置或账号联网时先说明并征得授权。最后给出验证结果、启动命令和回退方法。
 
 ## 1. 定位项目与解释器
 
-从本文件向上两级找到项目根（`addons/pet/../..`），确认同一目录有 `hub.py`、`memhub/` 和 `addons/pet/`。支持 ZIP 解压目录。以下命令在该根目录的同一个 PowerShell 会话中逐条执行。先核对仓库约束和用户授权。如果指定了解释器且本机不存在，先说明冲突并取得本机替代路径的许可。不要照抄开发者的盘符。
+先核对仓库约束和用户授权。不能根据说明文件所在位置推断核心版本或解释器。下列命令在同一个 PowerShell 会话中执行。
 
-- 使用 Windows 交互式桌面和项目自己的 Python 3.12。检查 `.venv\Scripts\python.exe`、同目录的 `pythonw.exe` 和实际版本。复制来的虚拟环境可能已失效，不要删除或覆盖。
-- 仅当环境缺失、用户已授权且项目允许时，先用 `py -3.12 --version` 确认，再用 `py -3.12 -m venv .venv` 创建。缺少 Python 时报告依赖。桌宠与 Web 入口使用标准库，不升级 pip、不安装 Qt。单独启用 MCP 才需要按仓库要求核对 SDK。
+- **拆分桌面版（安装器或便携包）**。从正在使用的 `MemoBridge.exe` 确认安装根，读取根目录 `active.json` 的 `active`，进入对应的 `versions/<核心版本>/`。使用其中的 `hub.py` 和 `runtime\python.exe`。桌宠指针为 `components/pet/active.json`，组件文件位于 `components/pet/versions/<桌宠版本>/addons/pet/`。两者分别选版。只拿到 `MemoBridge-pet.zip` 时先在管理台办公区安装，不能单独启动或覆盖核心目录。
+- **完整源码**。在同时含有 `hub.py`、`memhub/` 和 `addons/pet/` 的源码根使用项目指定的 Python 3.12。核对 `.venv\Scripts\python.exe` 和同目录的 `pythonw.exe`。环境缺失或失效时先取得用户对替代路径的许可，不删除或覆盖环境。
 - 启动前检查源码、已有自定义探针和 Hook 是否可信。不要执行来源不明的命令。不要提交本机配置、打印密钥、会话内容或完整探针输出。
 
 ```powershell
-$py = (Resolve-Path -LiteralPath '.\.venv\Scripts\python.exe' -ErrorAction Stop).Path
+# 当前目录为已核对的活动核心目录或源码根。仅选择相应布局的解释器。
+$exe = if (Test-Path -LiteralPath '.\runtime\python.exe') { '.\runtime\python.exe' } else { '.\.venv\Scripts\python.exe' }
+$py = (Resolve-Path -LiteralPath $exe -ErrorAction Stop).Path
 $hub = (Resolve-Path -LiteralPath '.\hub.py' -ErrorAction Stop).Path
 $flags = @('-B','-u','-X','utf8')
 & $py @flags --version

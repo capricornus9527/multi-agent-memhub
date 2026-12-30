@@ -2,7 +2,7 @@
 
 ## 项目文件
 
-自有程序代码与原创双拱应用图标采用 [MIT](LICENSE)。台词按 [DIALOGUE-LICENSE.txt](addons/pet/DIALOGUE-LICENSE.txt) 授权。商标及第三方角色设定归各自权利人，使用品牌名称不表示厂商认可或参与本项目。
+自有程序代码与原创双拱应用图标采用 [MIT](LICENSE)。台词按 [DIALOGUE-LICENSE.txt](https://github.com/capricornus9527/multi-agent-memhub/blob/pet-v1.0.0/addons/pet/DIALOGUE-LICENSE.txt) 授权。商标及第三方角色设定归各自权利人，使用品牌名称不表示厂商认可或参与本项目。
 
 项目负责人确认协作者使用 Codex 制作的四套内置角色、专属工位、通用形象及办公场景可随本项目公开分发。四套角色使用 CrossPet 多姿态格式。用户自行导入的素材仍适用各自授权，包括 [CrossPet 的角色许可](https://github.com/lokicorvus/crosspet/blob/43eaeffad8463bcdb19f186603ac87cd35975e2a/characters/LICENSE.md)。圆桌图像的制作与参考来源见[头像署名](memhub/web_assets/rt_avatars/CREDITS.md)。程序许可不授予第三方作品或商标的额外权利。
 

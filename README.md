@@ -1,14 +1,14 @@
 # 忆桥 MemoBridge · 私人 AI 记忆中枢
 
-[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.3.3 发布说明](docs/V1-NOTES.md)
+[下载 Windows x64 已发布版本](https://github.com/capricornus9527/multi-agent-memhub/releases/latest) · [版本变更](HISTORY.md) · [v1.4.4 发布说明](docs/V1-NOTES.md)
 
-## V1.3.3 更新亮点
+## V1.4.4 更新亮点
 
-外部提案发生冲突时，卡片会说明处理方法，后端会拦截不安全的采纳和精核。Antigravity 标题通过授权队列写回，不同来源分别核对。各入口统一过滤失效记忆，简报控制长度，两档离线挑战集的禁用内容污染均为 0/80。
+- **桌宠成为官方可选组件**。安装器和便携包只包含核心。升级后到「实用工具 → AI 娘办公区」在线装回桌宠，或选择可信来源的本地 `MemoBridge-pet.zip`。原启用标记、配置、角色包和背景均保留。
+- **核心和桌宠分别发布**。核心从 `v1.4.4` 起只检查 `vX.Y.Z` 核心包。桌宠从 `pet-v1.0.0` 起单独发布。在办公区点「检查更新」，可直接安装与当前核心兼容的最新桌宠。若更高版本需要新版核心，管理台会提示，仍可使用兼容版。更新核心也会保留已安装的桌宠。
+- **桌宠独立更新与卸载**。组件会检查接口与核心兼容范围，安装验活失败会回退。卸载保留个人素材。发布包只提供 SHA-256 完整性校验，未进行代码数字签名。
 
-管理台修正了接入状态与跳转、深度回顾按钮、工具卡片裁切、个人习惯复制，以及新手引导和筛选设置的文案与排版。对外统一使用「忆桥 MemoBridge」，同时清理冗余代码。
-
-**主库冻结在 Schema v5，支持 v1.1.0–v1.3.2 应用内一键原地升级与无损回退**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
+**主库继续冻结在 Schema v5，档案库保持 Schema v1**。切换程序版本会保留 `%LOCALAPPDATA%\MemHub` 中的个人资料。旧版签名与新签名不同的档案不会自动合并。下载后请核对发布页 SHA-256，旧版迁移详见[安装与升级指南](docs/V1-GUIDE.md)。本页的 `data/` 与 `views/` 均相对用户根。
 
 ## 安装与使用
 
@@ -28,7 +28,7 @@
 ## 核心能力一览
 
 - [按项目接力](docs/V1-GUIDE.md#接入与恢复)可在明确授权后定位 Codex 或 Antigravity 近期会话。另有按变化整理和三类手动网页简报。
-- [AI 娘办公区](addons/pet/README.md)提供 GPT、Gemini、Claude 和 DeepSeek 四套多姿态形象，另有通用角色。采样、历史读取和模型调用须单独开启。
+- [AI 娘办公区](https://github.com/capricornus9527/multi-agent-memhub/blob/pet-v1.0.0/addons/pet/README.md)提供 GPT、Gemini、Claude 和 DeepSeek 四套多姿态形象，另有通用角色。采样、历史读取和模型调用须单独开启。
 
 - **跨平台共享记忆**：每条记忆拥有稳定 `mid`、本库版本 `vid` 与跨设备 `vuid`，支持决策 / 避坑 / 事实 / 偏好 / 任务交接五类结构化沉淀、全文检索与双向 Markdown 同步。
 - **项目管理与安全归档**：管理台内置「我的项目 / 扫描与整理 / 已归档」三栏面板，支持 Windows 原生文件资源管理器选目录、自动识别已有未关联项目与搬家目录、安全归档（不删文件不删记忆、保留未完交接原貌、历史记忆仍可直接搜索翻阅）及平台参与足迹展示。
@@ -164,7 +164,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 忆桥（MemoBridge）沿用原 MemHub 的用户根、项目声明与视图标记。新接入默认 MCP 服务键为 `capricornus_memobridge`，旧配置应先核对程序路径、参数与资料根，勿按服务名批量替换。同一平台不要重复加载指向同一实例的旧、新条目。
 
-自有代码与应用图标采用 [MIT 许可](LICENSE)。[圆桌头像](memhub/web_assets/rt_avatars/CREDITS.md)、[桌宠台词](addons/pet/DIALOGUE-LICENSE.txt)及第三方依赖各按对应声明处理。见[组件与素材声明](THIRD-PARTY.md)及[签名策略与隐私说明（Code signing policy）](https://github.com/capricornus9527/multi-agent-memhub/blob/HEAD/docs/CODE-SIGNING-POLICY.md)。
+自有代码与应用图标采用 [MIT 许可](LICENSE)。[圆桌头像](memhub/web_assets/rt_avatars/CREDITS.md)、[桌宠台词](https://github.com/capricornus9527/multi-agent-memhub/blob/pet-v1.0.0/addons/pet/DIALOGUE-LICENSE.txt)及第三方依赖各按对应声明处理。见[组件与素材声明](THIRD-PARTY.md)及[签名策略与隐私说明（Code signing policy）](https://github.com/capricornus9527/multi-agent-memhub/blob/HEAD/docs/CODE-SIGNING-POLICY.md)。
 
 ## 本地验证
 

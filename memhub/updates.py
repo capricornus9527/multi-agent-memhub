@@ -25,12 +25,36 @@ from urllib import request
 import zipfile
 import zlib
 
-from .config import checked_path, data_path, desktop_root, overlaps, runtime, test_host
-from .coordination import save_state
-from .db import SCHEMA_VERSION, file_lock
+from .config import checked_path, data_path, desktop_root, ensure_pet_importable, overlaps, pet_installed, runtime, test_host
+from .coordination import check_schema, save_state
+from .db import file_lock
 from .local_state import unique_keys
 from .models import HubError, invalid
 from .version import VERSION as CURRENT, CHANNEL
+
+
+def semantic_manifest(doc):
+    """独立路线 B 清单，仅校验元数据，不授予加载或下载权限。"""
+    fields = {"component_version", "backend", "model_id", "model_revision", "model_sha256",
+              "tokenizer_sha256", "runtime_sha256", "dimension", "pooling", "normalization",
+              "distance_metric", "projection_version", "minimum_core_version", "license_manifest"}
+    if (type(doc) is not dict or doc.keys() != fields
+            or any(not isinstance(doc[k], str) or not 0 < len(doc[k]) <= 256
+                   or doc[k].strip() != doc[k] or not doc[k].isprintable() for k in fields - {"dimension"})
+            or type(doc["dimension"]) is not int or not 1 <= doc["dimension"] <= 65536
+            or not _version(doc["component_version"])
+            or not () < _version(doc["minimum_core_version"]) <= _version(CURRENT)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", doc["backend"])
+            or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", doc["model_id"])
+            or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", doc["model_revision"])
+            or any(not re.fullmatch("[0-9a-f]{64}", doc[k]) for k in fields if k.endswith("_sha256"))
+            or doc["pooling"] != "cls" or doc["normalization"] != "l2"
+            or doc["distance_metric"] not in ("cosine", "dot", "l2")
+            or not re.fullmatch(r"[A-Za-z0-9_-]+\.json", doc["license_manifest"])
+            or any(part.endswith(".") or Path(part).is_reserved()
+                   for part in (*doc["model_id"].split("/"), doc["backend"], doc["license_manifest"]))):
+        raise ValueError("语义组件元数据无效或与当前核心不兼容")
+    return doc
 
 
 def _newer(tag):
@@ -59,15 +83,22 @@ class _NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
-def _release(row):
-    tag = row.get("tag_name")
-    if (not _version(tag) or row.get("draft") is not False or row.get("prerelease") is not False
+def _published(row, tag):
+    if (row.get("draft") is not False or row.get("prerelease") is not False
             or not row.get("published_at")):
-        return None
+        return False
     if (datetime.fromisoformat(row["published_at"]).tzinfo is None
             or row.get("html_url", _PAGE + tag).casefold() not in (_PAGE + tag, _PAGE.replace("/tag/", "/") + tag)
             or "url" in row and not re.fullmatch(re.escape(_API) + r"/[0-9]+", row["url"], flags=re.I)):
         raise ValueError
+    return True
+
+
+def _release(row):
+    tag = row.get("tag_name")
+    if (not _version(tag) or not _published(row, tag)
+            or sum(a.get("name") == "MemoBridge-portable.zip" for a in row.get("assets") or []) != 1):
+        return None
     text = row.get("body") or ""
     summary = next((s.strip() for s in text.splitlines() if s.strip()), row.get("name") or tag)
 
@@ -88,10 +119,11 @@ def _release(row):
                 package_sha256=digest("MemoBridge-portable.zip"), manifest_sha256=digest("MANIFEST.json"))
 
 
-def _latest(open_http):
+_PAGE_LIMIT_MESSAGE = "已达到核心与桌宠共用的发布列表分页上限（10 页，1000 条），未能核实更早的发布。"
+
+
+def _release_rows(open_http):
     # GitHub List releases。只请求固定仓库的公开元数据，分页地址不取自远端文本。
-    best = None
-    current = None
     for page in range(1, 11):
         req = request.Request(f"{_API}?per_page=100&page={page}", headers={
             "Accept": "application/vnd.github+json", "User-Agent": "MemoBridge",
@@ -100,20 +132,31 @@ def _latest(open_http):
             if response.status != 200:
                 raise ValueError
             data = response.read(4_194_305)
+            link = getattr(response, "headers", {}).get("Link", "")
         if len(data) > 4_194_304:
             raise ValueError
         rows = json.loads(data, object_pairs_hook=unique_keys)
         if not isinstance(rows, list) or len(rows) > 100:
             raise ValueError
-        for row in rows:
-            release = _release(row)
-            if release and release["version"] == CURRENT and CHANNEL == "stable":
-                current = release
-            if release and _newer(release["version"]) and (not best or _version(release["version"]) > _version(best["version"])):
-                best = release
+        yield from rows
         if len(rows) < 100:
-            return best, current
-    raise ValueError  # 无法穷尽时不声称已核实最新版本。
+            return
+    # 满页仅在 GitHub 明确给出末页关系时视为完整。绝不请求响应头中的地址。
+    if 'rel="prev"' not in link or 'rel="next"' in link:
+        raise HubError("UPDATE_PAGE_LIMIT", _PAGE_LIMIT_MESSAGE)
+
+
+def _latest(open_http):
+    best = current = None
+    for row in _release_rows(open_http):
+        release = _release(row)
+        if not release:
+            continue
+        if release["version"] == CURRENT and CHANNEL == "stable":
+            current = release
+        if _newer(release["version"]) and (not best or _version(release["version"]) > _version(best["version"])):
+            best = release
+    return best, current
 
 
 def _read(path):
@@ -160,9 +203,11 @@ def _report(state, at, previous=None):
         until = None
     # 渠道来自本机，是否已有同号正式 Release 只能由最近一次成功的完整枚举证明。
     published = state.get("published") if status in ("available", "current") else None
+    limited = status == "unknown" and _same_build(state) and not state.get("checking") and state.get("page_limit")
     return dict(current=CURRENT, channel=CHANNEL, published=published if type(published) is bool else None,
                 mcp=state.get("mcp") is True, enabled=state["enabled"], release=release,
-                status=status,
+                status=status, check_error=(dict(code="UPDATE_PAGE_LIMIT", message=_PAGE_LIMIT_MESSAGE)
+                                            if limited else None),
                 last_attempt=state.get("last_attempt"), last_success=state.get("last_success"),
                 notify=bool(release and not skipped and count < 2 and until is None
                             and release["version"] not in state.get("announced", [])),
@@ -231,6 +276,7 @@ def _manifest(folder, version, *, target=False):
     channel = manifest.get("channel")
     if (target and channel != "stable") or (not target and channel not in (None, CHANNEL)):
         raise ValueError
+    check_schema(manifest)
     files = manifest["files"]
     if manifest["version"] != version or not isinstance(files, dict) or "hub.py" not in files:
         raise ValueError
@@ -366,7 +412,13 @@ def _preflight(paths, version, target, state):
             _archive(paths, target, release, report)
         else:
             report["blockers"].append("installation_type")
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError, HubError):
+    except HubError as exc:
+        if exc.code == "SCHEMA_MISMATCH":
+            report["blockers"].append("schema_mismatch")
+            report.update(status="blocked", message=exc.message)
+            return report
+        report["blockers"].append("inspection_failed")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
         report["blockers"].append("inspection_failed")
     if report["conflicts"]:
         report["blockers"].append("local_changes")
@@ -441,7 +493,7 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                 token = uuid4().hex
                 state.update(checking=token, requester=key if automatic else "manual")
                 save_state(path, state)
-            result = dict(current=CURRENT, channel=CHANNEL, status="unknown", last_attempt=at.isoformat(),
+            result = dict(current=CURRENT, channel=CHANNEL, status="unknown", page_limit=False, last_attempt=at.isoformat(),
                           release=state.get("release") if _same_build(state) else None)
             try:
                 if isolated and opener is None:
@@ -451,6 +503,10 @@ def run(paths, action="status", *, version=None, target=None, confirm=False, at=
                               failures=0, last_success=at.isoformat())
                 if current:
                     result["current_release"] = dict(version=CURRENT, body=current["body"])
+            except HubError as exc:
+                if exc.code != "UPDATE_PAGE_LIMIT":
+                    raise
+                result.update(page_limit=True, failures=0)
             except (OSError, HTTPException, ValueError, TypeError, AttributeError, RecursionError):
                 result.update(failures=min(6, failures + 1) if type(failures) is int else 1)
             with file_lock(path.with_suffix(".lock")):
@@ -701,13 +757,13 @@ def _download_span(response, offset, etag, total):
     raise _TransferError("UPDATE_HTTP", "续传响应的 ETag、Content-Range 或 Content-Length 不一致。")
 
 
-def _download(url, destination, receipt, expected, loopback, progress, *, download_prefix=_DOWNLOAD):
+def _download(url, destination, receipt, expected, loopback, progress, *, download_prefix=_DOWNLOAD, opener=None):
     started = monotonic()
     with _DownloadDeadline(started + _DOWNLOAD_LIMIT) as watch:
         handlers = [_NoRedirect(), _DownloadHTTP(watch), _DownloadHTTPS(watch)]
         if loopback:
             handlers.append(request.ProxyHandler({}))
-        http = request.build_opener(*handlers)
+        http = opener or request.build_opener(*handlers)
         _transfer(http, url, destination, receipt, expected, loopback, progress, watch, started, download_prefix)
 
 
@@ -821,13 +877,94 @@ def _transfer(http, url, destination, receipt, expected, loopback, progress, wat
         sleep(min(0.25 * 2**attempt, max(0, deadline - monotonic())))
 
 
+_PET_ZIP = "MemoBridge-pet.zip"
+_PET_SCAN_LIMIT = 30
+
+
+def _pet_release_tag(tag):
+    if isinstance(tag, str) and tag.startswith("pet-") and _version(tag[4:]):
+        return tag[4:]
+
+
+def _pet_candidate(row, ver, opener):
+    tag = row["tag_name"]
+    prefix = _DOWNLOAD + tag + "/"
+    for name in (_PET_ZIP, "SHA256SUMS.txt", "BUILD.json"):
+        assets = [a for a in row.get("assets") or [] if a.get("name") == name]
+        if len(assets) != 1 or assets[0].get("browser_download_url") != prefix + name:
+            raise HubError("UPDATE_CHECKSUM", "官方桌宠包、构建记录或摘要缺失、重复或来源异常。")
+
+    def read_asset(name):
+        with _DownloadDeadline(monotonic() + _READ_TIMEOUT) as watch:
+            http = opener or request.build_opener(_NoRedirect(), _DownloadHTTPS(watch))
+            with _open_asset(http, prefix + name, {"User-Agent": "MemoBridge"}, None, watch, prefix) as response:
+                if response.status != 200:
+                    raise ValueError
+                raw = response.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        return raw
+
+    sums = read_asset("SHA256SUMS.txt").decode("utf-8-sig").splitlines()
+
+    def digest(name):
+        lines = [line for line in sums if line.rstrip().endswith(name)]
+        if len(sums) != 2 or len(lines) != 1 or not re.fullmatch(r"[a-fA-F0-9]{64} [ *]" + re.escape(name), lines[0]):
+            raise HubError("UPDATE_CHECKSUM", "官方 SHA256SUMS.txt 中的组件或构建摘要缺失或无效。")
+        return lines[0][:64].lower()
+
+    expected = digest(_PET_ZIP)
+    raw = read_asset("BUILD.json")
+    if sha256(raw).hexdigest() != digest("BUILD.json"):
+        raise HubError("UPDATE_CHECKSUM", "桌宠构建记录与官方 SHA-256 不一致。")
+    build = json.loads(raw, object_pairs_hook=unique_keys)
+    outputs = build.get("outputs") if isinstance(build, dict) else None
+    if (not isinstance(outputs, dict) or build.get("product") != "MemoBridge"
+            or build.get("component") != "pet" or build.get("channel") != "stable"
+            or build.get("version") != ver or build.get("release_tag") != tag
+            or outputs.get(_PET_ZIP) != expected or not isinstance(outputs.get("MANIFEST.json"), str)
+            or not re.fullmatch("[0-9a-fA-F]{64}", outputs["MANIFEST.json"])):
+        raise HubError("UPDATE_CHECKSUM", "桌宠构建记录与官方版本、标签或包摘要不一致。")
+    bounds = {key: build["pet_component"][key] for key in ("api_version", "core_min", "core_max")}
+    return dict(version=ver, release_tag=tag, package_sha256=expected, asset_url=prefix + _PET_ZIP,
+                release_url=_PAGE + tag, pet_component=bounds, manifest_sha256=outputs["MANIFEST.json"].lower())
+
+
+def pet_release(paths, *, opener=None):
+    """独立检查正式桌宠标签。只有已核实且明确不兼容的候选允许跳过。"""
+    from .pet_component import incompatibility, incompatibility_message
+    if paths.isolated != (opener is not None):
+        invalid("隔离检查须使用模拟发布服务，正式检查不接受自定义来源。")
+    http = opener or request.build_opener(_NoRedirect())
+    try:
+        candidates = {}
+        for row in _release_rows(http.open):
+            ver = _pet_release_tag(row.get("tag_name"))
+            if ver and _published(row, row["tag_name"]):
+                candidates.setdefault(ver, row)
+        if not candidates:
+            raise HubError("NOT_FOUND", "官方仓库尚无独立桌宠正式版。")
+        higher = None
+        for ver in sorted(candidates, key=_version, reverse=True)[:_PET_SCAN_LIMIT]:
+            release = _pet_candidate(candidates[ver], ver, opener)
+            bounds = release["pet_component"]
+            reason = incompatibility(bounds, ver)
+            if reason is None:
+                return dict(release, latest_incompatible=higher)
+            if higher is None:
+                higher = dict(version=ver, reason=reason, **bounds)
+        if len(candidates) > _PET_SCAN_LIMIT:
+            raise HubError("PET_SCAN_LIMIT", f"最近 {_PET_SCAN_LIMIT} 个桌宠发布均不兼容当前核心，未能检查更早版本。")
+        raise HubError("PET_INCOMPATIBLE", "没有兼容当前核心的桌宠发布。"
+                       + higher["version"] + " " + incompatibility_message(higher["reason"]))
+    except (OSError, HTTPException, ValueError, AttributeError, KeyError, TypeError, RecursionError) as exc:
+        raise HubError("UPDATE_HTTP", "无法核实官方桌宠版本或摘要，请检查网络和代理。") from exc
+
+
 def _compatible(doc, version):
     if not isinstance(doc, dict) or doc.get("version") != version or doc.get("channel") != "stable":
         raise ValueError("清单与发布版本不一致")
-    lo, hi = doc.get("data_schema_min"), doc.get("data_schema_max")
-    if (type(lo) is not int or type(hi) is not int or not lo <= SCHEMA_VERSION <= hi
-            or doc.get("requires_exclusive_upgrade") is not False):
-        raise HubError("SCHEMA_MISMATCH", "数据结构不兼容或需要独占升级，请按发布说明手动迁移。")
+    check_schema(doc, package=True)
     files = doc.get("files")
     if not isinstance(files, dict) or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
                                               for h in files.values()):
@@ -1138,8 +1275,6 @@ def _command_args(command):
 
 
 def _old_processes(paths, folders):
-    from addons.pet.daemon import _birth
-
     runtimes = {folder / "runtime": folder for folder in folders}
     if not runtimes:
         return []
@@ -1178,6 +1313,15 @@ def _old_processes(paths, folders):
         else:
             continue
         pid = row["pid"]
+        try:
+            can_stop = kind != "mcp" and ensure_pet_importable()
+        except HubError:
+            can_stop = False
+        if not can_stop:
+            # 仅阻止回收，不向这些进程发停止请求，因而不签发停止票据。
+            matches.append(_OldProcess(folder.name, kind, pid, "", root))
+            continue
+        from addons.pet.daemon import _birth
         birth = _birth(pid)
         # CIM 的时间精度为微秒。用同一创建时刻的原生 FILETIME 校验停止票据。
         if birth and int(birth) // 10 == int(row["birth"]) // 10:
@@ -1186,6 +1330,8 @@ def _old_processes(paths, folders):
 
 
 def _close_pet_window(pid, birth):
+    if not ensure_pet_importable():
+        return
     from addons.pet.daemon import _birth
     from addons.pet.desktop.win32_api import _bind
 
@@ -1213,6 +1359,8 @@ def _close_pet_window(pid, birth):
 
 
 def _stop_old_pet(paths, process):
+    if not ensure_pet_importable():
+        return False
     from addons.pet.daemon import _birth, stop_daemon
     from addons.pet.desktop.manager import stop_desktop
 
@@ -1267,6 +1415,9 @@ def cleanup_versions(paths):
             blocked = {process.version: {"mcp"} for process in processes if process.kind == "mcp"}
             restart = own_daemon_busy = own_desktop_busy = False
             for process in sorted(pets, key=lambda item: item.kind):  # 先停采样器，再停窗口。
+                if not process.birth:
+                    blocked.setdefault(process.version, set()).add("pet")
+                    continue
                 own = process.root in (None, paths.user_root)
                 wait_for_daemon = own and process.kind == "desktop" and own_daemon_busy
                 if not wait_for_daemon and _stop_old_pet(paths, process):
@@ -1293,7 +1444,7 @@ def cleanup_versions(paths):
                 except (OSError, ValueError, HubError, TypeError, RecursionError):
                     continue
             result.update(busy=bool(busy), busy_sources=sorted(busy), retry_pet=own_daemon_busy or own_desktop_busy)
-            if restart and not own_desktop_busy:
+            if restart and not own_desktop_busy and ensure_pet_importable():
                 from addons.pet.desktop.manager import start_desktop
                 try:
                     # 启动方会绑定本版 runtime 和同一用户目录，并与并发启动请求互斥。
@@ -1307,12 +1458,14 @@ def cleanup_versions(paths):
         pass
     sources = set(result["busy_sources"])
     messages = []
-    if {"mcp", "pet"} <= sources:
+    if {"mcp", "pet"} <= sources and pet_installed():
         messages.append("旧版 MCP 宿主与旧版桌宠仍在运行。请重启对应客户端，桌宠将在下次巡检时重试切换。")
-    elif "mcp" in sources:
-        messages.append("检测到仍有宿主运行旧版 MCP，重启对应客户端即可生效。")
-    elif "pet" in sources:
-        messages.append("检测到旧版桌宠仍在运行，将在下次巡检时重试切换。")
+    else:
+        if "mcp" in sources:
+            messages.append("检测到仍有宿主运行旧版 MCP，重启对应客户端即可生效。")
+        if "pet" in sources:
+            messages.append("检测到旧版桌宠仍在运行，将在下次巡检时重试切换。" if pet_installed()
+                            else "旧版桌宠仍在运行，本版桌宠组件不可用，退出旧版桌宠后可清理。")
     if "unknown" in sources:
         messages.append("有旧版本文件仍被占用，将在下次巡检时重试清理。")
     if result["message"]:

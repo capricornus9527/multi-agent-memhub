@@ -31,8 +31,8 @@ class ModelGroups(HubCase):
         steward.configure_groups(self.hub, models={
             "L2": dict(enabled=True), "L3": dict(enabled=True, platform="antigravity")})
         light, strong = Runner(remaining=90), Runner(quota_state="quota_unexposed")
-        reply = SimpleNamespace(raw_text='说明\n```json\n{"keywords":["一","二","三"],'
-                                '"decision":{"text":"可用结论","slot":null,"event_time":"格式偏差"}}\n```\n完成')
+        reply = SimpleNamespace(raw_text='说明\n```json\n{"format_version":2,"keywords":["一","二","三"],'
+                                '"decision":[{"seq":1,"text":"部署 archiveIndex","slot":null,"event_time":"格式偏差"}]}\n```\n完成')
         light.adapter = Mock()
         strong.adapter = Mock()
         light.adapter.run_turn.side_effect = [HubError("CLI_ERROR", "宿主拒绝请求"),
@@ -43,7 +43,7 @@ class ModelGroups(HubCase):
             state = Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()
         self.assertEqual((state["covered"], state["pending"], state["failed"]), (2, 0, 0))
         self.assertEqual((light.adapter.run_turn.call_count, strong.adapter.run_turn.call_count), (3, 1))
-        self.assertEqual(Dreaming(self.hub).current(None)[0]["text"], "可用结论")
+        self.assertEqual(Dreaming(self.hub).current(None)[0]["text"], "部署 archiveIndex")
 
     def test_dream_retry_and_fallback_respect_account_hard_caps(self):
         archive = self.hub.archive
@@ -228,23 +228,30 @@ class ModelGroups(HubCase):
 
     def test_dream_resume_only_reviews_flagged_items(self):
         steward.configure_groups(self.hub, models=dict(L2=dict(enabled=True), L3=dict(enabled=True)))
-        payload = dict(turns=[dict(event_time="2026-01-01T00:00:00Z", role="user", text="内容")])
-        extract = '{"keywords":["一","二","三"],"fact":[{"text":"普通"},{"text":"风险","review":true}]}'
+        self.hub.archive.authorize("codex", True)
+        turns = [dict(role="user", text=text, created_at=1700000000+i)
+                 for i, text in enumerate(("普通", "风险"))]
+        self.hub.archive.sync("codex", rows=[chat("resume", turns=turns)], account_sig="a")
+        extract = dict(format_version=2, keywords=["一", "二", "三"], fact=[
+            dict(seq=1, text="普通"), dict(seq=2, text="风险", review=True, slot="risk-label")])
+        review = dict(format_version=2, supported_claims=[dict(seq=2, text="风险")],
+                      contradictions=[], unknowns=[], source_ranges=[2])
         runner = Runner(remaining=90)
         runner.adapter = Mock()
         calls = runner.adapter.run_turn
-        calls.side_effect = [SimpleNamespace(raw_text=extract), SimpleNamespace(raw_text='[{"text":"已复核"}]')]
+        calls.side_effect = [SimpleNamespace(raw_text=json.dumps(r)) for r in (extract, review)]
+        dream = Dreaming(self.hub, steward.dream_executor(self.hub))
         with patch("memhub.steward._executor", return_value=runner):
-            with self.assertRaises(HubError):
-                steward.dream_executor(self.hub)(payload)
+            self.assertEqual(dream.backfill()["pending"], 1)
             # 复核与提取同平台，请求仍须等待账号冷却。
             self.assertEqual(calls.call_count, 1)
             with patch("memhub.steward.time.time", return_value=steward.time.time() + 3600):
-                result = steward.dream_executor(self.hub)(payload)
-            self.assertEqual(result["fact"][1]["text"], "已复核")
+                self.assertEqual(Dreaming(self.hub, steward.dream_executor(self.hub)).backfill()["covered"], 1)
+            self.assertCountEqual([x["text"] for x in dream.current(None)], ["普通", "风险"])
             self.assertEqual(calls.call_count, 2)
             self.assertIn('["kw1", "kw2", "kw3"]', calls.call_args_list[0].kwargs["prompt"])
-            self.assertNotIn("普通", calls.call_args.kwargs["prompt"])
+            self.assertIn('"role":"user"', calls.call_args.kwargs["prompt"])
+            self.assertNotIn("risk-label", calls.call_args.kwargs["prompt"])
             self.assertFalse((self.root / "data/steward/review_pending.json").exists())
 
     def test_shared_cooldown_and_split_platform(self):
@@ -294,9 +301,9 @@ class ModelGroups(HubCase):
         from tests.test_archive_m1 import chat
         self.hub.archive.authorize("codex", True)
         self.hub.archive.sync("codex", rows=[chat(str(i)) for i in range(4)], account_sig="a")
-        steward.configure_groups(self.hub, builtin={"dreaming": dict(enabled=True)},
+        steward.configure_groups(self.hub, builtin={"dreaming": dict(enabled=True), "timeline": dict(enabled=False)},
                                  models={"L2": dict(enabled=True, platform="dsh", daily_calls=2)})
-        reply = '{"keywords":["数据结构","模型回顾","预训练"]}'
+        reply = '{"format_version":2,"keywords":["数据结构","模型回顾","预训练"]}'
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", return_value=self.root), \
                 patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"), \

@@ -93,7 +93,9 @@ class ReadTests(WebCase):
     def test_archive_filter_precedes_limit_count_and_fts_ranking(self):
         for scope in ("live", "old"):
             for task in ("one", "two"):
-                self.hub.handoff(scope, task, "needle", task, pinned=scope == "old", sync=False)
+                self.hub.handoff(scope, task, "needle",
+                                 "needle " + task if scope == "old" else task,
+                                 pinned=scope == "old", sync=False)
             self.hub.handoff(scope, "expired", "expired", "x",
                              expires_at="2000-01-01T00:00:00Z", sync=False)
             closed = self.hub.record(scope, "fact", "closed", "x", sync=False)
@@ -576,6 +578,7 @@ class ConsoleTests(WebCase):
               return nodes[id];
             }
             const state = {distillReqId: 0, portfolioReqId: 0};
+            const friendlyScope = s => s === 'global' ? '通用习惯' : s;
             const api = () => new Promise((resolve, reject) => waiting.push({resolve, reject}));
             const copyText = text => { result.copies.push(text); return Promise.resolve(true); };
         """ + distill_fn + "\n" + portfolio_fn + """

@@ -599,7 +599,10 @@ def prepare_outbound(db, request, *, custom=None, desktop=None):
     revision = _revision([purpose, recipient, params, refs, pack["source_revision"], markdown])
     if expected is not None and expected != revision:
         _changed()
-    return dict(pack, markdown=markdown, revision=revision,
+    # 复用已筛选、截短的条目和同一份附件，不改变实际出站文本及其版本校验。
+    blocks = [item["title"] + "\n" + item["body"] for item in pack["items"]]
+    preview = redact_outbound_text("\n\n".join([*blocks, *additions]))[0]
+    return dict(pack, markdown=markdown, preview=preview, revision=revision,
                 redactions=dict(Counter(pack["redactions"]) + Counter(counts)))
 
 

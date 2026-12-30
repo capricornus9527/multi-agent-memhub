@@ -242,8 +242,15 @@ def _root(hub, directory):
     return checked_path(path / "archive_backup")
 
 
-def _token(hub):
-    return data_path(hub.root, "data", "archive_unlock.dpapi")
+def _head_path(hub, root):
+    identity = _sha(_read_small(root / "key_check.json"))
+    return data_path(hub.db.directory, "archive_heads", identity + ".json")
+
+
+def _token(hub, root):
+    # 以备份库的既有身份分开保存，移动目录仍可解锁。旧版单令牌仅兼容读取。
+    token = _head_path(hub, root).with_suffix(".dpapi")
+    return token if token.is_file() else data_path(hub.root, "data", "archive_unlock.dpapi")
 
 
 def _open_json(root, key, name):
@@ -422,8 +429,7 @@ def _objects(hub, skipped):
 
 
 def _high_water(hub, root):
-    identity = _sha(checked_path(root / "key_check.json").read_bytes())
-    path = data_path(hub.db.directory, "archive_heads", identity + ".json")
+    path = _head_path(hub, root)
     return path, (read_state(path) or {}).get("clock", 0)
 
 
@@ -481,10 +487,11 @@ def backup_machine(hub, cloud_dir, passphrase=None):
                 stage = Path(folder) / "archive_backup"
                 key, code = unlock_key(stage, passphrase, create=True)
                 report, receipt = _pack(hub, stage, key)
-                _publish_bytes(_token(hub), _dpapi(key, protect=True))
+                _publish_bytes(receipt.with_suffix(".dpapi"), _dpapi(key, protect=True))
                 stage.rename(root)
         else:
-            key, code = unlock_key(root, passphrase, _token(hub))
+            token = _head_path(hub, root).with_suffix(".dpapi") if passphrase is not None else _token(hub, root)
+            key, code = unlock_key(root, passphrase, token)
             report, receipt = _pack(hub, root, key)
         receipt.parent.mkdir(parents=True, exist_ok=True)
         save_state(receipt, dict(clock=report["clock"]))
@@ -520,7 +527,7 @@ def guard_snapshot(hub, directory, conn, *, vuid=None):
     saved = read_state(data_path(hub.db.directory, "archive_sync.json"))
     if (root.exists() and any(root.iterdir())) or (saved and saved["directory"] == str(directory)):
         try:
-            key, _ = unlock_key(root, None, _token(hub))
+            key, _ = unlock_key(root, None, _token(hub, root))
             ledger = _journal(root, key, _open_json(root, key, "manifest"), _high_water(hub, root)[1])
         except (OSError, ValueError):
             ledger = None
@@ -557,7 +564,7 @@ def _insert(db, table, row):
 
 
 def _conversation(db, record, suppression):
-    from .search import _tokens
+    from .archive_index import rebuild_conversation_indexes
     row, = record["conversations"]
     if row["cid"] in suppression.purged:
         return False
@@ -573,13 +580,7 @@ def _conversation(db, record, suppression):
                 if suppression.blocks_dream(text, item.get("slot"), "dismiss:" + _hash(text)):
                     continue
             _insert(db, table, item)
-    for chapter in record["chapters"]:
-        turns = record["turns"][chapter["start_seq"]-1:chapter["end_seq"]]
-        words = json.loads(chapter["keywords_json"]) if chapter["generated_by"] == "dreaming" else []
-        body = "\n".join([row["title_display"], *(t["text_body"] for t in turns), *words])
-        db.execute("INSERT INTO archive_fts_terms(rowid,terms,singles,identifiers) VALUES(?,?,?,?)",
-                   (chapter["chid"], *(" ".join(v) for v in _tokens(body))))
-        db.execute("INSERT INTO archive_fts_tri(rowid,body) VALUES(?,?)", (chapter["chid"], body.casefold()))
+    rebuild_conversation_indexes(db, row["cid"])
     return True
 
 
@@ -705,8 +706,8 @@ def _recover(hub, cloud_dir, secret, target, expected_clock, device_id):
                 or _open_json(root, key, "manifest") != manifest or _union(stones, _stones(hub)) != stones):
             invalid("恢复期间档案或遗忘记录已更新，请重新执行")
         if target:
-            _publish_bytes(data_path(stage, "data", "archive_unlock.dpapi"), _dpapi(key, protect=True))
             high = data_path(stage, "data", "archive_heads", receipt.name)
+            _publish_bytes(high.with_suffix(".dpapi"), _dpapi(key, protect=True))
             high.parent.mkdir(parents=True, exist_ok=True)
             save_state(high, dict(clock=latest))
             (stage / "data").rename(checked_path(target / "data"))

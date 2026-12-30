@@ -64,11 +64,12 @@ class BrowseTests(HubCase):
                                  count)
 
     def test_unified_rrf_and_exact_total_beyond_recall_candidates(self):
-        for i in range(205):
-            self.hub.record(str(i % 3), "fact", "alpha", "beta", sync=False, force=True)
+        # 两路文本完全相同，V1.4 各路按跨设备稳定的版本标识打破同分。
+        versions = [self.hub.record(str(i % 3), "fact", "alpha", "beta", sync=False, force=True)
+                    for i in range(205)]
         result = self.hub.browse(query="alpha beta", limit=2)
         self.assertEqual(result["total_matched"], 205)
-        self.assertEqual([item["vid"] for item in result["items"]], [205, 204])
+        self.assertEqual([item["vuid"] for item in result["items"]], sorted(v["vuid"] for v in versions)[:2])
         self.assertEqual(self.hub.browse(query="absent"), {"items": [], "total_matched": 0})
 
     def test_invalid_filters(self):
@@ -689,11 +690,12 @@ class WebCase(HubCase):
         self.write_headers = {**self.auth, "Origin": self.origin, "X-MemHub-CSRF": overview["csrf_token"],
                               "Content-Type": "application/json"}
 
-    def api(self, path, payload=None, *, method=None, status=200):
+    def api(self, path, payload=None, *, method=None, status=200, timeout=5):
         method = method or ("GET" if payload is None else "POST")
         auth = self.auth if method == "GET" else self.write_headers
         body = None if payload is None else json.dumps(payload).encode()
-        actual, headers, raw = request(self.server.url, target=path, method=method, headers=auth, body=body)
+        actual, headers, raw = request(self.server.url, target=path, method=method, headers=auth, body=body,
+                                       timeout=timeout)
         self.assertEqual(actual, status, (path, raw[:300]))
         self.assertEqual(headers.get_content_type(), "application/json")
         self.assertEqual(headers["Cache-Control"], "no-store")

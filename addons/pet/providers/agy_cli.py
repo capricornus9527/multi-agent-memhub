@@ -3,14 +3,18 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sys
 import time
 
 if __package__:
     from . import _common
 else:
+    if sys.flags.isolated:
+        from memhub.config import ensure_pet_importable
+        ensure_pet_importable()
     import _common
 
-from addons.pet.collectors import read_antigravity_quota
+from memhub.host_readers import read_antigravity_quota
 
 
 def probe(mode, pool, *, cockpit_dir=None, now=None, root=None, isolated=False):

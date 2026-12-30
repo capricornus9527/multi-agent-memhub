@@ -8,11 +8,15 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import sys
 import time
 
 if __package__:
     from . import _common
 else:
+    if sys.flags.isolated:
+        from memhub.config import ensure_pet_importable
+        ensure_pet_importable()
     import _common
 
 from addons.pet.collectors import _cockpit_reader, _event_time, _plain_file

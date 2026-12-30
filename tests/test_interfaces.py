@@ -133,9 +133,9 @@ class CLITests(HubCase):
         self.assertEqual(json.loads(proc.stderr)["error"]["code"], "INVALID_ARGUMENT")
 
 
-def request(url, *, method="GET", target=None, headers=None, body=None):
+def request(url, *, method="GET", target=None, headers=None, body=None, timeout=5):
     parts = urlsplit(url)
-    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
     try:
         target = target or "/?" + parts.query
         if isinstance(headers, list):

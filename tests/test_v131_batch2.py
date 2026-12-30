@@ -368,16 +368,21 @@ class TunnelTests(HubCase):
         self.assertEqual(_winapi.WaitForSingleObject(handle, 2000), _winapi.WAIT_OBJECT_0)
 
     def test_tray_startup_injected_registry_and_custom_local_app_data(self):
-        local = self.root.parent / "本机应用 数据"
+        local = runtime(self.root).sandbox / "本机 数据"
         paths = runtime(self.root, isolated=True, local_app_data=local)
         registry = _Registry()
-        entry = self.root.parent / "忆桥 Stable" / "MemoBridge.exe"
+        # 模拟入口只参与命令行编码，不访问磁盘。避免深工作树路径在同一命令中重复三次。
+        entry = ROOT / ".test-忆桥 A.exe"
         startup = tunnel.TrayStartup(paths, registry=registry, resolve_entry=lambda: entry)
         self.assertEqual(startup.status(), dict(enabled=False, available=True, current_profile=False))
         self.assertTrue(startup.set(True)["current_profile"])
         self.assertEqual(updates._command_args(registry.value),
                          [str(entry), "--tray", "--root", str(self.root), "--local-app-data", str(local)])
         self.assertFalse(startup.set(False)["enabled"])
+        self.assertIsNone(registry.value)
+        entry = self.root.parent / ("长" * 160) / "MemoBridge.exe"
+        with self.assertRaisesRegex(HubError, "长度限制"):
+            startup.set(True)
         self.assertIsNone(registry.value)
         with self.assertRaisesRegex(HubError, "不访问 Windows 注册表"):
             tunnel.TrayStartup(paths).set(True)

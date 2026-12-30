@@ -1,5 +1,5 @@
 """本机档案。先在锁外读完整来源，再原子发布一份会话快照。"""
-from collections import Counter, defaultdict
+from collections import defaultdict
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
@@ -12,12 +12,12 @@ import stat
 import uuid
 from zipfile import BadZipFile, ZipFile
 
+from . import archive_index
 from .config import checked_path, data_path
 from .coordination import read_state, save_state
 from .db import check_database, file_lock, _setup, _transaction
 from .models import HubError, compact, diagnostic_error, invalid, line, now
 from .scope import project_path_key
-from .search import _queries, _tokens
 
 _SURFACES = {"codex": ("desktop",), "antigravity": ("desktop", "cli"),
              "workbuddy": ("desktop",), "dsh": ("desktop",), "chatgpt": ("export",)}
@@ -76,7 +76,13 @@ class TombstoneFilter:
             return True
         if not self.sources:
             return False
-        refs = json.loads(evidence_json)
+        try:
+            refs = json.loads(evidence_json)
+        except (ValueError, TypeError, RecursionError):
+            return True
+        if not isinstance(refs, list) or any(not isinstance(item, dict)
+                or not isinstance(item.get("ref"), str) for item in refs):
+            return True
         return bool(refs) and all(self._blocks_ref(item["ref"]) for item in refs)
 
     def blocks_memory_belief(self, mid, slot, vuid, title, body):
@@ -160,17 +166,13 @@ def _index(db, cid, title, turns):
                 < timedelta(minutes=45)):
             continue
         seq += 1
-        body = "\n".join([title, *(t[2] for t in turns[start:end])])
+        projection = archive_index.raw_projection(title, (t[2] for t in turns[start:end]))
         heading = turns[start][2][:100].splitlines()[0]
-        tokens = _tokens(body)
-        # 本地只提取原文词项，保留独立关键词列供后续章节摘要补充。
-        keywords = [k for k, _ in Counter(k for k in tokens[0] if len(k) > 1 and not k.isdigit()).most_common(6)]
+        keywords = archive_index.local_keywords(projection)
         chid = db.execute("""INSERT INTO chapters(cid,seq,start_seq,end_seq,started_at,ended_at,heading,keywords_json)
                              VALUES(?,?,?,?,?,?,?,?)""",
                           (cid, seq, start+1, end, turns[start][1], turns[end-1][1], heading, compact(keywords))).lastrowid
-        db.execute("INSERT INTO archive_fts_terms(rowid,terms,singles,identifiers) VALUES(?,?,?,?)",
-                   (chid, *(" ".join(v) for v in tokens)))
-        db.execute("INSERT INTO archive_fts_tri(rowid,body) VALUES(?,?)", (chid, body.casefold()))
+        archive_index.rebuild_chapter_indexes(db, dict(chid=chid), projection)
         start = end
 
 
@@ -219,10 +221,42 @@ class Archive:
                     version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version == 0:
                         db.executescript(Path(__file__).with_name("archive_schema.sql").read_text("utf-8"))
+                        archive_index.mark_current(db)
                     elif version != 1:
                         raise HubError("SCHEMA_MISMATCH", "档案版本不兼容")
                     yield db
                 db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+
+    def verify_indexes(self):
+        with self._read() as db:
+            return archive_index.verify_archive_indexes(db)
+
+    def rebuild_indexes(self):
+        """显式修复 v1 索引。完整校验通过才提交，不改会话、章节或 Dreaming 水位。"""
+        with self._write() as db:
+            return self._rebuild_indexes(db)
+
+    @staticmethod
+    def _rebuild_indexes(db):
+        legacy = not archive_index.is_current(db)
+        report = archive_index.verify_archive_indexes(db, repair=not legacy)
+        if legacy:
+            # 旧库可能只有倒排项损坏。逐章替换既会沿用坏索引，也会反复触发安全删除。
+            # 仅在原事务中重建两张派生表，发布失败连同旧索引一起回滚。
+            for table, columns in (("archive_fts_terms", "terms,singles,identifiers"),
+                                   ("archive_fts_tri", "body,tokenize='trigram'")):
+                db.execute(f"DROP TABLE {table}")
+                db.execute(f"CREATE VIRTUAL TABLE {table} USING fts5({columns})")
+                db.execute(f"INSERT INTO {table}({table},rank) VALUES('secure-delete',1)")
+            archive_index.verify_archive_indexes(db, repair=True)
+        if legacy or report["different"] or report["orphans"]:
+            check = archive_index.verify_archive_indexes(db)
+            if check["different"] or check["orphans"]:
+                raise HubError("INVALID_INDEX", "档案索引与原文不一致")
+        for table in ("archive_fts_terms", "archive_fts_tri"):
+            db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
+        archive_index.mark_current(db)
+        return report
 
     def initialize(self):
         with self._write():
@@ -383,9 +417,10 @@ class Archive:
 
                     with open_collector(self.hub, platform, surface, path=path, binary=binary,
                                         on_skip=mark_skipped, check=check, cancel_event=cancel_event) as source:
-                        account_sig, stream, complete = source
+                        account_sig = source.signature
                         verify_identity(account_sig)
-                        rows = list(stream)
+                        rows = list(source.stream)
+                    complete = source.complete
                 else:
                     verify_identity(account_sig)
                 mapping = self.hub.local_state.project_snapshot()["path_to_scope"]
@@ -412,6 +447,9 @@ class Archive:
                 with self._write() as db:
                     if self.grants().get(platform) != grant:
                         raise HubError("FORBIDDEN", "枚举期间授权已改变")
+                    if not archive_index.is_current(db):
+                        self._rebuild_indexes(db)
+                        check()
                     identity = compact([grant, account_sig])
                     db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?)", (key, identity))
                     for row in normalized:
@@ -419,15 +457,13 @@ class Archive:
                         counts[self._put(db, platform, surface, account_sig, row)] += 1
                     # 损坏的缓存仍可能对应已入库的会话，跳过后不能将其判定为删除。
                     check()
-                    self._missing(db, platform, surface, account_sig, seen, complete,
-                                  confirm_missing=not skipped, check=check)
+                    self._missing(db, platform, surface, account_sig, seen, success=True,
+                                  confirm_missing=complete and not skipped, check=check)
                     check()
             except HubError as exc:
                 if exc.code == "CANCELLED":
                     return dict(status="cancelled")
                 raise
-            if not complete:
-                return dict(status="source_unavailable", code="UNAVAILABLE", reason="来源未完成枚举，已保留旧档案", **counts)
             if skipped:
                 return dict(status="partial_failure", code="INVALID_RESPONSE", reason="部分来源记录无法读取，已保留旧档案", **counts)
             return dict(status="ok", **counts)
@@ -465,6 +501,8 @@ class Archive:
         with self._write() as db:
             if "chatgpt" not in self.grants():
                 raise HubError("FORBIDDEN", "ChatGPT 档案已停用")
+            if not archive_index.is_current(db):
+                self._rebuild_indexes(db)
             for row in rows:
                 counts[self._put(db, "chatgpt", "export", "export", row)] += 1
         return dict(counts)
@@ -472,8 +510,10 @@ class Archive:
     def _filter(self, scope, platform, include_deleted=False, include_unscoped=None):
         allowed = [p for p in self.grants() if platform is None or platform == p]
         clauses = ["c.origin_kind='user'", "c.platform IN (" + ",".join("?" for _ in allowed) + ")"]
+        clauses.append("NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.target_key=c.cid AND t.kind='purged_range')")
         if not include_deleted:
             clauses.append("c.status!='hidden_deleted'")
+            clauses.append("NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.target_key=c.cid AND t.kind='hidden_session')")
         if scope:
             clauses.append("(c.scope=? OR c.scope IS NULL)" if include_unscoped else "c.scope=?")
             allowed.append(scope)
@@ -533,7 +573,7 @@ class Archive:
 
     def conversation_search(self, query, scope=None, platform=None, date_from=None, date_to=None,
                             include_deleted=False, limit=10):
-        terms, tri, _, _ = _queries(line(query, "query", 512))
+        query, terms, tri = archive_index.archive_queries(line(query, "query", 512))
         where, args = self._filter(scope, platform, include_deleted)
         lower = _time(date_from) if date_from is not None else None
         upper = _time(date_to, end=True) if date_to is not None else None
@@ -549,26 +589,55 @@ class Archive:
         if not self.path.exists():
             return dict(items=[])
         scores, results = defaultdict(float), {}
+        pool = max(100, limit * 5)
+        columns = f"""{_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,h.start_seq,h.end_seq,
+                      h.started_at,h.ended_at,h.generated_by,h.keywords_json,h.summary"""
         with self._read() as db:
             for table, match in (("archive_fts_terms", terms), ("archive_fts_tri", tri)):
                 if not match:
                     continue
-                hits = db.execute(f"""SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,
-                                    h.start_seq,h.end_seq,h.started_at,h.ended_at
+                hits = db.execute(f"""SELECT {columns}
                                     FROM {table} JOIN chapters h ON h.chid={table}.rowid
                                     JOIN conversations c ON c.cid=h.cid
                                     WHERE {table} MATCH ? AND {where}
                                     ORDER BY bm25({table}),h.started_at DESC,h.chid LIMIT ?""",
-                                  [match, *args, max(100, limit*5)])
+                                  [match, *args, pool])
                 for rank, row in enumerate(hits, 1):
                     scores[row["chid"]] += 1 / (60 + rank)
-                    results[row["chid"]] = _public(row)
-        ordered = (dict(results[k], score=scores[k]) for k in sorted(scores, key=scores.get, reverse=True))
-        return dict(items=_diverse(ordered, limit))
+                    results[row["chid"]] = row
+            for rank, row in enumerate(archive_index.extra_hits(db, columns, where, args, query, pool), 1):
+                scores.setdefault(row["chid"], 1 / (60 + rank))
+                results[row["chid"]] = row
 
-    def conversation_chapter(self, cid, chapter_seq=None, around_turn=None, include_deleted=False):
+            def ordered():
+                for chid in sorted(scores, key=scores.get, reverse=True):
+                    row = results[chid]
+                    basis = archive_index.match_basis(db, row, query)
+                    if basis:
+                        item = _public(row)
+                        for field in ("generated_by", "keywords_json", "summary"):
+                            del item[field]
+                        yield dict(item, score=scores[chid], **basis)
+
+            return dict(items=_diverse(ordered(), limit))
+
+    def conversation_chapter(self, cid, chapter_seq=None, around_turn=None, include_deleted=False,
+                             *, offset=0, limit=None, max_bytes=None, text_offset=0, revision=None):
+        """旧签名完整读取。显式分页时目录按章节、正文按回合分页。保持选择条件不变，下一页传入 **next_page。
+        text_offset 是当前回合内的 UTF-8 字节偏移。预算覆盖整个紧凑 JSON 响应。
+        """
         if chapter_seq is not None and around_turn is not None:
             invalid("请只指定章节号或轮次")
+        selected = chapter_seq is not None or around_turn is not None
+        paged = bool(offset or text_offset or revision is not None or limit is not None or max_bytes is not None)
+        limit = _limit(50 if limit is None else limit)
+        max_bytes = 16384 if max_bytes is None else max_bytes
+        if (any(type(n) is not int or not 0 <= n < 2**63 - 1 for n in (offset, text_offset))
+                or any(n is not None and (type(n) is not int or not 1 <= n < 2**63)
+                       for n in (chapter_seq, around_turn)) or (text_offset and not selected)):
+            invalid("章节、轮次或分页位置无效")
+        if type(max_bytes) is not int or not 1024 <= max_bytes <= 16384:
+            invalid("max_bytes 须为 1024 到 16384")
         where, args = self._filter(None, None, include_deleted)
         if not self.path.exists():
             raise HubError("NOT_FOUND", "无可用档案")
@@ -577,19 +646,132 @@ class Archive:
                              [cid, *args]).fetchone()
             if not row:
                 raise HubError("NOT_FOUND", "无可用档案")
-            chapters = [dict(r) for r in db.execute("""SELECT seq,start_seq,end_seq,started_at,ended_at,
-                heading,summary FROM chapters WHERE cid=? ORDER BY seq""", (cid,))]
-            result = dict(conversation=_public(row), chapters=chapters)
-            if chapter_seq is not None or around_turn is not None:
-                for ch in chapters:
-                    if ch["seq"] == chapter_seq or (around_turn and ch["start_seq"] <= around_turn <= ch["end_seq"]):
-                        result["turns"] = [dict(r) for r in db.execute("""SELECT seq,role,created_at,text_body AS text
-                            FROM turns WHERE cid=? AND seq BETWEEN ? AND ? ORDER BY seq""",
-                            (cid, ch["start_seq"], ch["end_seq"]))]
-                        break
+            if revision is not None and row["revision"] != revision:
+                raise HubError("VERSION_CONFLICT", "会话已修订，请从第一页重新读取")
+            result = dict(conversation=_public(row), chapters=[], next_page=None)
+            if not paged:
+                result["chapters"] = [_chapter_info(ch) for ch in db.execute("""
+                    SELECT seq,start_seq,end_seq,started_at,ended_at,heading,summary,0 AS summary_truncated
+                    FROM chapters WHERE cid=? ORDER BY seq""", (cid,))]
+                if selected:
+                    for ch in result["chapters"]:
+                        if ch["seq"] == chapter_seq or (around_turn and ch["start_seq"] <= around_turn <= ch["end_seq"]):
+                            result["turns"] = [dict(t) for t in db.execute("""
+                                SELECT seq,role,created_at,snippet_hash,text_body AS text FROM turns
+                                WHERE cid=? AND seq BETWEEN ? AND ? ORDER BY seq""",
+                                (cid, ch["start_seq"], ch["end_seq"]))]
+                            break
+                    else:
+                        invalid("章节或轮次不存在")
+                return result
+            sql = """SELECT seq,start_seq,end_seq,started_at,ended_at,heading,
+                     substr(summary,1,512) AS summary,length(summary)>512 AS summary_truncated
+                     FROM chapters WHERE cid=?"""
+            if not selected:
+                rows = db.execute(sql + " ORDER BY seq LIMIT ? OFFSET ?", (cid, limit + 1, offset))
+                return _page(result, rows, "chapters", limit, offset, 0, max_bytes)
+            chapter = db.execute(sql + " AND (seq=? OR ? BETWEEN start_seq AND end_seq)",
+                                 (cid, chapter_seq, around_turn)).fetchone()
+            if not chapter:
+                invalid("章节或轮次不存在")
+            result["chapters"].append(_chapter_info(chapter))
+            result["turns"] = []
+            start = chapter["start_seq"] + offset
+            if start > chapter["end_seq"]:
+                invalid("回合偏移超出章节")
+            rows = db.execute("""SELECT seq,role,created_at,snippet_hash,
+                substr(CAST(text_body AS BLOB),CASE WHEN seq=? THEN ? ELSE 1 END,?) AS chunk,
+                length(CAST(text_body AS BLOB)) AS total FROM turns
+                WHERE cid=? AND seq BETWEEN ? AND ? ORDER BY seq LIMIT ?""",
+                (start, text_offset + 1, max_bytes, cid, start, chapter["end_seq"], limit + 1))
+            return _page(result, rows, "turns", limit, offset, text_offset, max_bytes)
+
+
+def _chapter_info(row):
+    info = dict(row)
+    if info["summary"] is not None:
+        info["summary_source"] = "generated"
+    if not info["summary_truncated"]:
+        del info["summary_truncated"]
+    return info
+
+
+def _page(result, rows, field, limit, offset, text_offset, budget):
+    items = result[field]
+    revision = result["conversation"]["revision"]
+
+    def fits():
+        return len(compact(result).encode()) <= budget
+
+    def cursor(index, byte=0):
+        return dict(offset=offset + index, text_offset=byte, revision=revision)
+
+    for index, row in enumerate(rows):
+        if index == limit:
+            result["next_page"] = cursor(index)
+            break
+        byte = text_offset if index == 0 else 0
+        if field == "chapters":
+            item = _chapter_info(row)
+        else:
+            if byte >= row["total"] or not row["chunk"] or row["chunk"][0] & 0xc0 == 0x80:
+                invalid("正文偏移必须落在 UTF-8 字符起点")
+            # SQL 最多取一页字节，忽略末尾不完整字符，续页从已返回的字节数继续。
+            text = row["chunk"].decode("utf-8", errors="ignore")
+            item = dict(seq=row["seq"], role=row["role"], created_at=row["created_at"],
+                        text=text, snippet_hash=row["snippet_hash"])
+            if byte:
+                item.update(text_offset=byte, partial=True)
+        items.append(item)
+        result["next_page"] = cursor(index + 1)
+        if fits() and (field == "chapters" or byte + len(text.encode()) == row["total"]):
+            continue
+        if index:
+            items.pop()
+            result["next_page"] = cursor(index)
+            break
+        # 首行也放不下时先压缩展示元数据，保留会话标识、修订与回合区间。
+        if field == "turns":
+            # 先为至少一个完整字符和它的续页位置留足空间，避免恰好只装得下元数据。
+            item.update(text=text[:1], text_offset=byte, partial=True)
+            result["next_page"] = cursor(0, byte + len(item["text"].encode()))
+        chapter = result["chapters"][0]
+        if not fits() and chapter.get("summary"):
+            chapter.update(summary=None, summary_truncated=True)
+        if not fits():
+            chapter["heading"] = ""
+            result["metadata_truncated"] = True
+            for key in ("title", "cwd", "external_id", "model_observed"):
+                result["conversation"][key] = None
+            if not fits():
+                result["conversation"]["scope"] = None
+        if field == "turns":
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                item["text"] = text[:mid]
+                result["next_page"] = cursor(0, byte + len(item["text"].encode()))
+                if fits():
+                    lo = mid
                 else:
-                    invalid("章节或轮次不存在")
-            return result
+                    hi = mid - 1
+            if not lo:
+                invalid("预算不足以容纳回合信息")
+            item["text"] = text[:lo]
+            end = byte + len(item["text"].encode())
+            if end < row["total"]:
+                result["next_page"] = cursor(0, end)
+                break
+            result["next_page"] = cursor(1)
+            if not byte:
+                del item["partial"]
+        if not fits():
+            invalid("预算不足以容纳章节信息")
+    else:
+        result["next_page"] = None
+    if not fits():
+        invalid("预算不足以容纳会话信息")
+    return result
 
 
 def _tail(db, cid, budget):

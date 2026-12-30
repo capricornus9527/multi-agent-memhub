@@ -435,7 +435,7 @@ class ExternalAgentTests(HubCase):
                                       capture_output=True, timeout=15)
                 self.assertEqual((proc.returncode, proc.stdout), (2, b""))
                 self.assertEqual(json.loads(proc.stderr)["error"]["code"], code)
-        with patch.object(mcp_server, "PromptDriftWatcher", side_effect=AssertionError("启动了监视器")):
+        with patch("memhub.prompt_drift.PromptDriftWatcher", side_effect=AssertionError("启动了监视器")):
             self.code("NOT_ENABLED", mcp_server.run, self.hub, AGENT, propose_only=True)
 
     def test_cli_propose_only_does_not_upgrade_v4(self):

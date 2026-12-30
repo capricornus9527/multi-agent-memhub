@@ -13,7 +13,9 @@ from uuid import uuid4
 from memhub.models import HubError, invalid
 from memhub.config import data_path, runtime
 
-from .model_router import clean_model_name, validate_model_mappings
+from memhub.host_readers import clean_metadata
+
+from .model_router import validate_model_mappings
 
 
 class PetState(StrEnum):
@@ -378,16 +380,6 @@ def clean_tool_name(value):
         return ""
     name = value.strip()
     return name[:64] if re.fullmatch(r"[\w][\w.-]*", name) else ""
-
-
-def clean_metadata(value, *, model=False):
-    """仅收取有界的单个标识符；保留原始大小写以便区分会话与请求。"""
-    if model:
-        return clean_model_name(value)
-    if not isinstance(value, str) or len(value) > 128:
-        return ""
-    name = value.strip(" ")
-    return name if re.fullmatch(r"[\w][\w.:@+-]*", name) else ""
 
 
 def append_event(root, event=None, *, force=False, automatic=False, **fields):

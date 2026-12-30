@@ -7,13 +7,14 @@ from hashlib import sha256
 from itertools import combinations
 import math
 import os
+from pathlib import Path
 import re
 import threading
 import time
 import uuid
 
 from memhub.config import runtime
-from ..daemon import _birth, _launch, _lock, _path, _start_daemon, _stop_daemon, daemon_status
+from ..daemon import _birth, _component_start, _launch, _lock, _path, _start_daemon, _stop_daemon, daemon_status
 from ..model_router import FAMILIES, route_model
 from ..protocol import (atomic_write_json, is_enabled, permission, pet_dir, read_config_readonly,
                         update_config, _read_object)
@@ -182,6 +183,7 @@ def _remove(root, token):
                 time.sleep(delay)
 
 
+@_component_start()
 def start_desktop(root):
     if not is_enabled(root) or not permission(root, "sample"):
         return _start_desktop(root)
@@ -274,6 +276,12 @@ def stop_desktop(root, *, expected=None):
 
 def run_desktop(root, *, once=False, duration_sec=None, _token=None):
     """显式前台运行或接管启动票据。未开启办公区时，限时预览全程只读。"""
+    from memhub.pet_process import lease
+    with lease(Path(__file__).resolve().parents[3], root, "desktop"):
+        return _run_desktop(root, once=once, duration_sec=duration_sec, _token=_token)
+
+
+def _run_desktop(root, *, once=False, duration_sec=None, _token=None):
     _require_runtime()
     if duration_sec is not None and (type(duration_sec) not in (int, float)
             or not math.isfinite(duration_sec) or duration_sec <= 0):

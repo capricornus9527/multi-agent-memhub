@@ -27,6 +27,23 @@ def estimated_tokens(text):
     return (_size(text)[1] + 13) // 14
 
 
+def account(result, *, item_bytes=0, item_units=0):
+    """按最终紧凑 JSON 回填自计费字段，直至统计数字的位宽也稳定。"""
+    result.update(utf8_bytes=0, estimated_tokens=0)
+    while True:
+        text = compact(result)
+        size, units = _size(text)
+        size += item_bytes
+        tokens = (units + item_units + 13) // 14
+        if (size, tokens) == (result["utf8_bytes"], result["estimated_tokens"]):
+            return result
+        result.update(utf8_bytes=size, estimated_tokens=tokens)
+        if "budget_mode" in result:
+            result["used_budget"] = result[result["budget_mode"]]
+        elif "budget" in result:
+            result["budget"]["used"] = len(text)
+
+
 def validate_budget(token_budget, budget_mode):
     if type(token_budget) is not int or not 256 <= token_budget <= 65536:
         invalid("token_budget 必须是 256..65536 的整数")
@@ -71,23 +88,49 @@ def select_groups(groups, limit):
     return [(k, item) for k in _OUTPUT_ORDER for item in groups[k][:counts[k]]]
 
 
-def _allocate(groups, rows, available, mode):
-    """按序列化成本分配。首项元数据是可用下限，短类先退还用不完的额度。"""
-    def cost(row):
-        size, units = _size(compact(row))
-        return size if mode == "utf8_bytes" else (units + 13) // 14
+def select_primary(ranked, levels, limit):
+    """先保留约束和原查询强命中，同层沿用组内名次，其余名额才参与分组配额。"""
+    priority = []
+    remaining = {key: [] for key in _QUOTAS}
+    for group, vid in ranked:
+        if group == "constraint" or levels.get(vid, 0):
+            priority.append((group, vid))
+        else:
+            remaining[group].append(vid)
+    priority.sort(key=lambda pair: (0, 0) if pair[0] == "constraint" else (1, -levels[pair[1]]))
+    return priority[:limit] + select_groups(remaining, max(0, limit - len(priority)))
 
+
+def _reduced(row):
+    """配额估算与实际装填共用的窄窗口投影，保留版本、约束和否决身份。"""
+    item = {k: v for k, v in row.items() if v is not None and v != []}
+    evidence = item.pop("evidence", None)
+    if evidence:
+        item["evidence_count"] = len(evidence)
+    return item
+
+
+def _cost(row, mode):
+    size, units = _size(compact(row))
+    return size if mode == "utf8_bytes" else (units + 13) // 14
+
+
+def _allocate(groups, rows, available, mode, guard_floor):
+    """先预留约束组的可交付投影，再为其余组保留首项，短组退还用不完的额度。"""
     demand, minimum = {}, {}
     for key, row in zip(groups, rows):
-        demand[key] = demand.get(key, 0) + cost(row)
+        demand[key] = demand.get(key, 0) + _cost(row, mode)
         if key not in minimum:
-            minimum[key] = cost(dict(row, body=row["body"][:16]))
+            minimum[key] = guard_floor if key == "constraint" else _cost(
+                dict(_reduced(row), body=row["body"][:16]), mode)
     if len(demand) < 2 or sum(demand.values()) <= available:
         return None
     quotas = dict.fromkeys(demand, 0)
     # 极小预算无法容纳所有类别时，先保证静态约束和直接相关项。
     left = available
     active = []
+    if minimum.get("constraint", 0) > left:
+        return None
     for k in _QUOTAS:
         if k in demand and minimum[k] <= left:
             active.append(k)
@@ -107,6 +150,24 @@ def _allocate(groups, rows, available, mode):
         available -= quotas[key]
         active.remove(key)
     return quotas
+
+
+def _remember_window(partial, vuid, start, end):
+    """同一不可变版本内合并已下发的半开字符区间，只抑制完全覆盖的窗口。"""
+    windows = partial.get(vuid, [])
+    if isinstance(windows, int):
+        # 旧回执只有长度，无法推断起点。首次重读后再按位置去重。
+        windows = []
+    if any(left <= start and end <= right for left, right in windows):
+        return False
+    merged = []
+    for left, right in sorted([*windows, [start, end]]):
+        if merged and left <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], right)
+        else:
+            merged.append([left, right])
+    partial[vuid] = merged
+    return True
 
 
 def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = None, *,
@@ -129,23 +190,23 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
             meta.update(extra_meta)
             if not count:
                 meta.pop("pinned_heading", None)
-        while True:
-            b, u = _size(compact(meta))
-            b += size + commas
-            t = (u + cost + 4 * commas + 13) // 14
-            if (b, t) == (meta["utf8_bytes"], meta["estimated_tokens"]):
-                return meta
-            meta.update(utf8_bytes=b, estimated_tokens=t,
-                        used_budget=b if budget_mode == "utf8_bytes" else t)
+        return account(meta, item_bytes=size + commas, item_units=cost + 4 * commas)
 
     def fits(item, shortened):
         b, u = _size(compact(item))
-        if quotas and (b if budget_mode == "utf8_bytes" else (u + 13) // 14) > quotas[key]:
+        if quotas and (b if budget_mode == "utf8_bytes" else (u + 13) // 14) > quotas[key] - reserved:
             return False
         meta = measure(len(items) + 1, shortened or cut, total_bytes + b, units + u)
-        return meta["used_budget"] <= token_budget
+        return meta["used_budget"] <= token_budget - reserved
 
     # 极小预算可能连完整路径都容不下。优先保留冲突状态和建议名称。
+    if extra_meta and ("dormant" in extra_meta or "relay_hint" in extra_meta):
+        # 可省提示不能把首条约束或命中项挤出窗口。
+        minimum = _size(compact(dict(_reduced(rows[0]), body=rows[0]["body"][:16]))) if rows else (0, 0)
+        for name in ("dormant", "relay_hint"):
+            if name in extra_meta and measure(int(bool(rows)), True, *minimum)["used_budget"] > token_budget:
+                extra_meta = dict(extra_meta)
+                del extra_meta[name]
     if extra_meta and measure(0, False, 0, 0)["used_budget"] > token_budget:
         if "scope_alignment" in extra_meta:
             alignment = dict(extra_meta["scope_alignment"])
@@ -158,26 +219,32 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
             invalid("预算不足以容纳附加字段")
 
     quotas = None
+    reserved = 0
+    floors = {}
     if groups:
         # measure 已计逗号和附加字段。留出最终预算统计数字增长的空间。
         available = token_budget - measure(len(rows), True, 0, 0)["used_budget"] - 12
-        quotas = _allocate(groups, rows, available, budget_mode)
+        # 保留首项及后续红线、否决的最低配额。普通置顶共享组内余额，不能挤掉直接命中。
+        for index, (key, row) in enumerate(zip(groups, rows)):
+            if key != "constraint":
+                break
+            if index and row.get("constraint_level") != "redline" and row.get("state") != "rejected":
+                continue
+            cost = _cost(dict(_reduced(row), body=row["body"][:16]), budget_mode)
+            if index and reserved + cost > available:
+                break
+            floors[index] = cost
+            reserved += cost
+        quotas = _allocate(groups, rows, available, budget_mode, reserved)
     for index, row in enumerate(rows):
         key = groups[index] if groups else None
+        reserved -= floors.get(index, 0)
         if quotas and not quotas[key]:
             continue
         shortened = not fits(row, False)
         if shortened:
-            # 旧客户端的窄窗口仍需能看到命中原文。仅当连最小片段都放不下时省去空字段。
-            if not fits(dict(row, body=""), True):
-                row = dict(row)
-                if row.get("review_after") is None:
-                    row.pop("review_after", None)
-                if row.get("evidence"):
-                    row["evidence_count"] = len(row["evidence"])
-                row.pop("evidence", None)
-                if not fits(dict(row, body=""), True):
-                    row = {k: v for k, v in row.items() if v is not None and v != []}
+            if not fits(dict(row, body=row["body"][:16]), True):
+                row = _reduced(row)
             body = row["body"]
             center = _center(body, needles)
             # 随长度增加，窗口只向两侧扩展，JSON 转义后成本也单调。
@@ -188,7 +255,7 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
                 start = max(0, min(len(body) - length, center - length // 2))
                 part = dict(row, body=body[start:start + length])
                 if fits(part, True):
-                    best = part
+                    best = part, start, start + length
                     low = length + 1
                 else:
                     high = length - 1
@@ -196,13 +263,9 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
                 if quotas:
                     continue
                 break
-            row = best
-            if partial_full is not None:
-                # 在最终预算计量前丢弃无增益片段，不影响同批完整条目的下发状态。
-                size = len(row["body"])
-                if size <= partial_full.get(row["vuid"], -1):
-                    continue
-                partial_full[row["vuid"]] = size
+            row, start, end = best
+            if partial_full is not None and not _remember_window(partial_full, row["vuid"], start, end):
+                continue
             cut = True
         elif partial_full is not None:
             partial_full.pop(row["vuid"], None)
@@ -212,9 +275,10 @@ def pack(rows, needles, token_budget, budget_mode, extra_meta: dict | None = Non
         items.append(row)
         if quotas:
             quotas[key] -= b if budget_mode == "utf8_bytes" else (u + 13) // 14
-        elif cut:
+        elif cut and not reserved:
             break
-    if extra_meta and not any(r.get("pinned") for r in items):
+    if extra_meta and not any(r.get("pinned") or r.get("constraint_level") in ("redline", "core")
+                              or r.get("state") == "rejected" for r in items):
         extra_meta = {k: v for k, v in extra_meta.items() if k != "pinned_heading"}
     result = measure(len(items), cut, total_bytes, units)
     result["items"] = items

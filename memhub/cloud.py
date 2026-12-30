@@ -691,8 +691,10 @@ class Cloud:
                 if not directory.is_dir() or not os.access(directory, os.W_OK):
                     return skip("云盘不可写")
                 self._repair_head()
-                archive_ready = (data_path(self.db.directory, "archive_unlock.dpapi").is_file()
-                                 and data_path(directory, "archive_backup", "key_check.json").is_file())
+                from .archive_backup import _token, backup_machine
+                archive_root = data_path(directory, "archive_backup")
+                archive_ready = (data_path(archive_root, "key_check.json").is_file()
+                                 and _token(self.hub, archive_root).is_file())
                 with self.db.read() as conn:
                     main_dirty = _dirty(conn, state, _seq(conn), _registry(self.hub.root))
                     if not main_dirty and not (archive_ready and _archive_dirty(self.hub, state)):
@@ -705,8 +707,6 @@ class Cloud:
                     with self._transfer():
                         result = dict(pushed=True, **self._push(automatic=True))
             if archive_ready:
-                from .archive_backup import backup_machine
-
                 try:
                     backup_machine(self.hub, directory)
                 except (OSError, HubError, ValueError, sqlite3.DatabaseError):

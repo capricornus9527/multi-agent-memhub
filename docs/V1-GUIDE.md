@@ -70,7 +70,7 @@ if ((Test-Path -LiteralPath '.\MemoBridge.exe') -or (Test-Path -LiteralPath '.\M
 3. 记忆管家的手动检查与按条确认见[管家手册](STEWARD_PLAYBOOK.md)。网页简报在“发给 AI”中选择接收方、用途、项目，实际提供后才确认送达。私有快照和本机可信客户端可能包含私有记忆。
 4. Work 专用连接以 `mcp --work` 启动。仅当本机受信启动器能提供经核验的两个非凭据标识 `MEMHUB_WORK_ACCOUNT_ID` 与 `MEMHUB_WORK_CONNECTION_ID` 时使用。经同一受信环境运行 `work invite <会议ID> --confirm`，默认 120 分钟，撤销用 `work revoke <会议ID> --confirm`。每场单独邀请。若宿主无法绑定身份或要求逐次确认，改用手动确认或网页回贴，不向普通席位开放完整工具组。
 5. 云盘先在专用同步目录建立备份，确认私人快照范围后再推送。多分支请逐一指定快照拉取。历史取回会校验预览并追加一个新版本。设备登记使用 `cloud devices register --confirm`，退役和重新接入须另行核实。整理设备可先用 `cloud retention preview` 查看分级；启用和标记须主动确认。宽限期内用 `cloud retention undo --snapshot-id <标识> --confirm` 转为保护。真实模式的回收操作仅返回预览。
-6. 桌宠默认关闭。只在办公区设置里选需要的活动采样、会话活动和随管理台启动。模型台词与记忆摘要独立授权。参见[桌宠说明](../addons/pet/README.md)。
+6. 桌宠默认关闭。只在办公区设置里选需要的活动采样、会话活动和随管理台启动。模型台词与记忆摘要独立授权。参见[桌宠说明](https://github.com/capricornus9527/multi-agent-memhub/blob/pet-v1.0.0/addons/pet/README.md)。
 
 ### 接力状态核对
 

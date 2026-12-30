@@ -8,6 +8,8 @@ import time
 from urllib.parse import unquote
 
 from memhub.models import HubError, invalid
+from memhub.config import checked_path
+from memhub.pet_component import check_resource
 from memhub.platforms import validate_platform_id
 
 from .animation_spec import shared_spec
@@ -72,13 +74,20 @@ def overview(root):
                                   for part in STUDIO_PARTS})
 
 
+def _static_bytes(filename):
+    path = checked_path(_STAGE / filename)
+    content = path.read_bytes()
+    check_resource(_STAGE.parents[1], path, content)
+    return content
+
+
 def resource(root, key):
     """由已认证的 GET 路由调用。路径按段解码一次，nosniff 由 HTTP 层统一发送。"""
     if key in _STATIC:
         filename, mime = _STATIC[key]
-        content = (_STAGE / filename).read_bytes()
+        content = _static_bytes(filename)
         if key == "stage.js":
-            content = (_STAGE / "web_player.js").read_bytes() + b"\n" + content
+            content = _static_bytes("web_player.js") + b"\n" + content
         return content, mime, {}
     missing = HubError("NOT_FOUND", "剧场素材不存在")
     if not key.startswith(("asset/", "studio/")):
@@ -100,6 +109,8 @@ def resource(root, key):
             source, pack_id, *names = parts
             resolve = partial(resolve_asset_path, root, source, pack_id, "/".join(names))
         path = resolve()
+        if path.is_relative_to(_STAGE):
+            checked_path(path)
         mime = _MIME.get(path.suffix.lower())
         if mime is None:
             raise missing
@@ -112,6 +123,8 @@ def resource(root, key):
             if opened.st_nlink != 1 or not os.path.samestat(opened, current) or not os.path.samestat(before, opened):
                 raise missing
             content = stream.read()
+        if path.is_relative_to(_STAGE):
+            check_resource(_STAGE.parents[1], path, content)
     except (OSError, RuntimeError, ValueError) as exc:
         raise missing from exc
     headers = {"Content-Security-Policy": "sandbox; default-src 'none'"} if mime == "image/svg+xml" else {}

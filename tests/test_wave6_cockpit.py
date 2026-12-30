@@ -427,7 +427,10 @@ class Wave6CockpitTests(WebCase):
               await button.onclick();
               result.push([input.value, path.value]);
               const project = {scope:'demo', paths:[]};
-              for (const open of [$('cloudConfigBtn').onclick, () => editProject(project,'old'), () => editProject(project,'')]) {
+              $('backupForm').elements = {cloud_dir:$('backupDirectory')};
+              await $('backupPick').onclick();
+              result.push($('backupDirectory').value);
+              for (const open of [() => editProject(project,'old'), () => editProject(project,'')]) {
                 open();
                 await box.querySelector('button').onclick();
                 result.push(box.querySelector('input').value);

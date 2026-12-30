@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-if not __package__:
+if not __package__ and not sys.flags.isolated:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 

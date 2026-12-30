@@ -9,6 +9,7 @@ internal static class McpShim
     static int Main(string[] args)
     {
         try {
+            args = Layout.NormalizeOptions(args);
             string folder = Layout.Select(Console.Error.WriteLine);
             var command = new List<string> { "-B", "-u", "-X", "utf8", Path.Combine(folder, "hub.py") };
             var options = new List<string>();

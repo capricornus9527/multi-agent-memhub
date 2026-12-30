@@ -1,8 +1,8 @@
 """将具体模型名映射到角色。自定义键支持精确名及末尾的前缀通配符 *。"""
 
-import re
 from typing import NamedTuple
 
+from memhub.host_readers import clean_model_name
 from memhub.models import invalid
 from memhub.platforms import validate_platform_id
 
@@ -25,21 +25,12 @@ _PREFIXES = {
     "glm": "glm", "kimi": "kimi", "moonshot": "kimi", "minimax": "minimax",
     "grok": "grok", "doubao": "doubao",
 }
-_MODEL_ID = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9._-]*/)*[A-Za-z0-9][A-Za-z0-9._:@+-]*")
 
 
 class ModelRoute(NamedTuple):
     model_family: str
     name: str
     pack_id: str | None
-
-
-def clean_model_name(value):
-    """保留模型标识的大小写、命名空间和版本；拒绝控制符、多词正文及截断碰撞。"""
-    if not isinstance(value, str) or len(value) > 128:
-        return ""
-    name = value.strip(" ")
-    return name if _MODEL_ID.fullmatch(name) else ""
 
 
 def _placeholder(name):
