@@ -12,18 +12,24 @@ import stat
 import uuid
 from zipfile import BadZipFile, ZipFile
 
-from . import archive_index
+from . import archive_index, dream_store
 from .config import checked_path, data_path
 from .coordination import read_state, save_state
 from .db import check_database, file_lock, _setup, _transaction
 from .models import HubError, compact, diagnostic_error, invalid, line, now
 from .scope import project_path_key
 
+ARCHIVE_SCHEMA_VERSION = 1
 _SURFACES = {"codex": ("desktop",), "antigravity": ("desktop", "cli"),
              "workbuddy": ("desktop",), "dsh": ("desktop",), "chatgpt": ("export",)}
-_COLUMNS = """c.cid,c.platform,c.surface,c.external_id,c.scope,c.cwd,c.title_display AS title,
+_BINDING = "archive_binding(c.cwd,c.scope,c.created_at,c.meta_json)"
+_SOURCE_OK = """json_extract(c.meta_json,'$.coverage_gap') IS NULL AND EXISTS(
+    SELECT 1 FROM json_each(?) g WHERE g.key=c.platform AND (c.platform='chatgpt' OR EXISTS(
+        SELECT 1 FROM archive_meta a WHERE a.key='source:'||c.platform||':'||c.surface
+        AND json_extract(a.value,'$[0]')=g.value AND json_extract(a.value,'$[1]')=c.account_sig)))"""
+_COLUMNS = f"""c.cid,c.platform,c.surface,c.external_id,c.scope,c.cwd,c.title_display AS title,
               c.created_at,c.updated_at,c.status,c.model_observed,c.content_hash AS revision,
-              c.meta_json"""
+              c.meta_json,{_BINDING} AS binding_status"""
 
 
 def _hash(value):
@@ -123,8 +129,56 @@ def _time(value, *, end=False):
         invalid("无效的档案时间")
 
 
-def _normalize(row, mapping):
+def _activity_range(date_from, date_to):
+    """日期按本机日历取闭区间，有时区的时间戳按给定瞬间比较。"""
+    if date_from is None and date_to is None:
+        return ()
+    lower = _time(date_from) if date_from is not None else ""
+    upper = _time(date_to, end=True) if date_to is not None else "9999-12-31T23:59:59.999999Z"
+    if lower > upper:
+        invalid("开始时间晚于结束时间")
+    return lower, upper
+
+
+def _chapter_activity(where, args, bounds):
+    if not bounds:
+        return where, args
+    return where + """ AND EXISTS (SELECT 1 FROM turns activity WHERE activity.cid=h.cid
+        AND activity.seq BETWEEN h.start_seq AND h.end_seq AND activity.created_at BETWEEN ? AND ?)""", [*args, *bounds]
+
+
+def _chat_rows(db, where, args, bounds, *, limit=-1, offset=0):
+    # 每场只取期间内最后一个回合做回跳锚点，列表顺序仍按会话的最近更新。
+    columns, joins = _COLUMNS, ""
+    if bounds:
+        columns += ",h.seq AS chapter_seq,h.heading,h.start_seq,t.seq AS around_turn,t.created_at AS activity_at"
+        joins = """JOIN turns t ON t.tid=(SELECT tid FROM turns WHERE cid=c.cid
+            AND created_at BETWEEN ? AND ? ORDER BY seq DESC LIMIT 1)
+            JOIN chapters h ON h.cid=c.cid AND t.seq BETWEEN h.start_seq AND h.end_seq"""
+    rows = db.execute(f"""SELECT {columns} FROM conversations c {joins} WHERE {where}
+        ORDER BY c.updated_at DESC,c.cid LIMIT ? OFFSET ?""", [*bounds, *args, limit, offset])
+    return map(_public, rows)
+
+
+def binding_status(projects, cwd, scope, created, raw):
+    """全库历史可读。项目查询、接力和回顾共用同一份采集归属判断。"""
+    if not scope:
+        return "historical" if cwd in projects["path_to_scope"] else "unscoped"
+    meta = json.loads(raw)
+    captured = meta.get("binding_revision")
+    if not captured or scope != projects["path_to_scope"].get(cwd) or captured != projects["binding_revisions"].get(cwd):
+        return "historical"
+    cutoff = projects["binding_cutoffs"].get(cwd)
+    if cutoff and (meta.get("created_unknown") or not created or created < cutoff):
+        return "historical"
+    return "current"
+
+
+def _normalize(row, projects=None, *, owner=None):
     key = line(row["external_id"], "external_id", 1024)
+    if row.get("status") == "deleted":
+        return dict(external_id=key, status="deleted", cwd=None, turns=[],
+                    meta_json=compact({"owner_hash": _hash(owner)} if owner else {}))
     cwd = row.get("cwd")
     try:
         cwd = project_path_key(cwd) if cwd else None
@@ -133,7 +187,9 @@ def _normalize(row, mapping):
     turns = []
     created = row.get("created_at") or row.get("updated_at") or 0
     fallback = created if any(t.get("created_at") for t in row["turns"]) else row.get("updated_at") or created
-    for item in row["turns"]:
+    for seq, item in enumerate(row["turns"], 1):
+        if "seq" in item and (type(item["seq"]) is not int or item["seq"] != seq):
+            raise HubError("PARTIAL_SNAPSHOT", "消息序号缺失或乱序")
         stamp = _time(item.get("created_at") or (turns[-1][1] if turns else fallback))
         if item["role"] in ("user", "assistant", "outline") and isinstance(item["text"], str) and item["text"]:
             turns.append((item["role"], stamp, item["text"]))
@@ -141,10 +197,22 @@ def _normalize(row, mapping):
     status = row.get("status", "active")
     if status not in ("active", "archived"):
         invalid("无效的会话状态")
+    if "full_turn_count" in row:
+        if type(row["full_turn_count"]) is not int or row["full_turn_count"] != len(turns):
+            raise HubError("PARTIAL_SNAPSHOT", "完整消息总数与实际读取数不符")
     meta = dict(row.get("meta_json") or {})
+    meta.pop("coverage_gap", None)
+    meta.pop("owner_hash", None)
+    if owner:
+        meta["owner_hash"] = _hash(owner)
+    # 只有本机项目快照能证明采集归属。宿主元数据不得指定绑定代次。
+    meta.pop("binding_revision", None)
+    scope = projects["path_to_scope"].get(cwd) if projects else None
+    if scope and (revision := projects["binding_revisions"].get(cwd)):
+        meta["binding_revision"] = revision
     if not row.get("created_at") and not (row["turns"] and row["turns"][0].get("created_at")):
         meta["created_unknown"] = True
-    return dict(external_id=key, cwd=cwd, scope=mapping.get(cwd), title_raw=title,
+    return dict(external_id=key, cwd=cwd, scope=scope, title_raw=title,
                 origin_kind=row.get("origin_kind", "unknown"), status=status,
                 created_at=_time(row.get("created_at") or (turns[0][1] if turns else created)),
                 updated_at=_time(row.get("updated_at") or (turns[-1][1] if turns else created)),
@@ -176,9 +244,32 @@ def _index(db, cid, title, turns):
         start = end
 
 
+def _short_snapshot(db, cid, turns):
+    # 游标正常结束也可能漏掉中间页。逆序核对，识别前移的旧消息，不能用新尾部抵消。
+    later, dated = set(), set()
+    for seq, role, stamp, digest in db.execute("""SELECT seq,role,created_at,snippet_hash
+            FROM turns WHERE cid=? ORDER BY seq DESC""", (cid,)):
+        if seq > len(turns):
+            return True
+        new_role, new_stamp, text = turns[seq-1]
+        key = (new_role, _hash(text))
+        if key != (role, digest):
+            if key in later or (seq == 1 and new_stamp > stamp):
+                return True
+        elif new_stamp > stamp and (key, new_stamp) in dated:
+            return True
+        later.add((role, digest))
+        dated.add(((role, digest), stamp))
+    return False
+
+
 def _public(row):
     item = dict(row)
-    item["full_text_available"] = json.loads(item.pop("meta_json")).get("full_text_available", True)
+    meta = json.loads(item.pop("meta_json"))
+    item["full_text_available"] = meta.get("full_text_available", True)
+    item["binding_revision"] = meta.get("binding_revision")
+    if "coverage_gap" in meta:
+        item["coverage_gap"] = meta["coverage_gap"]
     return item
 
 
@@ -222,8 +313,9 @@ class Archive:
                     if version == 0:
                         db.executescript(Path(__file__).with_name("archive_schema.sql").read_text("utf-8"))
                         archive_index.mark_current(db)
-                    elif version != 1:
+                    elif version != ARCHIVE_SCHEMA_VERSION:
                         raise HubError("SCHEMA_MISMATCH", "档案版本不兼容")
+                    dream_store.initialize(db)
                     yield db
                 db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
 
@@ -268,9 +360,21 @@ class Archive:
         with closing(sqlite3.connect(self.path.as_uri()+"?mode=ro", uri=True, autocommit=True)) as db:
             _setup(db, readonly=True)
             db.execute("BEGIN")
-            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            if db.execute("PRAGMA user_version").fetchone()[0] != ARCHIVE_SCHEMA_VERSION:
                 raise HubError("SCHEMA_MISMATCH", "档案尚未就绪或版本不兼容")
+            # 延迟到第一次使用，避免无关的档案只读路径加载项目配置。
+            projects = None
+
+            def status(cwd, scope, created, raw):
+                nonlocal projects
+                if projects is None:
+                    projects = self.hub.local_state.project_snapshot()
+                return binding_status(projects, cwd, scope, created, raw)
+
+            db.create_function("archive_binding", 4, status, deterministic=True)
             yield db
+            if projects is not None and self.hub.local_state.project_snapshot()["binding_revisions"] != projects["binding_revisions"]:
+                raise HubError("VERSION_CONFLICT", "查询期间目录绑定已变化，请重试")
 
     def authorize(self, platform, enabled, *, first_import=False):
         if platform not in _SURFACES or type(enabled) is not bool:
@@ -291,7 +395,12 @@ class Archive:
     def tombstone_filter(self):
         if self.path.exists():
             with self._read() as db:
-                return TombstoneFilter(db.execute("SELECT kind,target_key,fingerprint,reason FROM tombstones"))
+                stones = TombstoneFilter(db.execute("SELECT kind,target_key,fingerprint,reason FROM tombstones"))
+                # 可恢复的缺页、撤权也要马上阻断已有派生项。不要落成永久墓碑。
+                grants = compact(self.grants())
+                stones.sources.update(r[0] for r in db.execute(
+                    f"SELECT c.cid FROM conversations c WHERE NOT ({_SOURCE_OK})", (grants,)))
+                return stones
         return TombstoneFilter(())
 
     def _stone(self, db, kind, target, fingerprint="", reason=""):
@@ -324,6 +433,12 @@ class Archive:
             for cid in set(cids):
                 self._stone(db, "purged_range", line(cid, "cid"))
 
+    @staticmethod
+    def _restrict(db, cid, reason):
+        db.execute("""UPDATE conversations SET status='source_unavailable',miss_count=0,
+                    meta_json=json_set(meta_json,'$.coverage_gap',?)
+                    WHERE cid=? AND status!='hidden_deleted'""", (reason, cid))
+
     def _missing(self, db, platform, surface, account_sig, seen, success, *, confirm_missing=True,
                  check=lambda: None):
         rows = db.execute("""SELECT cid,external_id,account_sig,miss_count,archived_at FROM conversations
@@ -337,7 +452,8 @@ class Archive:
             elif row["external_id"] in seen:
                 db.execute("""UPDATE conversations SET miss_count=0,
                               status=CASE WHEN archived_at IS NULL THEN 'active' ELSE 'archived' END
-                              WHERE cid=? AND (miss_count>0 OR status='source_unavailable')""", (cid,))
+                              WHERE cid=? AND (miss_count>0 OR status='source_unavailable')
+                              AND json_extract(meta_json,'$.coverage_gap') IS NULL""", (cid,))
             elif confirm_missing:
                 db.execute("UPDATE conversations SET miss_count=miss_count+1 WHERE cid=?", (cid,))
                 if row["miss_count"] >= 1:
@@ -347,7 +463,7 @@ class Archive:
         with self._write() as db:
             self._missing(db, platform, surface, account_sig, set(seen), success)
 
-    def _put(self, db, platform, surface, sig, row):
+    def _put(self, db, platform, surface, sig, row, *, verified_size=False):
         # 同一宿主会话的抑制键不含可轮换的账号签名、路径、标题或正文。
         cid = _hash([platform, surface, row["external_id"]])
         if db.execute("""SELECT 1 FROM tombstones WHERE target_key=?
@@ -356,14 +472,40 @@ class Archive:
         old = db.execute("SELECT * FROM conversations WHERE cid=?", (cid,)).fetchone()
         if old and old["account_sig"] != sig:
             return "unavailable"
-        # 宿主可能先发布目录、稍后才建好消息索引。空快照不能擦除已有正文。
-        if old and not row["turns"]:
-            row["turns"] = [tuple(r) for r in db.execute(
-                "SELECT role,created_at,text_body FROM turns WHERE cid=? ORDER BY seq", (cid,))]
+        if old:
+            captured = json.loads(old["meta_json"])
+            meta = json.loads(row["meta_json"])
+            if captured.get("owner_hash") and captured["owner_hash"] != meta.get("owner_hash"):
+                self._restrict(db, cid, "owner_unverified")
+                return "owner_unverified"
+        if row["status"] == "deleted":
+            self._stone(db, "hidden_session", cid, reason="来源明确删除")
+            return "deleted"
+        if old:
+            # cid 跨解绑和同名重建保持不变。不能将旧原话转给新项目，也不能
+            # 把新代次的追加内容并回旧项目。旧 v1 未记录的代次仍为未知。
+            revision = captured.get("binding_revision")
+            if ((old["scope"], old["cwd"]) != (row["scope"], row["cwd"])
+                    or revision is not None and revision != meta.get("binding_revision")
+                    or revision is None and old["scope"]):
+                self._restrict(db, cid, "binding_conflict")
+                return "binding_conflict"
+            if row["updated_at"] < old["updated_at"]:
+                self._restrict(db, cid, "stale_snapshot")
+                return "stale_snapshot"
         digest = _hash(row)
-        if old and (old["content_hash"] == digest or row["updated_at"] < old["updated_at"]):
+        if old and old["content_hash"] == digest:
+            if old["status"] == "source_unavailable":
+                db.execute("UPDATE conversations SET status=?,meta_json=?,miss_count=0 WHERE cid=?",
+                           (row["status"], row["meta_json"], cid))
             return "unchanged"
         turns = row.pop("turns")
+        if old and not verified_size and _short_snapshot(db, cid, turns):
+            reason = "partial_snapshot" if turns else "empty_snapshot"
+            self._restrict(db, cid, reason)
+            return reason
+        if old:
+            dream_store.fingerprint_restored(db, old)
         keep_display = old and (old["title_locked"] or old["title_raw"] == row["title_raw"])
         if old and not keep_display and platform in ("antigravity", "codex"):
             from .title_patrol import reconcile_host_title
@@ -378,10 +520,16 @@ class Archive:
         db.execute(f"INSERT INTO conversations({columns}) VALUES({placeholders}) "
                    f"ON CONFLICT(cid) DO UPDATE SET {updates}", values)
         _index(db, cid, title, turns)
+        if not old:
+            db.execute("""INSERT INTO dream_batch(cid,chapter,start_seq,end_seq,input_revision,policy,stage)
+                       SELECT cid,seq,start_seq,end_seq,?,?,'archived' FROM chapters WHERE cid=?""",
+                       (digest, dream_store.POLICY, cid))
         return "updated" if old else "inserted"
 
     def sync(self, platform, surface="desktop", *, path=None, binary=None, rows=None, account_sig=None,
              cancel_event=None):
+        from .archive_collectors import _owner, _owner_error, open_collector
+
         grant = self.grants().get(platform)
         if not grant or platform == "chatgpt" or surface not in _SURFACES[platform]:
             raise HubError("FORBIDDEN", "未获该平台档案授权")
@@ -389,59 +537,93 @@ class Archive:
         lock_options = {"timeout": 0} if cancel_event is not None else {}
         with file_lock(self.path.with_name(f"archive-{platform}-{surface}.lock"), **lock_options):
             key = f"source:{platform}:{surface}"
+            local_key = f"local:{platform}:{surface}"
             previous = None
+            was_local = False
+            owner_key = f"owner:{platform}:{surface}"
+            previous_owner = None
             if self.path.exists():
                 with self._read() as db:
-                    found = db.execute("SELECT value FROM archive_meta WHERE key=?", (key,)).fetchone()
+                    found = db.execute("SELECT value,key FROM archive_meta WHERE key IN (?,?)",
+                                       (key, local_key)).fetchone()
                     if found:
                         previous = json.loads(found[0])
+                        was_local = found[1] == local_key
+                    owner = db.execute("SELECT value FROM archive_meta WHERE key=?", (owner_key,)).fetchone()
+                    if owner and previous and previous[0] == grant:
+                        previous_owner = owner[0]
 
             def verify_identity(sig):
-                if not sig or previous and previous[0] == grant and previous[1] != sig:
+                if not isinstance(sig, str) or not sig.strip() or previous and previous[0] == grant and previous[1] != sig:
                     raise HubError("FORBIDDEN", "来源身份变化，请重新授权")
 
             def check():
                 if cancel_event is not None and cancel_event.is_set():
                     raise HubError("CANCELLED", "档案采集已取消")
 
+            counts = defaultdict(int, read_turns=0, reindexed_turns=0, written_turns=0)
+            normalized = []
+            owners = set()
+            host = rows is None
+
+            def consume(stream):
+                for row in stream:
+                    check()
+                    counts["read_turns"] += len(row.get("turns", ()))
+                    meta = row.get("meta_json") or {}
+                    owner = _owner(row, meta)
+                    if host and path is None and not owner and row.get("turns"):
+                        _owner_error()
+                    if (any(obj.get("account_sig", account_sig) != account_sig for obj in (row, meta))
+                            or any(_owner(turn) not in (None, owner) or turn.get("account_sig", account_sig) != account_sig
+                                   for turn in row.get("turns", ()))):
+                        _owner_error()
+                    if row.get("origin_kind") == "user" or owner:
+                        owners.add(_hash(owner) if owner else None)
+                        if len(owners) > 1 or previous_owner and previous_owner not in owners:
+                            _owner_error()
+                    normalized.append((_normalize(row, projects, owner=owner), "full_turn_count" in row))
+
             try:
                 check()
                 complete = True
                 skipped = False
+                projects = self.hub.local_state.project_snapshot()
                 if rows is None:
-                    from .archive_collectors import open_collector
-
                     def mark_skipped():
                         nonlocal skipped
                         skipped = True
 
                     with open_collector(self.hub, platform, surface, path=path, binary=binary,
-                                        on_skip=mark_skipped, check=check, cancel_event=cancel_event) as source:
+                                        on_skip=mark_skipped, check=check, cancel_event=cancel_event,
+                                        expected_owner=previous_owner) as source:
                         account_sig = source.signature
                         verify_identity(account_sig)
-                        rows = list(source.stream)
+                        consume(source.stream)
                     complete = source.complete
                 else:
                     verify_identity(account_sig)
-                mapping = self.hub.local_state.project_snapshot()["path_to_scope"]
-                normalized = []
-                for row in rows:
-                    check()
-                    normalized.append(_normalize(row, mapping))
-                seen = {r["external_id"] for r in normalized}
+                    consume(rows)
+                if previous_owner and not owners:
+                    _owner_error()
+                owner_digest = next(iter(owners), None)
+                seen = {r["external_id"] for r, _ in normalized}
                 if len(seen) != len(normalized):
                     invalid("来源返回重复会话")
             except (HubError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
                 if (cancel_event is not None and cancel_event.is_set()
                         or isinstance(exc, HubError) and exc.code == "CANCELLED"):
                     return dict(status="cancelled")
+                error = diagnostic_error(exc)
                 with self._write() as db:
                     if self.grants().get(platform) == grant:
                         self._missing(db, platform, surface, None, (), False)
-                error = diagnostic_error(exc)
+                        if error["code"] in ("REPEATED_CURSOR", "OWNER_UNVERIFIED", "FORBIDDEN", "PARTIAL_SNAPSHOT"):
+                            db.execute("""UPDATE conversations SET meta_json=json_set(meta_json,'$.coverage_gap',?)
+                                WHERE platform=? AND surface=? AND status='source_unavailable'""",
+                                (error["code"].lower(), platform, surface))
                 return dict(status="source_unavailable", code=error["code"],
-                            reason=f"{error['message']}，已保留旧档案")
-            counts = defaultdict(int)
+                            reason=f"{error['message']}，已保留旧档案", **counts)
             try:
                 check()
                 with self._write() as db:
@@ -449,12 +631,42 @@ class Archive:
                         raise HubError("FORBIDDEN", "枚举期间授权已改变")
                     if not archive_index.is_current(db):
                         self._rebuild_indexes(db)
+                        counts["reindexed_turns"] += db.execute("SELECT count(*) FROM turns").fetchone()[0]
                         check()
-                    identity = compact([grant, account_sig])
-                    db.execute("INSERT OR REPLACE INTO archive_meta VALUES(?,?)", (key, identity))
-                    for row in normalized:
+                    # 显式选择的旧文件可供本机回看。仅凭路径不能给模型签发来源授权。
+                    local_only = host and not owner_digest
+                    if previous and (previous[0] != grant or previous_owner != owner_digest or was_local != local_only):
+                        db.execute("""UPDATE conversations SET status='source_unavailable',miss_count=0,
+                            meta_json=json_set(meta_json,'$.coverage_gap','authorization_changed')
+                            WHERE platform=? AND surface=? AND status!='hidden_deleted'""", (platform, surface))
+                    db.execute("DELETE FROM archive_meta WHERE key IN (?,?,?)", (key, local_key, owner_key))
+                    if local_only:
+                        counts["local_only"] = True
+                    db.execute("INSERT INTO archive_meta VALUES(?,?)",
+                               (local_key if local_only else key, compact([grant, account_sig])))
+                    if owner_digest:
+                        db.execute("INSERT INTO archive_meta VALUES(?,?)", (owner_key, owner_digest))
+                    current = self.hub.local_state.project_snapshot()
+                    for row, verified_size in normalized:
                         check()
-                        counts[self._put(db, platform, surface, account_sig, row)] += 1
+                        cwd = row["cwd"]
+                        cutoff = projects["binding_cutoffs"].get(cwd)
+                        if (cwd and any(projects[k].get(cwd) != current[k].get(cwd)
+                                        for k in ("path_to_scope", "binding_revisions"))
+                                or cutoff and (binding_status(projects, cwd, row["scope"], row["created_at"],
+                                                             row["meta_json"]) != "current"
+                                               or row["updated_at"] < cutoff or any(t[1] < cutoff for t in row["turns"]))):
+                            self._restrict(db, _hash([platform, surface, row["external_id"]]), "binding_conflict")
+                            counts["binding_conflict"] += 1
+                            continue
+                        size = len(row["turns"])
+                        action = self._put(db, platform, surface, account_sig, row, verified_size=verified_size)
+                        counts[action] += 1
+                        if action in ("inserted", "updated"):
+                            counts["written_turns"] += size
+                            counts["reindexed_turns"] += size
+                        elif action in ("empty_snapshot", "partial_snapshot", "stale_snapshot", "owner_unverified"):
+                            counts["coverage_gap"] += 1
                     # 损坏的缓存仍可能对应已入库的会话，跳过后不能将其判定为删除。
                     check()
                     self._missing(db, platform, surface, account_sig, seen, success=True,
@@ -464,6 +676,9 @@ class Archive:
                 if exc.code == "CANCELLED":
                     return dict(status="cancelled")
                 raise
+            if counts.get("coverage_gap"):
+                return dict(status="partial_failure", code="COVERAGE_GAP",
+                            reason="快照覆盖不全，已保留旧文并暂停使用，等待完整复读", **counts)
             if skipped:
                 return dict(status="partial_failure", code="INVALID_RESPONSE", reason="部分来源记录无法读取，已保留旧档案", **counts)
             return dict(status="ok", **counts)
@@ -494,7 +709,7 @@ class Archive:
         return dict(status=status, results=results, failures=failures)
 
     def import_chatgpt_export(self, path):
-        rows = [_normalize(row, {}) for row in _export(checked_path(self.hub.runtime.external(path)))]
+        rows = [_normalize(row) for row in _export(checked_path(self.hub.runtime.external(path)))]
         # 用户显式选包只授权导入的本机副本。显式撤权后不能由重导偷偷开启。
         self.authorize("chatgpt", True, first_import=True)
         counts = defaultdict(int)
@@ -517,38 +732,58 @@ class Archive:
         if scope:
             clauses.append("(c.scope=? OR c.scope IS NULL)" if include_unscoped else "c.scope=?")
             allowed.append(scope)
+            clauses.append(f"{_BINDING}!='historical'")
         elif include_unscoped is False:
             clauses.append("c.scope IS NOT NULL")
         return " AND ".join(clauses), allowed
 
-    def recent_chats(self, scope=None, platform=None, include_unscoped=True, limit=10):
+    def recent_chats(self, scope=None, platform=None, include_unscoped=True, limit=10,
+                     *, date_from=None, date_to=None):
         _limit(limit)
+        bounds = _activity_range(date_from, date_to)
         where, args = self._filter(scope, platform, include_unscoped=include_unscoped)
         if not self.path.exists():
             return dict(items=[])
         with self._read() as db:
-            rows = db.execute(f"""SELECT {_COLUMNS} FROM conversations c WHERE {where}
-                                  ORDER BY c.updated_at DESC,c.cid""", args)
-            items = _diverse((_public(r) for r in rows), limit)
+            if bounds:
+                items = list(_chat_rows(db, where, args, bounds, limit=limit))
+            else:
+                items = _diverse(_chat_rows(db, where, args, bounds), limit)
             for item in items:
-                item["tail"] = _tail(db, item["cid"], 600)[0]
+                item["tail"] = [] if item.get("coverage_gap") else _tail(db, item["cid"], 600, bounds=bounds)[0]
             return dict(items=items)
 
-    def blocked_live(self, platform, surface, external_id):
+    def blocked_live(self, platform, surface, external_id, project, *, candidate=None):
+        if candidate is not None:
+            cutoff = self.hub.local_state.project_snapshot()["binding_cutoffs"].get(project[0])
+            if cutoff:
+                # 只有更新时间可能是旧会话被改名，不能据此认可整段旧正文。
+                try:
+                    if (_time(candidate.get("created_at")) < cutoff
+                            or _time(candidate.get("updated")) < cutoff):
+                        return True
+                except HubError:
+                    return True
         if not self.path.exists():
             return False
         cid = _hash([platform, surface, external_id])
         with self._read() as db:
             return bool(db.execute("""SELECT 1 FROM tombstones WHERE target_key=? AND kind!='retracted_belief'
-                UNION ALL SELECT 1 FROM conversations WHERE cid=? AND origin_kind!='user'""", (cid, cid)).fetchone())
+                UNION ALL SELECT 1 FROM conversations WHERE cid=? AND (
+                    origin_kind!='user' OR json_extract(meta_json,'$.coverage_gap') IS NOT NULL
+                    OR cwd IS NOT ? OR scope IS NOT ?
+                    OR json_extract(meta_json,'$.binding_revision') IS NOT ?)""", (cid, cid, *project)).fetchone())
 
-    def relay_candidates(self, scope, cwd, source, conversation, hint):
+    def relay_candidates(self, project, source, conversation, hint):
         if not self.path.exists() or not self.grants():
             return []
+        cwd, scope, revision = project
         where, args = self._filter(scope, source)
         with self._read() as db:
             rows = db.execute(f"""SELECT {_COLUMNS} FROM conversations c WHERE {where} AND c.cwd=?
-                ORDER BY c.updated_at DESC,c.cid""", [*args, cwd])
+                AND json_extract(c.meta_json,'$.binding_revision')=?
+                AND {_SOURCE_OK}
+                ORDER BY c.updated_at DESC,c.cid""", [*args, cwd, revision, compact(self.grants())])
             choices = []
             for row in rows:
                 item = _public(row)
@@ -563,28 +798,24 @@ class Archive:
                     break
             return choices
 
-    def relay_tail(self, scope, cwd, choice):
+    def relay_tail(self, project, choice, allowed):
+        cwd, scope, revision = project
         where, args = self._filter(scope, choice["source"])
         with self._read() as db:
             row = db.execute(f"""SELECT 1 FROM conversations c WHERE {where}
-                AND c.cwd=? AND c.cid=? AND c.content_hash=? AND c.status=?""",
-                [*args, cwd, choice["conversation"], choice["revision"], choice["status"]]).fetchone()
-            return _tail(db, choice["conversation"], 6000) if row else ([], False)
+                AND c.cwd=? AND json_extract(c.meta_json,'$.binding_revision')=?
+                AND {_SOURCE_OK}
+                AND c.cid=? AND c.content_hash=? AND c.status=?""",
+                [*args, cwd, revision, compact(self.grants()), choice["conversation"], choice["revision"],
+                 choice["status"]]).fetchone()
+            return _tail(db, choice["conversation"], 6000, allowed) if row else ([], False)
 
     def conversation_search(self, query, scope=None, platform=None, date_from=None, date_to=None,
                             include_deleted=False, limit=10):
         query, terms, tri = archive_index.archive_queries(line(query, "query", 512))
         where, args = self._filter(scope, platform, include_deleted)
-        lower = _time(date_from) if date_from is not None else None
-        upper = _time(date_to, end=True) if date_to is not None else None
-        if lower and upper and lower > upper:
-            invalid("开始时间晚于结束时间")
-        if lower:
-            where += " AND h.ended_at>=?"
-            args.append(lower)
-        if upper:
-            where += " AND h.started_at<=?"
-            args.append(upper)
+        bounds = _activity_range(date_from, date_to)
+        where, args = _chapter_activity(where, args, bounds)
         _limit(limit)
         if not self.path.exists():
             return dict(items=[])
@@ -612,7 +843,7 @@ class Archive:
             def ordered():
                 for chid in sorted(scores, key=scores.get, reverse=True):
                     row = results[chid]
-                    basis = archive_index.match_basis(db, row, query)
+                    basis = archive_index.match_basis(db, row, query, bounds)
                     if basis:
                         item = _public(row)
                         for field in ("generated_by", "keywords_json", "summary"):
@@ -736,6 +967,10 @@ def _page(result, rows, field, limit, offset, text_offset, budget):
             item.update(text=text[:1], text_offset=byte, partial=True)
             result["next_page"] = cursor(0, byte + len(item["text"].encode()))
         chapter = result["chapters"][0]
+        # 小预算续读优先放原话，避免每页重复发送数百字节的首句标题。
+        if field == "turns" and byte and len(chapter["heading"].encode()) > budget // 8:
+            chapter["heading"] = ""
+            result["metadata_truncated"] = True
         if not fits() and chapter.get("summary"):
             chapter.update(summary=None, summary_truncated=True)
         if not fits():
@@ -774,14 +1009,28 @@ def _page(result, rows, field, limit, offset, text_offset, budget):
     return result
 
 
-def _tail(db, cid, budget):
-    messages = []
-    for row in db.execute("SELECT role,text_body FROM turns WHERE cid=? ORDER BY seq DESC", (cid,)):
-        if budget <= 0:
-            return messages[::-1], True
-        messages.append(dict(role=row[0], text=row[1][-budget:]))
-        budget -= len(row[1])
-    return messages[::-1], budget < 0
+def _tail(db, cid, budget, allowed=None, *, bounds=()):
+    dates = " AND created_at BETWEEN ? AND ?" if bounds else ""
+    rows = db.execute(f"SELECT role,text_body AS text FROM turns WHERE cid=?{dates} ORDER BY seq DESC", (cid, *bounds))
+    return message_tail(map(dict, rows), budget, allowed)
+
+
+def message_tail(newest_first, budget, allowed):
+    """逐条检查原文，只有获准的消息占用尾部预算。"""
+    messages, truncated = [], False
+    for row in newest_first:
+        if not budget:
+            truncated = True
+            break
+        if allowed is not None and not allowed(row):
+            truncated = True
+            continue
+        if len(row["text"]) > budget:
+            row = dict(row, text=row["text"][-budget:])
+            truncated = True
+        messages.append(row)
+        budget -= len(row["text"])
+    return messages[::-1], truncated
 
 
 def _export(path):

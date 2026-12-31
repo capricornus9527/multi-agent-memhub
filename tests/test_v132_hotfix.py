@@ -198,9 +198,14 @@ class V132HotfixTests(HubCase):
             self.assertFalse(captured["db_exists"])
 
     def test_current_version_and_previous_release_notes(self):
-        self.assertEqual(VERSION, "v1.4.4")
+        self.assertEqual(updates.CURRENT, VERSION)
         self.assertEqual(CHANNEL, "stable")
         notes = updates._current_notes(SimpleNamespace(install_root=config.ROOT), {})
+        self.assertIn(f"{VERSION.upper()} 更新亮点", notes)
+        self.assertIn("Schema v6", notes)
+        self.assertNotIn("官方可选组件", notes)
+        with mock.patch.object(updates, "CURRENT", "v1.4.4"):
+            notes = updates._current_notes(SimpleNamespace(install_root=config.ROOT), {})
         self.assertIn("V1.4.4 更新亮点", notes)
         self.assertIn("官方可选组件", notes)
         self.assertIn("实用工具 → AI 娘办公区", notes)

@@ -1,11 +1,12 @@
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
 from memhub.config import ROOT, ENTRY, PYTHON, worker_root
 from memhub.service import Service
-from tests import HOST, host_environment
+from tests import HOST, SHARED_VENV, host_environment
 
 FLAGS = ["-B", "-u", "-X", "utf8"]
 SEEDS = (42, 1729, 20261212)
@@ -21,6 +22,8 @@ def environment(root):
     # PowerShell 会写用户缓存。模拟宿主与被测文件树必须独立。
     env = host_environment(HOST)
     env["MEMHUB_TEST_ROOT"] = str(root)
+    if SHARED_VENV:
+        env["PYTHONPATH"] = os.pathsep.join(map(str, (ROOT / "tests/worktree", ROOT)))
     return env
 
 

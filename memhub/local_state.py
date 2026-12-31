@@ -11,7 +11,7 @@ import uuid
 
 from .config import data_path
 from .db import file_lock
-from .models import HubError, compact, invalid, is_uuid4, line, now
+from .models import HubError, compact, expiration, invalid, is_uuid4, line, now
 from .scope import (binding_context, find_memhub_config, is_reserved_scope, normalize_workspace_path,
                     project_path_key, validate_project_path)
 
@@ -47,6 +47,23 @@ def _valid_sources(sources):
                 or item.get("source_type") not in SOURCE_TYPES or not isinstance(item.get("label"), str)):
             return False
         ids.add(item["id"])
+        # 老版来源不含授权字段。新版对象绑定必须完整，不能把损坏的身份当作未登记。
+        if item.get("mode", "bound") not in ("bound", "path_only"):
+            return False
+        if item.get("mode") == "bound":
+            identity = item.get("directory_id")
+            watermark = item.get("binding_watermark", 0)
+            if (not isinstance(identity, list) or len(identity) != 2
+                    or not all(isinstance(v, str) and v.isdecimal() for v in identity)
+                    or type(watermark) is not int or watermark < 0
+                    or not {"scope", "binding_path", "binding_revision"} <= item.keys()
+                    or (item["scope"] is None) != (item["binding_path"] is None)
+                    or item["scope"] is not None and not isinstance(item["scope"], str)
+                    or item["binding_path"] is not None and not isinstance(item["binding_path"], str)
+                    or item["binding_revision"] is not None and not is_uuid4(item["binding_revision"])):
+                return False
+        elif {"directory_id", "scope", "binding_path", "binding_revision", "binding_watermark"} & item.keys():
+            return False
         path, url = item.get("path"), item.get("api_url")
         if url is not None:
             if path is not None or item["source_type"] != "zotero" or not valid_zotero_url(url):
@@ -92,6 +109,29 @@ def _validate_projects(state):
                 invalid("项目时钟须带时区")
         except (ValueError, TypeError):
             invalid("项目时钟无效")
+
+
+def _validate_binding_history(history, mapping, revisions):
+    if not isinstance(history, dict):
+        invalid("目录绑定历史无效")
+    for path, events in history.items():
+        if not isinstance(events, list) or not events:
+            invalid("目录绑定历史为空")
+        previous = None
+        for i, item in enumerate(events):
+            if (not isinstance(item, dict) or item.keys() != {"scope", "revision", "effective_at"}
+                    or not isinstance(item["scope"], str)):
+                invalid("目录绑定历史缺少字段")
+            stamp = item["effective_at"]
+            if i == 0 and stamp is None and item["revision"] is None:
+                continue  # 没有修订号的旧映射仅作曾经绑定过的依据。
+            if not is_uuid4(item["revision"]) or (stamp is None and i):
+                invalid("目录绑定代次无效")
+            if stamp is not None and (expiration(stamp) != stamp or previous and previous >= stamp):
+                invalid("目录绑定时间无效")
+            previous = stamp
+        if path in mapping and (events[-1]["scope"] != mapping[path] or events[-1]["revision"] != revisions.get(path)):
+            invalid("当前目录绑定与历史不符")
 
 
 def project_stamp(state):
@@ -168,6 +208,7 @@ class LocalState:
         try:
             self._validate_prompts(saved)
             _validate_projects(saved)
+            _validate_binding_history(saved.get("binding_history", {}), mapping, revisions)
         except HubError as exc:
             raise HubError("INVALID_STATE", "本机宿主或项目配置无效，已保留原文件") from exc
         return saved
@@ -180,7 +221,11 @@ class LocalState:
         """只读、无锁，嵌套容器也不可修改。偏好不代表项目仍存在。"""
         state = self.read_readonly()
         prefs = state["project_prefs"]
+        # 首次绑定允许导入既有资料。目录复用后只接收可证明属于当前代次的新会话。
+        cutoffs = {path: entries[-1]["effective_at"] for path, entries in state.get("binding_history", {}).items()
+                   if len(entries) > 1 and path in state["path_to_scope"]}
         return MappingProxyType(dict(
+            binding_cutoffs=MappingProxyType(cutoffs),
             archived_scopes=frozenset(s for s, p in prefs.items() if p["archived_at"] is not None),
             primary_workspace=MappingProxyType(state["primary_workspace"]),
             project_prefs=MappingProxyType({s: MappingProxyType(p) for s, p in prefs.items()}),
@@ -224,6 +269,10 @@ class LocalState:
         def edit(state):
             mapping, hints, prefs = state["path_to_scope"], state["dir_hints"], state["project_prefs"]
             paths = _binding_paths(state).get(scope, ())
+            touched = paths if remove or unbind_all else (old_path, path)
+            if any(p and state["binding_revisions"].get(p) != snapshot["binding_revisions"].get(p)
+                   for p in touched):
+                return False
             if remove or unbind_all or created_at:
                 if (paths != snapshot["paths_by_scope"].get(scope, ())
                         or tuple(hints.get(scope, ())) != snapshot["dir_hints"].get(scope, ())
@@ -283,8 +332,9 @@ class LocalState:
             mapping, hints = state["path_to_scope"], state["dir_hints"]
             old = mapping.get(path)
             if expected is not None:
-                prior, config = expected
-                if old not in (prior, scope) or find_memhub_config(path, paths=self.paths)[0] not in (config, scope):
+                prior, config, revision = expected
+                if (state["binding_revisions"].get(path) != revision or old not in (prior, scope)
+                        or find_memhub_config(path, paths=self.paths)[0] not in (config, scope)):
                     return False
             if old and old != scope and old in hints:
                 hints[old] = [p for p in hints[old] if p != path]
@@ -357,6 +407,7 @@ class LocalState:
                 keys = ("path_to_scope", "primary_workspace", "dir_hints", "project_prefs",
                         "scan_roots", "ignored_dirs", "_project_clock")
                 projects = deepcopy({k: state[k] for k in keys if k in state})
+                projects["binding_revisions"] = MappingProxyType(saved.get("binding_revisions", {}))
                 if edit(projects) is False:
                     return None
                 state.update({k: projects[k] for k in keys if k in projects})
@@ -373,13 +424,31 @@ class LocalState:
             revisions = dict(saved.get("binding_revisions", {}))
             current = state["path_to_scope"]
             previous = saved.get("path_to_scope", {})
-            for path in previous.keys() - current.keys():
-                revisions.pop(path, None)
+            history = dict(saved.get("binding_history", {}))
+            for path, scope in previous.items():
+                if path not in history and current.get(path) != scope:
+                    # 老状态仅保留最后一次映射，不能倒填该次绑定的生效日期。
+                    history[path] = [dict(scope=scope, revision=revisions.get(path), effective_at=None)]
+                if path not in current:
+                    revisions.pop(path, None)
             for path, scope in current.items():
-                if (previous.get(path) != scope or
+                if (path not in revisions or previous.get(path) != scope or
                         saved.get("project_prefs", {}).get(scope, {}).get("archived_at") !=
                         state["project_prefs"].get(scope, {}).get("archived_at")):
-                    revisions[path] = str(uuid.uuid4())
+                    revision = str(uuid.uuid4())
+                    if previous.get(path) == scope:
+                        # 原地归档/恢复同步续接仍有效的授权。解绑再绑同名项目不能续接。
+                        state["catalog_sources"] = [
+                            dict(s, binding_revision=revision)
+                            if s.get("binding_path") == path and s["scope"] == scope
+                            and s["binding_revision"] == revisions.get(path) else s
+                            for s in state["catalog_sources"]]
+                    revisions[path] = revision
+                    events = history.setdefault(path, [])
+                    stamp = project_stamp({"_project_clock": events[-1]["effective_at"] if events else None})
+                    events.append(dict(scope=scope, revision=revisions[path], effective_at=stamp))
+            if history:
+                state["binding_history"] = history
             if revisions or "binding_revisions" in saved:
                 state["binding_revisions"] = revisions
             if state != saved:

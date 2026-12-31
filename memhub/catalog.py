@@ -81,6 +81,13 @@ def plain_file(path):
     return info
 
 
+def _file_stamp(info):
+    if not info.st_ino:
+        invalid("无法核实文件标识")
+    # Windows 的文件标识可超过 SQLite 有符号整数范围。
+    return info.st_mtime_ns, info.st_size, str(info.st_dev), str(info.st_ino)
+
+
 def open_file(path, *, delete=False, create=False):
     # 仅共享读。副本从 CREATE_NEW 起持有同一可读写、可删除句柄，直到发布或回滚。
     share_read, open_reparse, create_new = 0x1, 0x00200000, 1
@@ -145,6 +152,58 @@ def check_limit(limit):
         invalid("limit 必须为 1..500 的整数")
 
 
+def _directory_source(source):
+    return source.get("path") and not (source["source_type"] == "zotero" and _zotero_snapshot(Path(source["path"])))
+
+
+def covers_directory(source, directory):
+    """按登记路径判断覆盖范围，目录离线或已被替换时也不得漏掉祖先。"""
+    return source.get("path") and directory.is_relative_to(source["path"]) and _directory_source(source)
+
+
+def directory_identity(path):
+    info = plain_directory(path).stat()
+    if not info.st_ino:
+        invalid("无法核实目录文件标识")
+    return [str(info.st_dev), str(info.st_ino)]
+
+
+def _directory_binding(paths, state, source, *, registering=False):
+    """只核对登记位置和最近的项目祖先，绝不追随重绑后的新路径。"""
+    if not _directory_source(source) or source.get("mode") == "path_only":
+        return source
+    path = external_source(paths, source["path"])
+    mapping = state["path_to_scope"]
+    history = state.get("binding_history", {})
+    keys = [os.path.normcase(p) for p in (path, *path.parents)]
+    # 最近项目之下（无项目时含全部祖先）的历史只追加，解绑也不会回退。
+    # 只看当前映射会漏掉两次扫描之间短暂出现过的项目。
+    key, watermark = None, 0
+    for p in keys:
+        if p in mapping:
+            key = p
+            break
+        watermark += len(history.get(p, ()))
+    scope = mapping.get(key)
+    revision = state.get("binding_revisions", {}).get(key)
+    if not registering:
+        if "mode" not in source:
+            # 存量白名单没有登记时刻。曾解绑或被其他项目使用过的地址不能自动认领。
+            if any(e["scope"] != mapping.get(p) for p in keys for e in history.get(p, ())):
+                raise HubError("VERSION_CONFLICT", "旧来源的项目归属有变")
+        elif (source["scope"], source["binding_path"]) != (scope, key):
+            raise HubError("VERSION_CONFLICT", "原项目已解绑或目录归属有变")
+        elif source["binding_revision"] != revision or source.get("binding_watermark", 0) != watermark:
+            raise HubError("VERSION_CONFLICT", "项目绑定代次已变")
+    identity = directory_identity(path)
+    if "directory_id" in source:
+        if source["directory_id"] != identity:
+            raise HubError("VERSION_CONFLICT", "原址的目录对象已更换")
+        return source
+    return dict(source, mode="bound", directory_id=identity, scope=scope,
+                binding_path=key, binding_revision=revision, binding_watermark=watermark)
+
+
 class Catalog(Database):
     def __init__(self, root, *, http_opener=None):
         self.runtime = runtime(root)
@@ -194,6 +253,20 @@ class Catalog(Database):
                     conn.execute("""INSERT INTO inbox_batch
                         SELECT batch_id,'completed',min(created_at),max(created_at)
                         FROM inbox_move_log GROUP BY batch_id""")
+            # v1 首次写入先接住旧最大编号，必须早于移除来源或全量重建。
+            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='catalog_sequence'").fetchone():
+                with _transaction(conn):
+                    conn.execute("""CREATE TABLE catalog_sequence(
+                        singleton INTEGER PRIMARY KEY CHECK(singleton=1), last_id INTEGER NOT NULL) STRICT""")
+                    conn.execute("INSERT INTO catalog_sequence SELECT 1,coalesce(max(id),0) FROM catalog_item")
+            # v1 旧行没有文件身份，不能用现址反填给旧编号。下次扫描重新提取并分配新编号。
+            if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='catalog_file'").fetchone():
+                with _transaction(conn):
+                    conn.execute("""CREATE TABLE catalog_file(
+                        source_id TEXT NOT NULL, path TEXT NOT NULL, dev TEXT NOT NULL, ino TEXT NOT NULL,
+                        PRIMARY KEY(source_id,path),
+                        FOREIGN KEY(source_id,path) REFERENCES catalog_meta(source_id,path) ON DELETE CASCADE
+                    ) STRICT""")
             yield conn
 
     @contextmanager
@@ -201,20 +274,40 @@ class Catalog(Database):
         with self._locked_writer(timeout) as conn, _transaction(conn):
             yield conn
 
-    @contextmanager
+    def read(self):
+        return self._catalog_reader(strict=False)
+
     def read_strict(self):
+        return self._catalog_reader(strict=True)
+
+    @contextmanager
+    def _catalog_reader(self, *, strict):
         self._check_paths()
-        if not self.path.exists():
+        if strict and not self.path.exists():
             yield None
             return
-        with super().read_strict() as conn:
+        # 普通读可固定活跃 WAL 快照，严格读还需避免空闲库新建边车。两者仅检查目录库版本。
+        with self.strict_snapshot(self.path, self._reader) if strict else self._reader() as conn:
             if conn.execute("PRAGMA user_version").fetchone()[0] != CATALOG_SCHEMA_VERSION:
                 raise HubError("SCHEMA_MISMATCH", "本机资料目录架构版本不兼容")
             yield conn
 
     def list_sources(self):
         self._check_paths()
-        return {"sources": self.state.read_readonly()["catalog_sources"]}
+        return {"sources": list(self.checked_sources(self.state.read_readonly()))}
+
+    def checked_sources(self, state, *, directory=None):
+        """按同一份绑定快照核验。指定目录时不探测其他来源的磁盘路径。"""
+        for source in state["catalog_sources"]:
+            if directory is not None and not covers_directory(source, directory):
+                continue
+            try:
+                _directory_binding(self.runtime, state, source)
+                if _directory_source(source) and "mode" not in source:
+                    source = dict(source, mode="bound", status="pending_check")
+            except (HubError, OSError) as exc:
+                source = dict(source, mode="bound", status="paused_rebound", warning=str(exc))
+            yield source
 
     def _require_source(self, source_id):
         for source in self.state.read_readonly()["catalog_sources"]:
@@ -222,7 +315,7 @@ class Catalog(Database):
                 return source
         invalid("未找到目录来源")
 
-    def add_source(self, source_type, *, path=None, api_url=None, label=None):
+    def add_source(self, source_type, *, path=None, api_url=None, label=None, mode="bound"):
         if source_type not in SOURCE_TYPES or (api_url is None) == (path is None):
             invalid("需要有效来源类型，path 与 api_url 必须且只能指定一项")
         if api_url is not None:
@@ -235,6 +328,10 @@ class Catalog(Database):
             path = str(path)
         item = dict(id=str(uuid.uuid4()), source_type=source_type, path=path,
                     api_url=api_url, label=default if label is None else line(label, "label"))
+        if mode not in ("bound", "path_only") or mode == "path_only" and not _directory_source(item):
+            invalid("目录授权模式须为 bound 或 path_only，按路径授权仅适用于目录")
+        if _directory_source(item):
+            item["mode"] = mode
 
         def add(sources):
             for existing in sources:
@@ -243,6 +340,7 @@ class Catalog(Database):
                 if ((api_url and existing.get("api_url") == api_url)
                         or (path and existing.get("path") and Path(existing["path"]) == Path(path))):
                     invalid("该来源已在白名单中")
+            item.update(_directory_binding(self.runtime, self.state.read_readonly(), item, registering=True))
             return sources + [item]
 
         with self.write():
@@ -266,27 +364,37 @@ class Catalog(Database):
             self._require_source(source_id)
         result = dict(indexed=0, skipped=0, removed=0, warnings=[])
         with self.write() as conn:
-            if source_id is not None:
-                sources = [self._require_source(source_id)]
-            else:
-                sources = self.state.read_readonly()["catalog_sources"]
-                if rebuild:
-                    conn.execute("DELETE FROM catalog_meta")
-                    conn.execute("DELETE FROM catalog_fts")
-                else:
-                    result["removed"] = conn.execute(
-                        "DELETE FROM catalog_meta WHERE source_id NOT IN (SELECT value FROM json_each(?))",
-                        (compact([s["id"] for s in sources]),)).rowcount
+            sources = [self._require_source(source_id)] if source_id else self.state.read_readonly()["catalog_sources"]
+            if source_id is None:
+                result["removed"] = conn.execute(
+                    "DELETE FROM catalog_meta WHERE source_id NOT IN (SELECT value FROM json_each(?))",
+                    (compact([s["id"] for s in sources]),)).rowcount
             for source in sources:
-                if rebuild and source_id is not None:
-                    conn.execute("DELETE FROM catalog_meta WHERE source_id=?", (source_id,))
-                self._scan_source(conn, source, result)
+                sid = source["id"]
+                conn.execute("SAVEPOINT scan_source")
+                counts = dict(indexed=0, skipped=0, removed=0, warnings=[])
+                try:
+                    checked = _directory_binding(self.runtime, self.state.read_readonly(), source)
+                    if checked is not source:
+                        self.state.edit_catalog_sources(lambda rows: [checked if s == source else s for s in rows])
+                    if rebuild:
+                        conn.execute("DELETE FROM catalog_meta WHERE source_id=?", (sid,))
+                    self._scan_source(conn, checked, counts)
+                    _directory_binding(self.runtime, self.state.read_readonly(), checked)
+                except (HubError, OSError) as exc:
+                    conn.execute("ROLLBACK TO scan_source")
+                    result["warnings"].append(f"{source['label']}：paused_rebound，{exc}，请核对后移除并重新添加")
+                else:
+                    for key in result:
+                        result[key] += counts[key]
+                conn.execute("RELEASE scan_source")
         return result
 
     def _scan_source(self, conn, source, result):
         sid, kind = source["id"], source["source_type"]
-        old = {p: (mtime, size) for p, mtime, size in conn.execute(
-            "SELECT path,mtime_ns,file_size FROM catalog_meta WHERE source_id=?", (sid,))}
+        old = {p: (mtime, size, dev, ino) for p, mtime, size, dev, ino in conn.execute("""
+            SELECT path,mtime_ns,file_size,dev,ino FROM catalog_meta
+            LEFT JOIN catalog_file USING(source_id,path) WHERE source_id=?""", (sid,))}
         warnings = result["warnings"]
         try:
             if kind == "jupyter" and _checkpoint(Path(source["path"])):
@@ -303,19 +411,19 @@ class Catalog(Database):
                 try:
                     if isinstance(path, Path):
                         info = plain_file(path)
-                        stamp = info.st_mtime_ns, info.st_size
                         if not (-(2**63) <= info.st_mtime_ns < 2**63 and 0 <= info.st_size < 2**63):
                             raise ValueError("修改时间或文件大小超出 SQLite 整数范围")
+                        stamp = _file_stamp(info)
                         if previous == stamp:
                             result["skipped"] += 1
                             continue
                         with open_file(path) as stream:
                             actual = verified_info(stream, info)
-                            if stamp != (actual.st_mtime_ns, actual.st_size):
+                            if stamp != _file_stamp(actual):
                                 raise ValueError("扫描期间文件已变化")
                             items = _extract(kind, path, stream, actual)
                             current = plain_file(path)
-                            if not os.path.samestat(current, actual) or stamp != (current.st_mtime_ns, current.st_size):
+                            if stamp != _file_stamp(current):
                                 raise ValueError("扫描期间文件已变化")
                     else:
                         stamp = (0, 0)
@@ -329,10 +437,15 @@ class Catalog(Database):
                     warnings.append(f"{name}：{exc}")
                     continue
                 conn.execute("DELETE FROM catalog_meta WHERE source_id=? AND path=?", (sid, name))
-                conn.execute("INSERT INTO catalog_meta VALUES(?,?,?,?)", (sid, name, *stamp))
+                conn.execute("INSERT INTO catalog_meta VALUES(?,?,?,?)", (sid, name, *stamp[:2]))
+                if isinstance(path, Path):
+                    conn.execute("INSERT INTO catalog_file VALUES(?,?,?,?)", (sid, name, *stamp[2:]))
+                last, = conn.execute("""UPDATE catalog_sequence SET last_id=last_id+?
+                                        WHERE singleton=1 RETURNING last_id""", (len(items),)).fetchone()
                 conn.executemany("""
-                    INSERT INTO catalog_item(source_id,source_type,path,title,summary,metadata_json)
-                    VALUES(?,?,?,?,?,?)""", ((sid, kind, name, *item) for item in items))
+                    INSERT INTO catalog_item(id,source_id,source_type,path,title,summary,metadata_json)
+                    VALUES(?,?,?,?,?,?,?)""", ((i, sid, kind, name, *item)
+                                              for i, item in enumerate(items, last-len(items)+1)))
                 result["indexed"] += len(items)
         except (HubError, OSError) as exc:
             warnings.append(f"{source['label']}：{exc}")
@@ -341,6 +454,7 @@ class Catalog(Database):
         result["removed"] += len(old)
 
     def search(self, query="", *, source_type=None, source_id=None, limit=50):
+        from .context_pack import attachment_revision
         check_limit(limit)
         if not isinstance(query, str) or "\0" in query or len(query) > 512:
             invalid("query 需要 512 字以内的文本")
@@ -370,12 +484,14 @@ class Catalog(Database):
                 return {"items": []}
             try:
                 allowed = []
-                for source in self.state.read_readonly()["catalog_sources"]:
+                state = self.state.read_readonly()
+                for source in state["catalog_sources"]:
                     if not source.get("api_url"):
-                        # 只核对已登记来源的路径范围，搜索不要求外部资料在线。
                         try:
                             path = external_source(self.runtime, source["path"])
-                        except HubError:
+                            if _directory_binding(self.runtime, state, source) is not source:
+                                continue  # 存量目录须先扫描补记授权，查询不写本机状态。
+                        except (HubError, OSError):
                             continue
                         if source["source_type"] == "jupyter" and _checkpoint(path):
                             continue
@@ -386,10 +502,12 @@ class Catalog(Database):
                 return {"items": []}
             items = [dict(r) for r in conn.execute(sql, (compact(allowed), *args, limit))]
         for item in items:
+            item["version"] = attachment_revision(item)
             item["metadata"] = json.loads(item.pop("metadata_json"))
         return {"items": items}
 
-    def resolve_open_target(self, item_id, *, mode="file"):
+    def resolve_open_target(self, item_id, *, mode="file", expected_source_id=None, expected_version=None):
+        from .context_pack import attachment_revision
         if type(item_id) is not int or item_id <= 0 or item_id >= 2**63:
             invalid("需要有效的正整数资料 ID")
         if mode not in ("file", "folder"):
@@ -397,12 +515,19 @@ class Catalog(Database):
         with self.read_strict() as conn:
             if conn is None:
                 raise HubError("NOT_FOUND", "尚未建立本地资料索引")
-            row = conn.execute(
-                "SELECT id, source_id, source_type, path FROM catalog_item WHERE id=?", (item_id,)
-            ).fetchone()
+            row = conn.execute("""SELECT i.*,m.mtime_ns,m.file_size FROM catalog_item i
+                                  JOIN catalog_meta m USING(source_id,path) WHERE i.id=?""", (item_id,)).fetchone()
+            identity = None
+            if row and conn.execute("SELECT 1 FROM sqlite_schema WHERE name='catalog_file'").fetchone():
+                identity = conn.execute("SELECT dev,ino FROM catalog_file WHERE source_id=? AND path=?",
+                                        (row["source_id"], row["path"])).fetchone()
         if row is None:
             raise HubError("NOT_FOUND", "资料条目不存在")
-        sources = {s["id"]: s for s in self.state.read_readonly()["catalog_sources"]}
+        if (expected_source_id is not None and expected_source_id != row["source_id"]
+                or expected_version is not None and expected_version != attachment_revision(row)):
+            raise HubError("VERSION_CONFLICT", "资料来源或版本已变化，请刷新后重新选择")
+        state = self.state.read_readonly()
+        sources = {s["id"]: s for s in state["catalog_sources"]}
         source = sources.get(row["source_id"])
         if source is None:
             raise HubError("FORBIDDEN", "该资料所属来源已移出白名单")
@@ -417,8 +542,12 @@ class Catalog(Database):
         if row["source_type"] == "jupyter" and _checkpoint(target):
             raise HubError("FORBIDDEN", "禁止打开检查点目录内的文件")
         try:
+            if _directory_binding(self.runtime, state, source) is not source:
+                raise HubError("VERSION_CONFLICT", "旧来源需先更新索引以核对目录身份")
             src_root = _source_path(self.runtime, source["source_type"], source["path"])
-            plain_file(target)
+            info = plain_file(target)
+            if not identity or _file_stamp(info) != (row["mtime_ns"], row["file_size"], *identity):
+                raise HubError("VERSION_CONFLICT", "文件已变化，请更新索引后重新选择")
             src_real = Path(_strip_prefix(os.path.realpath(src_root, strict=True)))
             target_real = Path(_strip_prefix(os.path.realpath(target, strict=True)))
             if target_real != src_real and not target_real.is_relative_to(src_real):

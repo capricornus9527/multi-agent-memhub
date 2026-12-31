@@ -80,7 +80,9 @@ class NewUserTests(unittest.TestCase):
         html = APP.with_name("index.html").read_text(encoding="utf-8")
         css = APP.with_suffix(".css").read_text(encoding="utf-8")
         self.assertRegex(css, r"\.tool-tile small\s*\{[^}]*flex-shrink:\s*0")
-        self.assertRegex(html, r'(?s)class="archive-dates"[^>]*>[^<]*<label>开始日期.*?</label>\s*<label>结束日期')
+        self.assertRegex(html, r'class="archive-dates"[^>]*>\s*'
+                               r'<label>活动开始日期<input name="date_from" type="date"></label>\s*'
+                               r'<label>活动结束日期<input name="date_to" type="date"></label>')
         self.assertRegex(html, r'id="obGoQuickAdd"[^>]*>随手记一句<')
         general = html.split("<h2>常规设置</h2>")[1].split("</article>")[0]
         for label in ("窗口关闭行为", "开机静默启动到托盘", "桌面安装版"):

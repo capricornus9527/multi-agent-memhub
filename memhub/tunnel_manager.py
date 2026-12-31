@@ -389,6 +389,8 @@ class TunnelManager:
             try:
                 ciphertext = self._protect(json.dumps(payload).encode(), protect=True)
                 checked_path(self.home).mkdir(parents=True, exist_ok=True)
+                self._stop()
+                external_agent.invalidate_binding(self.hub)
                 save_state(self.credential, {"version": 1, "ciphertext": base64.b64encode(ciphertext).decode("ascii")})
             except (HubError, OSError, ValueError):
                 raise HubError("IO_ERROR", "无法加密保存本机隧道凭据。") from None
@@ -399,6 +401,7 @@ class TunnelManager:
         with self._lock:
             self._ensure_open()
             self._stop()
+            external_agent.invalidate_binding(self.hub)
             checked_path(self.credential).unlink(missing_ok=True)
             self.refresh(restart=True)
             return self.status()
@@ -560,7 +563,12 @@ class TunnelManager:
             if self._closed:
                 return
             try:
-                enabled = self.hub._writable and external_agent.get_agent(self.hub, AGENT)["enabled"]
+                agent = external_agent.get_agent(self.hub, AGENT)
+                enabled = self.hub._writable and agent["enabled"]
+                if enabled and not external_agent._verified_binding(self.hub, agent):
+                    self._stop()
+                    self._report("error", external_agent._UNVERIFIED)
+                    return
                 if restart or self._enabled != enabled:
                     self._stop()
                     self._enabled, self._failures, self._retry_at = enabled, 0, 0

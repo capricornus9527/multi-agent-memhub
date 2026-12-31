@@ -1,4 +1,5 @@
 """派生记忆所用的源版本随私人快照保留。合并和收尾可有多个来源。"""
+import json
 import re
 
 from .models import HubError, compact, invalid, is_uuid4
@@ -25,7 +26,7 @@ def propagate_retractions(edges, mids, versions, beliefs):
                 todo.append(child)
 
 
-def retracted_descendants(conn, stones):
+def retracted_descendants(conn, stones, *, source_only=False, clock=None):
     links = edges(conn)
     if not links:
         return set()
@@ -34,14 +35,44 @@ def retracted_descendants(conn, stones):
     # 档案未初始化或墓碑尚未发布时，主库仍能判定源正文是否已被纠正。
     # 仅改复查期的版本保留原来源资格，不按 mid 一并撤回后来更正的版本。
     for row in conn.execute("""SELECT m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json,
-                (v.title<>head.title OR v.body<>head.body OR m.state IN ('rejected','deferred')) AS obsolete
+                (v.title<>head.title OR v.body<>head.body) AS obsolete
             FROM json_each(?) ids JOIN version v ON v.vuid=ids.value JOIN memory m USING(mid)
             JOIN current_version head ON head.mid=v.mid""",
             (compact(sorted({vuid for _, _, vuid in links})),)):
-        if row["obsolete"] or stones.blocks_memory(*row[:6]):
+        if source_only:
+            if stones.sources and any(stones._blocks_ref(item["ref"]) for item in json.loads(row["evidence_json"])):
+                versions.add(row["vuid"])
+        elif row["obsolete"] or stones.blocks_memory(*row[:6]):
             versions.add(row["vuid"])
+    # 分叉合并可能只保留另一侧版本。已到达的源记忆中无法核验的引用不可复活。
+    versions.update(r[0] for r in conn.execute("""
+        SELECT json_extract(h.text_val,'$.vuid') FROM hub_meta h
+        JOIN memory m ON m.mid=json_extract(h.text_val,'$.mid')
+        LEFT JOIN version v ON v.mid=m.mid AND v.vuid=json_extract(h.text_val,'$.vuid')
+        WHERE h.key GLOB 'derived:*' AND v.vid IS NULL"""))
     mids = set()
-    propagate_retractions(links, mids, versions, stones.beliefs)
+    if not source_only:
+        from .models import now
+        from .search import OUTBOUND_SQL
+
+        # 采纳是对明确版本的独立确认。仅豁免来源的待验证状态，仍核对撤回、纠错、归档与分叉。
+        from .ideas import WEB_TOOL, ordinary_sql
+        mids.update(r[0] for r in conn.execute(f"""
+            SELECT substr(h.key,9,32) FROM hub_meta h
+            LEFT JOIN memory m ON m.mid=json_extract(h.text_val,'$.mid')
+            LEFT JOIN current_version v ON v.mid=m.mid
+            WHERE h.key GLOB 'derived:*' AND (v.vuid IS NULL OR NOT ({OUTBOUND_SQL} OR (
+                NOT {ordinary_sql()} AND m.state IN ('considering','deferred')
+                AND (m.visibility='private' OR (m.visibility='shareable' AND v.actor='{WEB_TOOL}'))
+                AND EXISTS (SELECT 1 FROM memory_change c WHERE c.mid=substr(h.key,9,32)
+                    AND c.operation='idea_adopt' AND json_extract(c.source_ref_json,'$.source_mid')=m.mid
+                    AND json_extract(c.source_ref_json,'$.source_vuid')=json_extract(h.text_val,'$.vuid'))))
+                OR v.expires_at<=? OR (m.archived_at IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM memory_change c WHERE c.mid=m.mid
+                    AND c.operation IN ('move_scope','promote','import')
+                    AND json_extract(c.after_json,'$.archived_at')=m.archived_at
+                    AND json_extract(c.source_ref_json,'$.source_mid')=substr(h.key,9,32))))""", (clock or now(),)))
+    propagate_retractions(links, mids, versions, () if source_only else stones.beliefs)
     return mids
 
 
@@ -96,9 +127,15 @@ def source_edges(conn, mid):
     return frozenset((key, value) for key, value in rows)
 
 
-def propagate(conn):
-    conn.execute(_RESTRICTED + """UPDATE memory SET visibility='private' WHERE visibility='shareable'
-                                  AND mid IN (SELECT mid FROM restricted)""")
+def propagate(conn, device):
+    from .changes import save, snapshot
+
+    affected = conn.execute(_RESTRICTED + """SELECT mid FROM memory WHERE visibility='shareable'
+                                              AND mid IN (SELECT mid FROM restricted)""").fetchall()
+    for mid, in affected:
+        before = snapshot(conn, mid)
+        conn.execute("UPDATE memory SET visibility='private' WHERE mid=?", (mid,))
+        save(conn, mid, before, "restrict_derived", device)
 
 
 def check_share(conn, mid):
@@ -106,7 +143,7 @@ def check_share(conn, mid):
         invalid("派生内容的来源仍为私有或无法核验，请先核对来源")
 
 
-def merge(local, dest):
+def merge(local, dest, device):
     added = 0
     for key, value in local.execute("SELECT key,text_val FROM hub_meta WHERE key GLOB 'derived:*'"):
         inserted = dest.execute("INSERT OR IGNORE INTO hub_meta(key,text_val) VALUES(?,?)", (key, value))
@@ -116,4 +153,4 @@ def merge(local, dest):
     if added:
         # 旧客户端可能未携带本机已知的关系。快进补回时仍应标记待推送。
         dest.execute("UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq'")
-    propagate(dest)
+    propagate(dest, device)

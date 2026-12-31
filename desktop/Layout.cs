@@ -111,13 +111,14 @@ internal static class Layout
         return doc.TryGetValue("pending_health", out value) && !Object.Equals(value, false);
     }
 
-    // v1.4 能识别独占升级，但不能执行迁移，也不能用旧程序指针掩盖它。
+    // 入口只核对兼容声明。数据库迁移由 Python 宿主取得独占登记后执行。
+    const int SchemaVersion = 6;
     sealed class RecoveryBlocked : IOException
     {
         internal RecoveryBlocked(string message) : base(message) {}
     }
 
-    internal static void CheckSchema(Dictionary<string, object> doc, bool manifest = false)
+    internal static void CheckSchema(Dictionary<string, object> doc, bool manifest = false, bool upgradeSource = false)
     {
         object lo, hi, schema, archive, required, exclusive;
         doc.TryGetValue("data_schema_min", out lo);
@@ -126,16 +127,19 @@ internal static class Layout
         bool hasArchive = doc.TryGetValue("archive_schema_version", out archive);
         bool hasRequired = doc.TryGetValue("requires_exclusive_upgrade", out required);
         bool hasExclusive = doc.TryGetValue("exclusive_migration", out exclusive);
-        if ((lo is int && (int)lo > 5) || (schema is int && (int)schema > 5)
-            || (archive is int && (int)archive > 1) || Object.Equals(required, true)
-            || Object.Equals(exclusive, true))
+        bool bounded = manifest || doc.ContainsKey("data_schema_min") || doc.ContainsKey("data_schema_max");
+        // 仅在安装器识别旧安装、或检查待升级数据根时接受 v5。绝不当作回退目标。
+        bool legacy = upgradeSource && Object.Equals(hasSchema ? schema : lo, 5);
+        int version = legacy ? 5 : SchemaVersion;
+        if (Object.Equals(exclusive, true) || (archive is int && (int)archive > 1)
+            || (schema is int && (int)schema != version) || (lo is int && (int)lo != version)
+            || (Object.Equals(required, true) && (legacy || (!bounded && !hasSchema))))
             throw new RecoveryBlocked("EXCLUSIVE_MIGRATION：请退出全部客户端，用支持目标数据版本的 Setup 独占数据根，核验成对的程序和数据恢复点。禁止仅切回 v5 程序。");
-        if ((hasSchema && !Object.Equals(schema, 5)) || (hasArchive && !Object.Equals(archive, 1))
-            || ((manifest || hasRequired) && !Object.Equals(required, false))
+        if ((hasSchema && !Object.Equals(schema, version)) || (hasArchive && !Object.Equals(archive, 1))
+            || ((bounded || hasRequired) && !Object.Equals(required, !legacy))
             || (hasExclusive && !Object.Equals(exclusive, false))
-            || ((manifest || doc.ContainsKey("data_schema_min") || doc.ContainsKey("data_schema_max"))
-                && (!(lo is int) || !(hi is int) || (int)lo < 1 || (int)hi < 5)))
-            throw new InvalidDataException("数据结构声明无效，请使用正式安装包。");
+            || (bounded && (!Object.Equals(lo, version) || !Object.Equals(hi, version))))
+            throw new RecoveryBlocked("EXCLUSIVE_MIGRATION：数据结构声明无效，请使用正式安装包。");
     }
 
     // 预检、MCP 和管理台收到相同的参数。路径本身允许包含等号。
@@ -173,7 +177,7 @@ internal static class Layout
                             || (root + "\\").StartsWith(target + "\\", StringComparison.OrdinalIgnoreCase)))
             throw new IOException("请将程序与用户资料安装在互相独立的目录。");
         string layout = Plain(Path.Combine(root, @"data\installation.json"));
-        if (File.Exists(layout)) CheckSchema(Read(layout));
+        if (File.Exists(layout)) CheckSchema(Read(layout), upgradeSource: true);
         using (var hash = SHA256.Create()) {
             var key = BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant())))
                                   .Replace("-", "").ToLowerInvariant();

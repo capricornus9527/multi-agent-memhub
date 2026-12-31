@@ -1,12 +1,15 @@
 """只用合成安装树演练发行边界。"""
+import ast
 from hashlib import sha256
 from importlib.machinery import SourceFileLoader
+from importlib.util import resolve_name
 import json
 from pathlib import Path
 import py_compile
 import unittest
 import zipfile
 
+from memhub.db import SCHEMA_VERSION
 from tests.common import isolated
 from tools import audit_desktop, build_desktop, release_check
 
@@ -154,12 +157,18 @@ class ReleaseTests(unittest.TestCase):
             from memhub.version import CHANNEL, VERSION
             manifest = json.loads(archive.read("MANIFEST.json"))
             self.assertEqual((manifest["version"], manifest["channel"]), (VERSION, CHANNEL))
-            self.assertEqual((manifest["data_schema_min"], manifest["data_schema_max"]), (5, 5))
-            self.assertEqual((manifest["schema_version"], manifest["archive_schema_version"]), (5, 1))
-            self.assertIs(manifest["requires_exclusive_upgrade"], False)
+            self.assertIn(f"## {VERSION} ·", archive.read("HISTORY.md").decode())
+            self.assertIn("## v1.4.4 ·", archive.read("HISTORY.md").decode())
+            self.assertIn(f"## {VERSION.upper()} 更新亮点", archive.read("docs/V1-NOTES.md").decode())
+            self.assertEqual((manifest["data_schema_min"], manifest["data_schema_max"]),
+                             (SCHEMA_VERSION, SCHEMA_VERSION))
+            self.assertEqual((manifest["schema_version"], manifest["archive_schema_version"]), (SCHEMA_VERSION, 1))
+            self.assertIs(manifest["requires_exclusive_upgrade"], True)
             self.assertNotIn("tools/bench_mcp_startup.py", manifest["files"])
             self.assertNotIn("tests/test_mcp_startup.py", manifest["files"])
             self.assertIn("memhub/evidence.py", manifest["files"])
+            self.assertIn("memhub/eligibility.py", manifest["files"])
+            self.assertIn("memhub/changes.py", manifest["files"])
             self.assertFalse(any(name.endswith(".pyc") for name in manifest["files"]))
             self.assertIn("MIT License", archive.read("LICENSE").decode())
             self.assertIn("<title>忆桥 MemoBridge", archive.read("memhub/web_assets/index.html").decode())
@@ -205,11 +214,42 @@ class ReleaseTests(unittest.TestCase):
                          "desktop/Updater.cs", "tests/test_desktop_updater.py"} <= names)
         self.assertIn("tests/test_v13_writeback.py", report["source_only"])
         self.assertIn("tests/test_v13_writeback.py", names)
+        self.assertTrue({"memhub/changes.py", "memhub/eligibility.py"} <= names)
+        self.assertIn("tests/test_v145_batch2_provenance.py", report["source_only"])
+        self.assertTrue({"tests/test_v145_batch8_rc.py", "tools/bench_v145_rc.py",
+                         "tests/worktree/sitecustomize.py", "tests/test_v145_rc_review.py"} <= set(report["source_only"]))
         self.assertFalse(release_check.FILES.intersection(report["source_only"]))
         self.assertFalse(any(name.startswith(("data/", "views/", "integrations/", ".build/", "dist/"))
                              or name.endswith((".sqlite3", ".log", ".lnk")) for name in names))
         self.assertEqual(report["files"]["LICENSE"],
                          sha256((release_check.ROOT / "LICENSE").read_bytes()).hexdigest())
+
+    def test_source_inventory_covers_local_imports(self):
+        from tools.source_inventory import SOURCE_ONLY
+        names = release_check.FILES | SOURCE_ONLY
+        root = release_check.ROOT
+        imports = set()
+
+        for name in sorted(names):
+            if not name.endswith(".py"):
+                continue
+            package = ".".join(Path(name).parent.parts)
+            for node in ast.walk(ast.parse((root / name).read_bytes(), filename=name)):
+                if isinstance(node, ast.Import):
+                    modules = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    base = resolve_name("." * node.level + (node.module or ""), package)
+                    modules = [base, *(base + "." + alias.name for alias in node.names if alias.name != "*")]
+                else:
+                    continue
+                for module in modules:
+                    parts = module.split(".")
+                    for end in range(1, len(parts) + 1):
+                        imports.add("/".join(parts[:end]))
+        # 包和子模块都要移交。from 包 import 属性 时只检查存在的 Python 文件。
+        missing = {candidate for path in imports for candidate in (path + ".py", path + "/__init__.py")
+                   if candidate not in names and (root / candidate).is_file()}
+        self.assertEqual(missing, set())
 
     def test_only_listed_files_and_no_local_marker(self):
         root = Path(self.enterContext(isolated()))
@@ -247,8 +287,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_rehearsal_rejects_schema_drift_before_packaging(self):
         from unittest.mock import patch
-        for change in (dict(schema_version=6), dict(archive_schema_version=True),
-                       dict(data_schema_max=6), dict(requires_exclusive_upgrade=True)):
+        for change in (dict(schema_version=5, data_schema_min=5, data_schema_max=5,
+                            requires_exclusive_upgrade=False),
+                       dict(schema_version=SCHEMA_VERSION + 1), dict(archive_schema_version=True),
+                       dict(data_schema_max=SCHEMA_VERSION + 1), dict(requires_exclusive_upgrade=False)):
             with self.subTest(change=change), patch.dict(release_check.COMPATIBILITY, change):
                 with self.assertRaisesRegex(ValueError, "Schema"):
                     release_check._manifest(dict(version=release_check.VERSION, files={}))

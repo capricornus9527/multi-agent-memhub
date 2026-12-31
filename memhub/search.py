@@ -201,11 +201,11 @@ def _queries(query):
             set(identifiers), [*phrases, *words, *singles])
 
 
-def tombstone_sql(conn, tombstones):
+def tombstone_sql(conn, tombstones, *, clock=None):
     if tombstones is None:
         return "1"
     from .lineage import retracted_descendants
-    blocked = retracted_descendants(conn, tombstones)
+    blocked = retracted_descendants(conn, tombstones, clock=clock)
     if not tombstones and not blocked:
         return "1"
 
@@ -217,10 +217,23 @@ def tombstone_sql(conn, tombstones):
     return "NOT memhub_tombstoned(m.mid,m.slot,v.vuid,v.title,v.body,v.evidence_json)"
 
 
-def active_sql(conn, tombstones):
+def active_sql(allowed):
     """当前可生效的内容。调用方绑定参考时钟并按入口追加范围与共享权限。"""
     return f"""m.archived_at IS NULL AND (v.expires_at IS NULL OR v.expires_at>?)
-               AND {OUTBOUND_SQL} AND {tombstone_sql(conn, tombstones)}"""
+               AND {OUTBOUND_SQL} AND {allowed}"""
+
+
+def project_override(allowed, override, project="?", clock="?"):
+    """只有当前接收方可用的同类项目项才有覆盖权。硬约束例外须由用户明确设置。"""
+    return f"""
+        (m.scope <> 'global' OR m.slot IS NULL OR NOT EXISTS (
+            SELECT 1 FROM (
+                SELECT m.kind,m.slot,m.constraint_level,v.actor FROM memory m JOIN current_version v USING(mid)
+                WHERE m.scope={project} AND m.archived_at IS NULL
+                  AND (v.expires_at IS NULL OR v.expires_at > {clock}) AND {override} AND {allowed}
+            ) p WHERE p.kind=m.kind AND p.slot=m.slot
+            AND (m.constraint_level<>'redline' OR
+                 (p.constraint_level='redline' AND p.actor IN ('user','human')))))"""
 
 
 def _filters(conn, scope, include_global, kinds, tags, clock, policy="1", allowed="1"):
@@ -241,13 +254,7 @@ def _filters(conn, scope, include_global, kinds, tags, clock, policy="1", allowe
     if scope != "global" and include_global:
         # 仅生效且来源有效的项目条目有覆盖权。提示、否决和历史可见性均不扩大覆盖权。
         override = INDEPENDENT_SQL if policy == INDEPENDENT_SQL else OUTBOUND_SQL
-        where.extend(["m.scope IN (?, 'global')", f"""
-            (m.scope <> 'global' OR m.slot IS NULL OR NOT EXISTS (
-                SELECT 1 FROM (
-                    SELECT m.kind,m.slot FROM memory m JOIN current_version v USING(mid)
-                    WHERE m.scope=? AND m.archived_at IS NULL
-                      AND (v.expires_at IS NULL OR v.expires_at > ?) AND {override} AND {allowed}
-                ) p WHERE p.kind=m.kind AND p.slot=m.slot))"""])
+        where.extend(["m.scope IN (?, 'global')", project_override(allowed, override)])
         params.extend((scope, scope, clock))
     else:
         where.append("m.scope=?")
@@ -566,6 +573,8 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
     phrases = dict.fromkeys(s[:48] for s in sample.casefold().split() if len(s) >= 3)
     tri = " OR ".join(_quote(s) for s in list(phrases)[:_MAX_TERMS])
     filters, params = _filters(conn, line(scope, "scope"), False, [kind], [], clock)
+    from .ideas import ordinary_sql
+    filters += " AND " + ordinary_sql()
     scores = _ranked(conn, filters, params, "rrf", terms, tri, identifiers, limit, clock)
     # FTS 候选有上限。另走指纹索引找旧模板，哈希相同仍须核对原文。
     added = 0
@@ -605,7 +614,7 @@ def find_near_duplicates(conn, scope, kind, title, body, *, limit=5, reference_t
 
 def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, limit=50,
            include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
-           archived_scopes=(), reference_time=None):
+           archived_scopes=(), reference_time=None, allowed="1"):
     """在同一读快照中排序和计数，只为当前页读取完整正文。"""
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
@@ -626,7 +635,7 @@ def browse(conn, *, scope=None, query="", kinds=None, actor=None, status=None, l
     if include_archived_scopes is None:
         include_archived_scopes = bool(query) or scope is not None
     # 两路 FTS 和无词分页共用同一个谓词，不按项目数量展开 SQL 参数。
-    where = ["m.scope NOT IN (SELECT value FROM json_each(?))"]
+    where = [allowed, "m.scope NOT IN (SELECT value FROM json_each(?))"]
     params = ["[]" if include_archived_scopes else json.dumps(list(archived_scopes))]
     if status is not None:
         if status not in ("active", "with_expired", "archived", "recent_7d", "recent_activity"):
@@ -769,7 +778,7 @@ def validated_query(query):
 def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None,
            include_superseded=False, limit=10, token_budget=4096, budget_mode="utf8_bytes",
            variant="weighted", reference_time=None, extra_meta=None, archived_scopes=(),
-           mode="normal", detail="full", exclude_vuids=(), tombstones=None, partial_full=None):
+           mode="normal", detail="full", exclude_vuids=(), tombstones=None, partial_full=None, allowed=None):
     scope = line(scope, "scope")
     validate_budget(token_budget, budget_mode)
     if mode not in ("normal", "resume", "independent") or detail not in ("full", "summary"):
@@ -793,7 +802,7 @@ def recall(conn, scope, query="", *, include_global=False, kinds=None, tags=None
     else:
         policy = "1" if include_superseded else LOCAL_RECALL_SQL
     filters, params = _filters(conn, scope, include_global, kinds, validate_tags(tags), clock, policy,
-                               tombstone_sql(conn, tombstones))
+                               allowed or tombstone_sql(conn, tombstones))
     if exclude_vuids:
         filters += " AND v.vuid NOT IN (SELECT value FROM json_each(?))"
         params.append(compact(exclude_vuids))

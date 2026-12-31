@@ -14,7 +14,10 @@ import uuid
 from .config import ENTRY, PYTHON, checked_path, data_path, desktop_root, local_app_data_path
 from .context_pack import filter_outbound_rows, redact_outbound_text
 from .budget import fold_text
-from .search import OUTBOUND_SQL, _MACHINE_SLOTS, _PERSONAL_SLOTS, tombstone_sql
+from .ideas import is_slot
+from .scope import is_reserved_scope
+from .search import OUTBOUND_SQL, _MACHINE_SLOTS, _PERSONAL_SLOTS, project_override
+from .eligibility import Eligibility, checked_sources
 from .coordination import read_state, save_state
 from .db import file_lock
 from .models import (HubError, KINDS, REQUIRED_SLOT, compact, evidence_json, invalid, is_uuid4,
@@ -24,10 +27,15 @@ from .models import (HubError, KINDS, REQUIRED_SLOT, compact, evidence_json, inv
 _BUILTINS = {"user", "codex", "antigravity", "workbuddy", "dsh", "work", "web_chatgpt"}
 _DEFAULTS = {"dot": ("Dot", "local_stdio"), "web_chatgpt_memory": ("网页 ChatGPT", "official_tunnel")}
 _CAPABILITIES = {"read": True, "propose": True}
+WEB = "web_chatgpt_memory"
 _CONFIG = {"display_name", "provider_family", "transport", "enabled", "account_label",
-           "capabilities", "allowed_scopes", "approval_mode"}
+           "capabilities", "allowed_scopes", "approval_mode", "ideas", "project_policies"}
+_WRITES = ("off", "propose", "write")
+_OFF = dict(read=False, write="off")
+_UNVERIFIED = "无法核验个人账号与工作区的独占绑定，已阻止网页读写。请使用本机待核入口。"
 _APPROVAL_MODES = ("auto_low_risk", "manual_all")
 _REVIEW_REASONS = {
+    "IDEA_REVIEW": "灵感需本机核对来源及内容，采纳后仍待验证",
     "MANUAL_ALL": "此助手的提案需要人工确认",
     "PROTECTED_TARGET": "目标是核心、红线或置顶记忆",
     "VERSION_CONFLICT": "目标版本或元数据已变化，请重新读取后再提议",
@@ -55,8 +63,8 @@ def _slot_allowed(slot):
     if slot is None:
         return True
     name = fold_text(slot.strip())
-    return not any(name.startswith(key) if key.endswith(".") else name == key
-                   for key in _MACHINE_SLOTS + _PERSONAL_SLOTS)
+    return not is_slot(name) and not any(name.startswith(key) if key.endswith(".") else name == key
+                                         for key in _MACHINE_SLOTS + _PERSONAL_SLOTS)
 
 
 def _active(conn):
@@ -81,7 +89,9 @@ def _locked(path):
 def _default(agent_id, display_name, transport):
     return dict(agent_id=agent_id, display_name=display_name, provider_family="openai", transport=transport,
                 enabled=False, account_label="仅限个人账号", capabilities=_CAPABILITIES.copy(),
-                allowed_scopes=[], scope_state={}, approval_mode="auto_low_risk")
+                allowed_scopes=[], scope_state={}, approval_mode="auto_low_risk",
+                policy_version=1, auth_generation=0, ideas=dict(_OFF, personal_unscoped=False),
+                project_policies={}, idea_grants={})
 
 
 def _agent_id(value):
@@ -91,19 +101,83 @@ def _agent_id(value):
     return value
 
 
+def _policy_ok(rule, *, personal=False):
+    return (type(rule) is dict and type(rule.get("read")) is bool and rule.get("write") in _WRITES
+            and (set(rule) == {"read", "write"} if not personal else
+                 set(rule) == {"read", "write", "personal_unscoped"} and type(rule["personal_unscoped"]) is bool))
+
+
+def _projects_ok(projects):
+    return type(projects) is dict and all(
+        isinstance(k, str) and k.strip() == k and k and not is_reserved_scope(k) and _policy_ok(v)
+        for k, v in projects.items())
+
+
+def _legacy_projects(scopes):
+    # 旧普通提案仍按原审批模式处理。灵感类别始终独立且默认关闭。
+    return {s: dict(read=True, write="write") for s in scopes if not is_reserved_scope(s)}
+
+
+def _store_agents(path, agents):
+    # 旧客户端只认识 enabled。磁盘上对旧端保持关闭，不能忽略逐项目拒绝。
+    save_state(path, {"agents": {k: dict(a, enabled=False, policy_enabled=a["enabled"])
+                                 for k, a in agents.items()}})
+
+
+def _unique(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError
+    return dict(pairs)
+
+
+def _load_agent(key, agent):
+    invalid_state = HubError("RECOVERY_REQUIRED", "外部助手授权配置不完整或版本不支持，请在本机核对")
+    base = _default(key, key, "local_stdio")
+    caps, scopes = agent.get("capabilities"), agent.get("allowed_scopes")
+    if (type(caps) is not dict or caps.keys() != _CAPABILITIES.keys()
+            or any(type(v) is not bool for v in caps.values())
+            or type(scopes) is not list or not all(isinstance(s, str) and s.strip() == s and s for s in scopes)
+            or type(agent.get("enabled")) is not bool or type(agent.get("scope_state")) is not dict
+            or agent.get("transport") not in ("local_stdio", "official_tunnel")
+            or not all(isinstance(agent.get(k), str) for k in ("display_name", "provider_family", "account_label"))
+            or agent.get("approval_mode", "auto_low_risk") not in _APPROVAL_MODES):
+        raise invalid_state
+    if "policy_version" not in agent:
+        if agent.keys() - ((_CONFIG - {"ideas", "project_policies"}) | {"agent_id", "scope_state"}):
+            raise invalid_state
+        return base | agent | dict(project_policies=_legacy_projects(scopes))
+    if "policy_enabled" not in agent:
+        # 缺失有效开关的部分写入只能读取为停用。
+        agent["enabled"] = False
+    else:
+        if agent["enabled"] or type(agent["policy_enabled"]) is not bool:
+            raise invalid_state
+        agent["enabled"] = agent.pop("policy_enabled")
+    grants = agent.get("idea_grants")
+    if (agent.keys() != base.keys() or type(agent["policy_version"]) is not int or agent["policy_version"] != 1
+            or type(agent["auth_generation"]) is not int or agent["auth_generation"] < 0
+            or not _policy_ok(agent["ideas"], personal=True) or not _projects_ok(agent["project_policies"])
+            or type(grants) is not dict or any(
+                type(g) is not dict or set(g) != {"mid", "vuid", "agent_id", "scope", "auth_generation", "meta"}
+                or g["agent_id"] != key or key != WEB or g["mid"] != mid or not is_uuid4(mid)
+                or not is_uuid4(g["vuid"]) or not isinstance(g["scope"], str)
+                or type(g["auth_generation"]) is not int or g["auth_generation"] != agent["auth_generation"]
+                or not re.fullmatch("[0-9a-f]{64}", str(g["meta"])) for mid, g in grants.items())):
+        raise invalid_state
+    return agent
+
+
 def get_agents(hub):
     agents = {key: _default(key, *fields) for key, fields in _DEFAULTS.items()}
-    stored = read_state(_path(hub, "agents"))
+    stored = read_state(_path(hub, "agents"), object_pairs_hook=_unique)
     if stored is not None:
         registry = stored.get("agents")
-        if not isinstance(registry, dict) or any(not isinstance(agent, dict) or agent.get("agent_id") != key
-                                                 for key, agent in registry.items()):
+        if (set(stored) != {"agents"} or not isinstance(registry, dict)
+                or any(not isinstance(agent, dict) or agent.get("agent_id") != key
+                       for key, agent in registry.items())):
             raise HubError("RECOVERY_REQUIRED", "外部助手注册表损坏")
         for key, agent in registry.items():
-            mode = agent.get("approval_mode", "auto_low_risk")
-            if mode not in _APPROVAL_MODES:
-                raise HubError("RECOVERY_REQUIRED", "外部助手审批模式无效")
-            agents[key] = dict(agent, approval_mode=mode)
+            agents[key] = _load_agent(key, agent)
     return agents
 
 
@@ -128,18 +202,22 @@ def _sensitive_label(value):
 
 def save_agent(hub, agent_id, patch):
     _agent_id(agent_id)
-    if type(patch) is not dict or patch.keys() - _CONFIG:
+    if type(patch) is not dict or patch.keys() - _CONFIG - {"expected_generation"}:
         invalid("外部助手配置含未知字段")
     path = _path(hub, "agents")
     with _locked(path):
         agents = get_agents(hub)
+        old = agents.get(agent_id) or _default(agent_id, agent_id, "local_stdio")
+        patch = patch.copy()
+        expected = patch.pop("expected_generation", old["auth_generation"])
+        if type(expected) is not int or expected != old["auth_generation"]:
+            raise HubError("VERSION_CONFLICT", "授权已变化，请刷新后核对")
         if agent_id in agents and patch.keys() == {"enabled"} and patch["enabled"] is False:
             # 撤权只更新开关，旧字段通过新的脱敏校验不能成为停用的前置条件。
-            agent = agents[agent_id] | patch
+            agent = dict(old, enabled=False, auth_generation=expected+1, idea_grants={})
             agents[agent_id] = agent
-            save_state(path, {"agents": agents})
+            _store_agents(path, agents)
             return agent
-        old = agents.get(agent_id) or _default(agent_id, agent_id, "local_stdio")
         agent = old | patch
         for field in ("display_name", "provider_family", "account_label"):
             agent[field] = _config_label(agent[field], field)
@@ -156,11 +234,41 @@ def save_agent(hub, agent_id, patch):
         if type(scopes) is not list:
             invalid("allowed_scopes 必须为列表")
         agent["allowed_scopes"] = list(dict.fromkeys(_config_label(name, "scope") for name in scopes))
+        if "ideas" in patch and type(patch["ideas"]) is dict:
+            agent["ideas"] = old["ideas"] | patch["ideas"]
+        if not _policy_ok(agent["ideas"], personal=True) or not _projects_ok(agent["project_policies"]):
+            invalid("灵感或项目读写策略无效")
+        if agent_id != WEB and agent["ideas"] != dict(_OFF, personal_unscoped=False):
+            invalid("灵感入口仅适用于指定个人网页助手")
+        if "project_policies" in patch:
+            for scope in agent["project_policies"]:
+                _config_label(scope, "scope")
+        elif "allowed_scopes" in patch:
+            # 兼容旧表单。已经分设的权限不能被重复保存白名单覆盖。
+            projects = old["project_policies"].copy()
+            for scope in set(old["allowed_scopes"]) - set(agent["allowed_scopes"]):
+                projects.pop(scope, None)
+            if agent_id != WEB:
+                for scope, rule in _legacy_projects(set(agent["allowed_scopes"]) - set(old["allowed_scopes"])).items():
+                    projects.setdefault(scope, rule)
+            agent["project_policies"] = projects
+        if any(agent[k] != old[k] for k in _CONFIG - {"display_name"}):
+            agent.update(auth_generation=expected+1, idea_grants={})
         agent["scope_state"] = {key: value for key, value in old["scope_state"].items()
                                 if key in agent["allowed_scopes"]}
         agents[agent_id] = agent
-        save_state(path, {"agents": agents})
+        _store_agents(path, agents)
         return agent
+
+
+def invalidate_binding(hub):
+    """替换或清除设备凭据前撤回所有旧版本许可，包括仍在审核的请求。"""
+    path = _path(hub, "agents")
+    with _locked(path):
+        agents = get_agents(hub)
+        agent = agents[WEB]
+        agent.update(auth_generation=agent["auth_generation"] + 1, idea_grants={}, scope_state={})
+        _store_agents(path, agents)
 
 
 def _enabled(hub, agent_id):
@@ -174,10 +282,72 @@ def _forbidden():
     raise HubError("FORBIDDEN", "该操作或目标未获授权")
 
 
-def assert_authorized(hub, agent_id, *, capability, scope=None):
+def _verified_binding(hub, agent):
+    # 当前隧道只传固定助手名。没有独占主体凭据时，备注、套餐和传输方式都不能证明网页身份。
+    return agent["agent_id"] != WEB and agent["transport"] == "local_stdio"
+
+
+def _bound(hub, agent_id):
     agent = _enabled(hub, agent_id)
-    if (agent["capabilities"].get(capability) is not True or not agent["allowed_scopes"]
-            or scope is not None and scope not in agent["allowed_scopes"]):
+    if not _verified_binding(hub, agent):
+        raise HubError("FORBIDDEN", _UNVERIFIED)
+    return agent
+
+
+def _rights(agent, *limits):
+    caps = agent["capabilities"]
+    modes = ["write" if caps["propose"] else "off", *(p["write"] for p in limits)]
+    if agent["approval_mode"] == "manual_all":
+        modes.append("propose")
+    return dict(read=caps["read"] and all(p["read"] for p in limits), write=min(modes, key=_WRITES.index))
+
+
+def _ordinary_rights(agent, scope):
+    limits = [] if is_reserved_scope(scope) else [agent["project_policies"].get(scope, _OFF)]
+    if agent["agent_id"] == WEB:
+        # 普通写入仅进本机审核，不能绕过灵感审批。
+        limits.append(dict(read=True, write="propose"))
+    return _rights(agent, *limits)
+
+
+def preview(hub, agent_id):
+    from .ideas import PERSONAL
+    from .service import _project_names
+    from .cloud import _aliases
+
+    agent = get_agent(hub, agent_id)
+    verified = _verified_binding(hub, agent)
+    result = dict(enabled=agent["enabled"], verified=verified, auth_generation=agent["auth_generation"],
+                  diagnostic="" if verified else _UNVERIFIED, ordinary={}, ideas={})
+    if not agent["enabled"] or not verified:
+        return result
+    local = hub.local_state.project_snapshot()
+    for scope in agent["allowed_scopes"]:
+        rule = _ordinary_rights(agent, scope)
+        if scope not in local["archived_scopes"] and rule != _OFF:
+            result["ordinary"][scope] = rule
+    if agent_id == WEB:
+        category = agent["ideas"]
+        if category["personal_unscoped"] and (rule := _rights(agent, category)) != _OFF:
+            result["ideas"][PERSONAL] = rule
+        with hub.db.read_strict() as db:
+            names = _project_names(db, local) - local["archived_scopes"] - _aliases(db).keys()
+        for scope, project in agent["project_policies"].items():
+            if scope in names and (rule := _rights(agent, category, project)) != _OFF:
+                result["ideas"][scope] = rule
+    return result
+
+
+def _scopes(agent, capability):
+    def allowed(rule):
+        return rule["read"] if capability == "read" else capability == "propose" and rule["write"] != "off"
+    return [s for s in agent["allowed_scopes"] if allowed(_ordinary_rights(agent, s))]
+
+
+def assert_authorized(hub, agent_id, *, capability, scope=None):
+    agent = _bound(hub, agent_id)
+    scopes = _scopes(agent, capability)
+    if not scopes or scope is not None and scope not in scopes:
         _forbidden()
     return agent
 
@@ -186,7 +356,7 @@ def _read_scopes(hub, agent_id, scope, include_global=None):
     if scope is not None:
         scope = line(scope, "scope")
     agent = assert_authorized(hub, agent_id, capability="read", scope=scope)
-    scopes = agent["allowed_scopes"]
+    scopes = _scopes(agent, "read")
     if scope is not None:
         scopes = [scope] + (["global"] if include_global and scope != "global" and "global" in scopes else [])
     elif include_global is False:
@@ -211,16 +381,26 @@ def _project(row, stones):
     return item
 
 
+@contextmanager
+def _authorized_read(hub, agent_id):
+    agent = assert_authorized(hub, agent_id, capability="read")
+    with checked_sources(hub):
+        yield
+        if agent != assert_authorized(hub, agent_id, capability="read"):
+            _forbidden()
+
+
 def external_meta(hub, agent_id, *, scope=None, session_id=None):
-    scopes = _read_scopes(hub, agent_id, scope)
-    stones = hub.archive.tombstone_filter()
-    with hub.db.read_strict() as conn:
-        counts = dict(conn.execute(f"""SELECT m.scope, count(*) {_HEAD}
-            WHERE {_active(conn)} AND m.scope IN (SELECT value FROM json_each(?))
-            AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
-                                   (now(), compact(scopes))).fetchall())
-    result = {"scopes": [{"scope": _redact(name), "count": counts.get(name, 0)} for name in scopes]}
-    return _with_attention(hub, agent_id, scopes, session_id, result)
+    with _authorized_read(hub, agent_id):
+        scopes = _read_scopes(hub, agent_id, scope)
+        stones = hub.archive.tombstone_filter()
+        with hub.db.read_strict() as conn:
+            counts = dict(conn.execute(f"""SELECT m.scope, count(*) {_HEAD}
+                WHERE {_active(conn)} AND m.scope IN (SELECT value FROM json_each(?))
+                AND {Eligibility(hub, conn, stones=stones).sql} GROUP BY m.scope""",
+                                       (now(), compact(scopes))).fetchall())
+        result = {"scopes": [{"scope": _redact(name), "count": counts.get(name, 0)} for name in scopes]}
+        return _with_attention(hub, agent_id, scopes, session_id, result)
 
 
 def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=False):
@@ -239,12 +419,17 @@ def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=Fals
     ordering = "m.pinned DESC, " if brief else ""
     stones = hub.archive.tombstone_filter()
     needle = query.strip().casefold()
-    if not needle:
-        params.append(limit)
     items = []
     with hub.db.read_strict() as conn:
         where.insert(0, _active(conn))
-        where.append(tombstone_sql(conn, stones))
+        allowed = Eligibility(hub, conn, stones=stones).sql
+        where.append(allowed)
+        if len(scopes) == 2 and scopes[1] == "global":
+            policy = OUTBOUND_SQL + " AND m.visibility='shareable' AND memhub_external_slot(m.slot)"
+            where.append(project_override(allowed, policy))
+            params.extend((scopes[0], params[0]))
+        if not needle:
+            params.append(limit)
         statement = f"SELECT {_PROJECTION} {_HEAD} WHERE {' AND '.join(where)} ORDER BY {ordering}v.vid DESC"
         if not needle:
             statement += " LIMIT ?"
@@ -264,31 +449,34 @@ def _read_items(hub, scopes, *, limit, query="", kind=None, mid=None, brief=Fals
 
 
 def external_recall(hub, agent_id, *, scope=None, query="", kind=None, limit=20, include_global=True):
-    if type(include_global) is not bool:
-        invalid("include_global 必须为布尔值")
-    return {"items": _read_items(hub, _read_scopes(hub, agent_id, scope, include_global),
-                                 query=query, kind=kind, limit=limit)}
+    with _authorized_read(hub, agent_id):
+        if type(include_global) is not bool:
+            invalid("include_global 必须为布尔值")
+        return {"items": _read_items(hub, _read_scopes(hub, agent_id, scope, include_global),
+                                     query=query, kind=kind, limit=limit)}
 
 
 def external_brief(hub, agent_id, *, scope=None, query="", limit=8, include_global=True, session_id=None):
-    if type(include_global) is not bool:
-        invalid("include_global 必须为布尔值")
-    scopes = _read_scopes(hub, agent_id, scope, include_global)
-    result = {"items": _read_items(hub, scopes, query=query, limit=limit, brief=True)}
-    return _with_attention(hub, agent_id, scopes, session_id, result)
+    with _authorized_read(hub, agent_id):
+        if type(include_global) is not bool:
+            invalid("include_global 必须为布尔值")
+        scopes = _read_scopes(hub, agent_id, scope, include_global)
+        result = {"items": _read_items(hub, scopes, query=query, limit=limit, brief=True)}
+        return _with_attention(hub, agent_id, scopes, session_id, result)
 
 
 def external_timeline(hub, agent_id, *, scope=None, mid=None, kind=None, limit=50):
-    if mid is not None and (scope is not None or kind is not None):
-        invalid("指定 mid 后无需提供 scope 或 kind")
-    scopes = _read_scopes(hub, agent_id, scope)
-    if mid is not None and (not isinstance(mid, str) or not re.fullmatch(r"[0-9a-f]{32}", mid)):
-        _forbidden()
-    # v5 没有逐版本共享记录。历史正文无法证明曾获出站授权。
-    items = _read_items(hub, scopes, mid=mid, kind=kind, limit=limit)
-    if mid is not None and not items:
-        _forbidden()
-    return {"items": items}
+    with _authorized_read(hub, agent_id):
+        if mid is not None and (scope is not None or kind is not None):
+            invalid("指定 mid 后无需提供 scope 或 kind")
+        scopes = _read_scopes(hub, agent_id, scope)
+        if mid is not None and (not isinstance(mid, str) or not re.fullmatch(r"[0-9a-f]{32}", mid)):
+            _forbidden()
+        # 历史变更凭据不授予出站权限，外部仍只读当前获准内容。
+        items = _read_items(hub, scopes, mid=mid, kind=kind, limit=limit)
+        if mid is not None and not items:
+            _forbidden()
+        return {"items": items}
 
 
 def _box(hub):
@@ -358,7 +546,7 @@ def _current(conn, mid):
 
 def _target(hub, conn, payload):
     # 墓碑在副库中，主库版本与元数据未变化也必须在写事务里重新读取。
-    allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
+    allowed = Eligibility(hub, conn).sql
     row = conn.execute(f"""SELECT m.*,v.vuid,v.title,v.body,v.reason,v.tags_json,v.evidence_json,v.expires_at
         {_HEAD} WHERE m.mid=? AND m.scope=? AND {_active(conn)} AND {allowed}""",
                        (payload["mid"], payload["scope"], now())).fetchone()
@@ -470,11 +658,15 @@ def _receipt(box, card, status, *, code=None, mid=None, vuid=None):
         result["vuid"] = vuid
     if code in _REVIEW_REASONS:
         result["reason"] = _REVIEW_REASONS[code]
+    if "auth_generation" in card["source"]:
+        result["auth_generation"] = card["source"]["auth_generation"]
+    if card["operation"] == "idea":
+        result["idea_scope"] = card["scope"]
     box["ledger"][_ledger_key(card)] = result
     return result
 
 
-def submit_proposal(hub, agent_id, **args):
+def submit_proposal(hub, agent_id, *, _generation=None, **args):
     assert_authorized(hub, agent_id, capability="propose")
     _canonical(args)
     payload = _payload(args)
@@ -485,14 +677,28 @@ def submit_proposal(hub, agent_id, **args):
     path = _path(hub, "proposals")
     with _locked(path), _locked(_path(hub, "agents")):
         agent = assert_authorized(hub, agent_id, capability="propose", scope=scope)
+        if _generation is not None and agent["auth_generation"] != _generation:
+            _forbidden()
+        rights = _ordinary_rights(agent, scope)
+        if operation != "create" and not rights["read"]:
+            _forbidden()
+
+        def response(receipt):
+            # 占槽、重复、审核结果甚至是否自动入库均可能透露不可读的记录。
+            if not rights["read"]:
+                return dict(status="submitted", message="已提交，请在本机查看处理结果")
+            return receipt
+
         box = _box(hub)
         prior = box["ledger"].get(f"{agent_id}:{payload['request_id']}")
         if prior is not None:
+            if agent_id == WEB and prior.get("auth_generation") != agent["auth_generation"]:
+                _forbidden()
             if prior["payload_digest"] != digest:
                 raise HubError("ID_REUSE", "request_id 已用于其他提案载荷")
             if prior["status"] == "applying":
-                return _auto_apply(hub, path, box, _find(box["proposals"], prior["proposal_id"]), agent)
-            return prior
+                prior = _auto_apply(hub, path, box, _find(box["proposals"], prior["proposal_id"]), agent)
+            return response(prior)
         if scope in hub.local_state.project_snapshot()["archived_scopes"]:
             _forbidden()
         findings = Counter()
@@ -507,11 +713,13 @@ def submit_proposal(hub, agent_id, **args):
                               current_body=_inspect_text(row["body"], Counter()))
             checks = _checks(conn, payload, row)
             codes = _review_codes(payload, row, checks, sensitive=bool(findings))
-        if agent["approval_mode"] == "manual_all":
+        if rights["write"] == "propose":
             codes = [code for code in codes if code != "METADATA_REQUIRED"]
             codes.append("MANUAL_ALL")
         source = {key: agent[key] for key in ("agent_id", "display_name", "provider_family", "account_label")}
         source["ingress"] = agent["transport"]
+        if agent_id == WEB:
+            source["auth_generation"] = agent["auth_generation"]
         card = dict(id=uuid.uuid4().hex, type="external_proposal_v1", time=now(), scope=scope,
                     operation=operation, title=clean.get("title", target["current_title"]), source=source,
                     request_id=payload["request_id"], payload=clean, payload_digest=digest,
@@ -522,10 +730,10 @@ def submit_proposal(hub, agent_id, **args):
         if not codes:
             _receipt(box, card, "applying")
             save_state(path, box)
-            return _auto_apply(hub, path, box, card, agent)
+            return response(_auto_apply(hub, path, box, card, agent))
         result = _queue(box, card, codes[0])
         save_state(path, box)
-        return result
+        return response(result)
 
 
 def list_proposals(hub):
@@ -555,7 +763,7 @@ def pending_attention(hub, scopes, *, external=False):
     result = []
     with hub.db.read_strict() as conn:
         for card in cards:
-            if card["scope"] not in scopes:
+            if card["scope"] not in scopes or card["operation"] == "idea":
                 continue
             checks = card["checks"]
             codes = card.get("review_codes")
@@ -720,7 +928,7 @@ def _auto_apply(hub, path, box, card, agent):
     applied = _committed(hub, request)
     if applied is None:
         try:
-            if agent["approval_mode"] == "manual_all":
+            if _ordinary_rights(agent, card["scope"])["write"] == "propose":
                 raise HubError("MANUAL_ALL", _REVIEW_REASONS["MANUAL_ALL"])
             applied = _accept_write(hub, card, request, automatic=True)
         except HubError as exc:
@@ -746,7 +954,7 @@ def _finish_accept(hub, path, box, card, applied, *, status="accepted"):
         ordinary = _ordinary(row)
         for other in box["proposals"][:]:
             receipt = box["ledger"].get(_ledger_key(other), {})
-            if other["scope"] != card["scope"] or receipt.get("status") == "applying":
+            if other["operation"] == "idea" or other["scope"] != card["scope"] or receipt.get("status") == "applying":
                 continue
             target, checks = other["target"], other["checks"]
             version_conflict = target["mid"] == mid and (target["expected_vuid"], target["expected_meta"]) != (vuid, meta)
@@ -795,6 +1003,10 @@ def accept_proposal(hub, proposal_id, *, proposal_rev=None):
             return saved
         card = _find(box["proposals"], proposal_id)
         _check_proposal_rev(card, proposal_rev)
+        if card["operation"] == "idea":
+            from .external_ideas import commit
+            with _locked(_path(hub, "agents")):
+                return commit(hub, box, card)
         if applied := _committed(hub, _request_id("auto", proposal_id)):
             return _finish_accept(hub, path, box, card, applied, status="auto_applied")
         request = _request_id("accept", proposal_id)
@@ -804,7 +1016,9 @@ def accept_proposal(hub, proposal_id, *, proposal_rev=None):
             raise HubError("VERSION_CONFLICT", _CONFLICT_HINT)
         try:
             with _locked(_path(hub, "agents")):
-                assert_authorized(hub, card["source"]["agent_id"], capability="propose", scope=card["scope"])
+                agent = assert_authorized(hub, card["source"]["agent_id"], capability="propose", scope=card["scope"])
+                if agent["agent_id"] == WEB and card["source"].get("auth_generation") != agent["auth_generation"]:
+                    _forbidden()
                 if card["scope"] in hub.local_state.project_snapshot()["archived_scopes"]:
                     _forbidden()
                 applied = _accept_write(hub, card, request)
@@ -825,6 +1039,11 @@ def ignore_proposal(hub, proposal_id, *, proposal_rev=None):
         box = _box(hub)
         card = _find(box["proposals"], proposal_id)
         _check_proposal_rev(card, proposal_rev)
+        if card["operation"] == "idea":
+            from .external_ideas import commit
+            with _locked(_path(hub, "agents")):
+                if confirmed := commit(hub, box, card, close_only=True):
+                    return confirmed
         if applied := _committed(hub, _request_id("auto", proposal_id)):
             return _finish_accept(hub, path, box, card, applied, status="auto_applied")
         if applied := _committed(hub, _request_id("accept", proposal_id)):
@@ -850,6 +1069,8 @@ def refine_proposal(hub, proposal_id, *, executor=None):
     from . import steward
 
     card = _find(list_proposals(hub), proposal_id)
+    if card["operation"] == "idea":
+        _forbidden()
     if card["state"] == "conflict":
         raise HubError("VERSION_CONFLICT", _CONFLICT_HINT)
     target = {key: card["target"][key] for key in ("mid", "expected_vuid")}
@@ -866,7 +1087,7 @@ def refine_proposal(hub, proposal_id, *, executor=None):
         with hub.db.read_strict() as conn:
             eligible = conn.execute(f"""SELECT v.title,v.body {_HEAD}
                 WHERE {_active(conn)} AND m.mid=? AND m.scope=? AND v.vuid=?
-                AND {tombstone_sql(conn, hub.archive.tombstone_filter())}""",
+                AND {Eligibility(hub, conn).sql}""",
                                     (now(), target["mid"], card["scope"], target["expected_vuid"])).fetchone()
         if eligible:
             target.update(current_title=_redact(eligible["title"]), current_body=_redact(eligible["body"]))
@@ -898,7 +1119,8 @@ def undo_proposal(hub, entry_id):
             return entry
         request = _request_id("undo", entry_id)
         if not _committed(hub, request):
-            fields = dict(mid=entry["mid"], expected_vuid=entry["after_vuid"], expected_meta=entry["after_meta"])
+            fields = dict(mid=entry["mid"], expected_vuid=entry["after_vuid"], expected_meta=entry["after_meta"],
+                          _undo=True)
 
             def guard(conn):
                 _check_current(_current(conn, entry["mid"]), entry["after_vuid"], entry["after_meta"])
@@ -949,14 +1171,14 @@ def coordinator_check(hub, agent_id=None, *, advance_watermark=True, persist=Tru
         stamp = now()
         archived = hub.local_state.project_snapshot()["archived_scopes"]
         visible = sorted({scope for agent in selected if agent["enabled"] and agent["capabilities"]["read"]
-                          for scope in agent["allowed_scopes"] if scope not in archived})
+                          for scope in _scopes(agent, "read") if scope not in archived and _verified_binding(hub, agent)})
         maxima = {}
         if visible:
             stones = hub.archive.tombstone_filter()
             with hub.db.read_strict() as conn:
                 maxima = dict(conn.execute(f"""SELECT m.scope,max(v.vid) {_HEAD}
                     WHERE {_active(conn)} AND m.scope IN (SELECT value FROM json_each(?))
-                    AND {tombstone_sql(conn, stones)} GROUP BY m.scope""",
+                    AND {Eligibility(hub, conn, stones=stones).sql} GROUP BY m.scope""",
                                            (stamp, compact(visible))).fetchall())
         pending = Counter((card["source"]["agent_id"], card["scope"]) for card in list_proposals(hub))
         report = {}
@@ -966,7 +1188,8 @@ def coordinator_check(hub, agent_id=None, *, advance_watermark=True, persist=Tru
             report[key] = dict(last_status="unconfigured" if agent["enabled"] else "disabled", scopes={})
             for scope in agent["allowed_scopes"]:
                 state = _scope_state(agent, scope)
-                denied = not agent["capabilities"]["read"] or scope in archived
+                denied = (not _verified_binding(hub, agent) or not _ordinary_rights(agent, scope)["read"]
+                          or scope in archived)
                 maximum = maxima.get(scope, 0) if agent["enabled"] and not denied else 0
                 changed = maximum > state["last_seen_max_vid"]
                 state.update(last_checked_at=stamp, pending_count=pending[key, scope])
@@ -985,7 +1208,7 @@ def coordinator_check(hub, agent_id=None, *, advance_watermark=True, persist=Tru
                 report[key]["last_status"] = next(status for status in
                     ("disabled", "error", "denied", "stale", "healthy") if status in statuses)
         if persist and any(agent["allowed_scopes"] for agent in selected):
-            save_state(path, {"agents": agents})
+            _store_agents(path, agents)
         return report
 
 
@@ -1006,7 +1229,7 @@ def record_agent_outcome(hub, agent_id, scope, *, ok, error="", max_vid=None):
         if ok:
             if max_vid is not None and max_vid > state["last_seen_max_vid"]:
                 with hub.db.read_strict() as conn:
-                    allowed = tombstone_sql(conn, hub.archive.tombstone_filter())
+                    allowed = Eligibility(hub, conn).sql
                     seen = conn.execute(f"SELECT 1 {_HEAD} WHERE {_active(conn)} AND m.scope=? AND v.vid=? AND {allowed}",
                                         (stamp, scope, max_vid)).fetchone()
                 if seen is None:
@@ -1020,7 +1243,7 @@ def record_agent_outcome(hub, agent_id, scope, *, ok, error="", max_vid=None):
                          backoff_until=until.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"))
         agent["scope_state"][scope] = state
         agents[agent_id] = agent
-        save_state(path, {"agents": agents})
+        _store_agents(path, agents)
         return state
 
 
@@ -1087,6 +1310,8 @@ def build_access_prompt(hub, agent_id):
     disable = f"在忆桥管理台「外部助手」页关闭「{label(agent['display_name'])}」开关即可一键停用。"
     scope_line = "授权 scope：" + ("、".join(scopes) if scopes else "尚未授权")
     status_line = "当前状态：" + ("已启用" if agent["enabled"] else "已停用，请先启用并勾选授权作用域。")
+    if not _verified_binding(hub, agent):
+        status_line = _UNVERIFIED
     binary = (desktop_root(hub.runtime.install_root) or hub.runtime.install_root) / "MemoBridgeMcp.exe"
     root_arg = f'--root "{hub.root.as_posix()}"'
     mcp_args = f"--agent {agent_id} --propose-only"
@@ -1116,6 +1341,9 @@ def build_access_prompt(hub, agent_id):
             "    - channel: main\n"
             f"      command: {json.dumps(command, ensure_ascii=False)}\n"
         )
+        if not _verified_binding(hub, agent):
+            result["prompt"] = "\n".join(setup + ["下方仅供核对模板。请先在本机保存或审核，暂勿接通隧道。"])
+            return result
         setup.extend((
             "优先在忆桥「外部助手 → 网页 ChatGPT」下载官方客户端、加密保存凭据并启用托管。也可按以下方式手动运行：",
             "1. 安装官方 tunnel-client（OpenAI Platform Tunnels 页面或 github.com/openai/tunnel-client/releases）。",

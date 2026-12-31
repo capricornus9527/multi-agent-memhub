@@ -78,9 +78,21 @@ def _main(conn, version):
         triggers.append("dedup_move")
         _require([r[2] for r in conn.execute("PRAGMA index_info(dedup_title)")] ==
                  ["scope", "kind", "title_fp"], "查重索引结构错误")
+    if version >= 6:
+        tables["memory_change"] = "change_id"  # 其余字段、索引及行引用共用快照校验。
+        indexes.append("memory_change_mid_time")
+    else:
+        _require(not _columns(conn, "memory_change"), "旧主库版本与已有变更历史不符")
     _structure(conn, tables, indexes=indexes, triggers=triggers, views=["current_version"],
                rebuilt=("memory", "version") if version < 4 else ())
     counts = {name: _count(conn, name) for name in ("memory", "version", "request_log", "md_intent", "md_outbox")}
+    if version >= 6:
+        from .changes import validate_changes
+        try:
+            validate_changes(conn)
+        except HubError as exc:
+            raise HubError("MIGRATION_FAILED", "主库变更历史校验失败") from exc
+        counts["memory_change"] = _count(conn, "memory_change")
     counts["md_conflict"] = _count(conn, "md_conflict", "resolved_at IS NULL")
     _require(_count(conn, "current_version") == counts["memory"], "主库当前版本数不一致")
     if _columns(conn, "hub_meta"):
@@ -306,7 +318,7 @@ def copy_databases(source: Path, stage: Runtime, expected: dict, *, allow_missin
         # 只有识别为旧结构的库才允许改变。圆桌升级可补建任务，早期目录库会补建批次。
         upgraded = {}
         if _MAIN in original and original[_MAIN]["version"] < SCHEMA_VERSION:
-            Database(stage).initialize()
+            Database(stage).initialize(staged=True)
             upgraded[_MAIN] = set()
         if _ROUND in original:
             from .roundtable.store import ROUNDTABLE_SCHEMA_VERSION, RoundtableStore

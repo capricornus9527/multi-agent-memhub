@@ -281,15 +281,25 @@ class LauncherTests(IsolatedCLI):
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_shortcut_script_for_explicit_root(self):
+        from tests import SHARED_VENV
         script = ROOT / "创建管理台快捷方式.ps1"
         link = runtime(self.root).install_root / "MemoBridge 管理台.lnk"
-        result = self.powershell("""
+        # 仅将源码脚本对缺失 .venv 的一次寻址映射到本轮解释器。仍运行原脚本和 COM。
+        binding = r"""
+            function Join-Path($Path, $ChildPath) {
+                $full = Microsoft.PowerShell.Management\Join-Path $Path $ChildPath
+                if ($full -eq $env:TEST_MISSING) { return $env:TEST_PYTHON }
+                return $full
+            }
+        """ if SHARED_VENV else ""
+        result = self.powershell(binding + """
             $ErrorActionPreference = 'Stop'
             [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
             & $env:TEST_SCRIPT -Root $env:MEMHUB_TEST_ROOT -Isolated | Out-Null
             $s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TEST_LINK)
             $s.Arguments | ConvertTo-Json
-        """, shell=shutil.which("pwsh.exe") or "powershell.exe", TEST_SCRIPT=str(script), TEST_LINK=str(link))
+        """, shell=shutil.which("pwsh.exe") or "powershell.exe", TEST_SCRIPT=str(script), TEST_LINK=str(link),
+            TEST_MISSING=str(ROOT / ".venv/Scripts/python.exe"), TEST_PYTHON=str(PYTHON))
         self.assertEqual(result, subprocess.list2cmdline(
             [*FLAGS, str(ENTRY), "--root", str(self.root), "--isolated", "web", "--app"]))
 
@@ -350,7 +360,7 @@ class LauncherTests(IsolatedCLI):
                 self.assertEqual(exc.exception.code, code)
                 if version < 4:
                     self.assertIn("init", str(exc.exception))
-                with hub.db.read() as conn:
+                with hub.db.inspect_schema() as conn:
                     self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], version)
 
     def test_web_startup_requires_initialized_database(self):

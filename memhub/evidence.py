@@ -116,7 +116,7 @@ def _session(item, revisions):
     seq, role = item.get("seq"), item.get("role")
     if "role" in item and role not in ("user", "assistant"):
         return INVALID_REFERENCE
-    if "seq" in item and (type(seq) is not int or seq < 1):
+    if "seq" in item and (type(seq) is not int or not 1 <= seq <= 2**31 - 1):
         return INVALID_REFERENCE
     if "snippet_hash" in item and (not isinstance(item["snippet_hash"], str)
                                    or not _HASH.fullmatch(item["snippet_hash"])):
@@ -136,7 +136,8 @@ def _session(item, revisions):
         return UNVERIFIABLE
     if actual != expected:
         return MISMATCH
-    if not any(k in item for k in ("seq", "role", "snippet_hash", "match_source")):
+    if item["kind"] == "session_revision" and not any(
+            k in item for k in ("seq", "role", "snippet_hash", "match_source")):
         return MATCH
     if not seq or not role or not isinstance(page, dict) or not source.get("full_text_available", True):
         return UNVERIFIABLE
@@ -160,6 +161,12 @@ def _session(item, revisions):
         return MISMATCH if "snippet_hash" in turn else UNVERIFIABLE
     if "snippet_hash" in item and _HASH.fullmatch(item["snippet_hash"]).group(1).lower() != digest:
         return MISMATCH
+    if "confirmed_by_seq" in item or "confirmed_by_role" in item:
+        if type(item.get("confirmed_by_seq")) is not int or item["confirmed_by_seq"] <= seq:
+            return INVALID_REFERENCE
+        confirmation = dict(kind="session", ref=ref, revision=expected,
+                            seq=item.get("confirmed_by_seq"), role=item.get("confirmed_by_role"))
+        return _session(confirmation, revisions)
     return MATCH
 
 
@@ -209,7 +216,6 @@ def skill_sources(hub, scope, refs):
     """只读绑定当前项目的原始版本。重新核对撤回、派生链、元数据及文件证据。"""
     from .lineage import source_edges
     from .local_state import project_binding
-    from .search import active_sql
 
     local = hub.local_state.project_snapshot()
     if scope in local["archived_scopes"]:
@@ -217,7 +223,7 @@ def skill_sources(hub, scope, refs):
     workspace = project_binding(local, scope)["workspace_path"]
     sources = []
     with hub.db.read_strict() as db:
-        active = active_sql(db, hub.archive.tombstone_filter())
+        active = hub._active_sql(db)
         for ref in refs:
             row = db.execute(f"""SELECT m.*,v.title,v.vuid,v.evidence_json
                 FROM memory m JOIN current_version v USING(mid)

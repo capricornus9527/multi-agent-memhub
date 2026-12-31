@@ -12,7 +12,7 @@ from . import lineage
 from .archive import TombstoneFilter
 from .config import checked_path, data_path, overlaps, runtime
 from .coordination import read_state, save_state
-from .db import file_lock
+from .db import SCHEMA_VERSION, file_lock
 from .models import compact, invalid, now
 
 
@@ -216,9 +216,12 @@ def unlock_key(root: Path, secret: str | None, token: Path | None = None, *,
 
 # 档案和主库按逻辑对象导出，永远不接受远端 SQL、库文件或任意目标路径。
 _VERSION = 1
+# 仅清单升级，旧端不能忽略新对象中的历史。密钥、分段 AAD 和墓碑日志沿用 v1。
+_MANIFEST_VERSION = 2
 _MAX_ATTACHMENT = 10 * 1024 * 1024
 _FORGET = "请先同步最新遗忘记录。旧明文快照仍可能含已删除的内容。"
-_TABLES = {"memory", "version", "scope_meta", "conversations", "turns", "chapters",
+_CACHE_REASON = "提炼批次与模型摘录仅留本机，恢复后保留待核缺口，不自动重跑。"
+_TABLES = {"memory", "version", "memory_change", "scope_meta", "conversations", "turns", "chapters",
            "dormant_associations", "dream_events", "dream_progress", "tombstones", "title_history"}
 
 
@@ -256,7 +259,8 @@ def _token(hub, root):
 def _open_json(root, key, name):
     raw = checked_path(root / (name + ".enc")).read_bytes()
     data = json.loads(aes_gcm_decrypt(key, raw, _aad(name)))
-    if data.get("format") != _VERSION:
+    supported = (_VERSION, _MANIFEST_VERSION) if name == "manifest" else (_VERSION,)
+    if not isinstance(data, dict) or type(data.get("format")) is not int or data["format"] not in supported:
         invalid("档案格式不兼容")
     return data
 
@@ -376,7 +380,8 @@ def _file_sources(hub, state):
                     yield f"rules/imported/{hub.device_id}/{host}/" + path.relative_to(directory).as_posix(), path
 
 
-def _objects(hub, skipped):
+def _objects(hub, skipped, omitted_caches=None):
+    from .changes import validate_changes
     from .portable import scan_secret_hits
     state = hub.local_state.read_readonly()
     bindings = {k: state[k] for k in ("path_to_scope", "dir_hints", "host_roots", "primary_workspace")}
@@ -384,11 +389,17 @@ def _objects(hub, skipped):
     with hub.db.read() as db:
         if db.execute("SELECT 1 FROM sync_conflict WHERE resolved_at IS NULL").fetchone():
             invalid("请先解决主库同步冲突")
+        validate_changes(db)
+        # 已裁决的槽位分支可能只在冲突记录中，不能脱离原件恢复成另一条记忆。
+        skipped.extend("memory_change_without_memory" for _ in db.execute(
+            "SELECT 1 FROM memory_change LEFT JOIN memory USING(mid) WHERE memory.mid IS NULL"))
         yield "projects", "", _encode(dict(bindings=bindings, prefs=state["project_prefs"], edges=lineage.edges(db),
                                            scopes=_rows(db, "scope_meta", "ORDER BY scope")))
         for row in db.execute("SELECT * FROM memory ORDER BY mid"):
-            versions = _rows(db, "version", "WHERE mid=? ORDER BY rev", (row["mid"],))
-            raw = _encode(dict(memory=dict(row), versions=versions))
+            args = (row["mid"],)
+            versions = _rows(db, "version", "WHERE mid=? ORDER BY rev", args)
+            changes = _rows(db, "memory_change", "WHERE mid=? ORDER BY rowid", args)
+            raw = _encode(dict(memory=dict(row), versions=versions, memory_change=changes))
             if scan_secret_hits(raw)[0]:
                 skipped.append("memory")
                 continue
@@ -396,6 +407,10 @@ def _objects(hub, skipped):
     if hub.archive.path.exists():
         with hub.archive._read() as db:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if omitted_caches is not None:
+                for table in ("dream_batch", "dream_extract"):
+                    if table in tables:
+                        omitted_caches[table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             for row in db.execute("SELECT * FROM conversations ORDER BY cid"):
                 args = (row["cid"],)
                 record = dict(conversations=[dict(row)],
@@ -447,7 +462,9 @@ def _pack(hub, root, key):
     else:
         previous = (0, [], [])
     segments, skipped, added = [], [], 0
-    for kind, name, raw in _objects(hub, skipped):
+    # 计划内排除单独计数，不与导致恢复验证失败的缺项混合。
+    omitted = dict(dream_batch=0, dream_extract=0)
+    for kind, name, raw in _objects(hub, skipped, omitted):
         digest = _sha(_aad(kind) + raw)
         path = checked_path(root / "segments" / (digest + ".enc"))
         if not path.exists():
@@ -459,8 +476,9 @@ def _pack(hub, root, key):
         segments.append(dict(kind=kind, name=name, id=digest))
     head, stones = _publish_journal(root, key, previous, _stones(hub))
     devices = dict(older["devices"]) if older else {}
-    devices[hub.device_id] = dict(clock=head["clock"], created_at=now(), segments=segments, skipped=skipped)
-    manifest = dict(format=_VERSION, clock=head["clock"], devices=devices, latest_device=hub.device_id,
+    devices[hub.device_id] = dict(clock=head["clock"], created_at=now(), segments=segments, skipped=skipped,
+                                  schema_version=SCHEMA_VERSION, omitted_caches=omitted)
+    manifest = dict(format=_MANIFEST_VERSION, clock=head["clock"], devices=devices, latest_device=hub.device_id,
                     tombstones=head)
     if _journal(root, key, manifest) != (head["clock"], head["batches"], stones):
         invalid("墓碑日志已变化，需重新备份")
@@ -468,7 +486,7 @@ def _pack(hub, root, key):
     if _open_json(root, key, "manifest") != manifest:
         invalid("档案清单回读失败")
     return dict(clock=head["clock"], added=added, segments=len(segments), skipped=skipped,
-                tombstones=len(stones)), receipt
+                tombstones=len(stones), omitted_caches=omitted, cache_reason=_CACHE_REASON), receipt
 
 
 def backup_machine(hub, cloud_dir, passphrase=None):
@@ -580,6 +598,10 @@ def _conversation(db, record, suppression):
                 if suppression.blocks_dream(text, item.get("slot"), "dismiss:" + _hash(text)):
                     continue
             _insert(db, table, item)
+    # dream_batch 和 dream_extract 是本机可重算缓存，不随密文分段迁移。
+    # 仅按已认证的章节范围登记缺口，禁止把旧水位当作本机核验回执。
+    from .dream_store import restored
+    restored(db, row)
     rebuild_conversation_indexes(db, row["cid"])
     return True
 
@@ -605,9 +627,14 @@ def _restore_file(base, name, raw, suppression):
 
 
 def _materialize(stage, root, key, manifest, stones):
+    from .changes import validate_changes
     from .service import Service
     from .search import index_version
     from .title_patrol import TitlePatrol
+    # v1 清单及多设备清单中保留的旧设备没有主库版本声明。
+    source_schema = manifest.get("schema_version", 5)
+    if type(source_schema) is not int or source_schema not in (5, SCHEMA_VERSION):
+        invalid("换机备份主库版本不兼容")
     fresh = Service(stage)
     TitlePatrol(fresh)  # 复用标题历史表和索引的初始化。
     suppression = _Suppression(stones)
@@ -617,15 +644,10 @@ def _materialize(stage, root, key, manifest, stones):
                 obj = json.loads(_segment(root, key, "memory", item["id"]))
                 suppression.inspect(obj["memory"], obj["versions"])
     pending = None
-    counts = dict(memories=0, conversations=0, suppressed=0)
+    counts = dict(memories=0, memory_changes=0, conversations=0, suppressed=0)
     with fresh.archive._write() as db:
         for stone in stones:
             _insert(db, "tombstones", stone)
-        db.execute("""CREATE TABLE IF NOT EXISTS dream_events(
-            cid TEXT REFERENCES conversations ON DELETE CASCADE, slot TEXT,
-            kind TEXT, text TEXT, event_time TEXT, action TEXT, aid INTEGER)""")
-        db.execute("""CREATE TABLE IF NOT EXISTS dream_progress(
-            cid TEXT PRIMARY KEY REFERENCES conversations ON DELETE CASCADE, revision TEXT)""")
     # 分段先在锁外认证，避免持有数据库写锁等待云盘。
     for entry in manifest["segments"]:
         kind = entry["kind"]
@@ -645,8 +667,17 @@ def _materialize(stage, root, key, manifest, stones):
                 for row in data["scopes"]:
                     _insert(db, "scope_meta", row)
         elif kind == "memory":
+            fields = {"memory", "versions"} if source_schema == 5 else {"memory", "versions", "memory_change"}
+            if not isinstance(data, dict) or data.keys() != fields:
+                invalid("记忆分段与声明的主库版本不一致")
             memory = data["memory"]
             versions = data["versions"]
+            changes = data.get("memory_change", [])
+            if (not isinstance(memory, dict) or not memory.get("mid")
+                    or not isinstance(versions, list) or not versions or not isinstance(changes, list)
+                    or any(not isinstance(row, dict) or row.get("mid") != memory["mid"]
+                           for rows in (versions, changes) for row in rows)):
+                invalid("记忆版本或变更历史与原件不一致")
             if memory["mid"] in suppression.mids:
                 counts["suppressed"] += 1
                 continue
@@ -654,8 +685,11 @@ def _materialize(stage, root, key, manifest, stones):
                 _insert(db, "memory", memory)
                 for version in versions:
                     _insert(db, "version", version)
+                for change in changes:
+                    _insert(db, "memory_change", change)
                 index_version(db, versions[-1])
             counts["memories"] += 1
+            counts["memory_changes"] += len(changes)
         elif kind == "conversation":
             with fresh.archive._write() as db:
                 if _conversation(db, data, suppression):
@@ -664,8 +698,10 @@ def _materialize(stage, root, key, manifest, stones):
                     counts["suppressed"] += 1
         else:
             invalid("不支持的换机分段")
+    device = fresh.device_id
     with fresh.db.write() as db:
-        lineage.propagate(db)
+        lineage.propagate(db, device)
+        validate_changes(db)
     if pending is None or not fresh.verify()["ok"]:
         invalid("换机主库校验失败")
     with fresh.archive._write() as db:
@@ -675,7 +711,8 @@ def _materialize(stage, root, key, manifest, stones):
             db.execute(f"INSERT INTO {table}({table}) VALUES('integrity-check')")
     pending["status"] = "pending_rebind"
     save_state(data_path(fresh.db.directory, "pending_rebind.json"), pending)
-    return dict(counts, pending_rebind=pending)
+    return dict(counts, pending_rebind=pending, source_schema_version=source_schema,
+                missing=["memory_change"] if source_schema == 5 else [])
 
 
 def _recover(hub, cloud_dir, secret, target, expected_clock, device_id):
@@ -715,6 +752,7 @@ def _recover(hub, cloud_dir, secret, target, expected_clock, device_id):
             receipt.parent.mkdir(parents=True, exist_ok=True)
             save_state(receipt, dict(clock=latest))
     return dict(report, ok=True, quarantined=False, clock=latest, skipped=snapshot["skipped"],
+                omitted_caches=snapshot.get("omitted_caches"), cache_reason=_CACHE_REASON,
                 device_id=selected, devices={k: item["clock"] for k, item in manifest["devices"].items()})
 
 
@@ -727,7 +765,7 @@ def verify_recovery(cloud_dir, passphrase_or_code, *, hub=None, expected_clock=0
         invalid("只读服务不能登记恢复验证")
     with file_lock(data_path(hub.db.directory, "archive_backup.lock")):
         report = _recover(hub, cloud_dir, passphrase_or_code, None, expected_clock, device_id)
-        verified = report["ok"] and not report["skipped"]
+        verified = report["ok"] and not report["skipped"] and not report["missing"]
         if verified:
             record_verified_recovery(hub, cloud_dir)
         return dict(report, verified_recovery=verified)

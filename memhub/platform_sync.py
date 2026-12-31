@@ -634,8 +634,9 @@ def set_mcp_enabled(hub, host_id, server, enabled, *, authorized=False):
 def _inventory(hub, source, items):
     """画像只统计，不把动态内容固化进目标规则。复杂 Skill 留作可选项。"""
     with hub.db.read_strict() as conn:
-        count = conn.execute("""SELECT count(*) FROM memory WHERE scope='global' AND state='active'
-                                AND archived_at IS NULL AND (slot='user_card' OR slot GLOB 'profile.*')""").fetchone()[0]
+        count = conn.execute(f"""SELECT count(*) FROM memory m JOIN current_version v USING(mid)
+            WHERE m.scope='global' AND m.state='active' AND m.visibility='shareable'
+              AND {hub._active_sql(conn)} AND (m.slot='user_card' OR m.slot GLOB 'profile.*')""", (now(),)).fetchone()[0]
     items.append(dict(kind="profile", count=count, group="optional", reason="通过忆桥按需读取"))
     if not source.root or not source.layout["rules"]:
         return None

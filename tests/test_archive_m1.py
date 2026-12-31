@@ -63,13 +63,80 @@ class ArchiveTests(HubCase):
         super().setUp()
         self.archive = self.hub.archive
 
+    def test_first_discovery_after_directory_reuse(self):
+        from memhub.dreaming import Dreaming
+        from memhub.models import now
+        from memhub.service import Service
+        from tests.test_dreaming_m2 import reviewed
+        from tests.test_v11_quality_gates import SessionSource, project
+
+        scope, path = project(self.hub, "原归属")
+        self.hub.unbind_project(scope)
+        hub = Service(self.root)
+        hub.create_project("新归属", str(path))
+        hub = Service(self.root)
+        live = SessionSource(hub, path, [dict(role="user", text="旧项目机密")])
+        live.history.refresh(scope="新归属", force=True)
+        args = dict(workspace_path=str(path), agent="antigravity")
+        with self.subTest(channel="live"):
+            self.assertEqual(live.history.relay(**args)["status"], "unavailable")
+
+        stamp = now()
+        fresh_source = SessionSource(hub, path, [dict(role="user", text="新项目消息")])
+        row, = fresh_source.recent(1)
+        fresh_source.recent = lambda limit: [dict(row, id="fresh", updated=stamp, created_at=stamp)]
+        fresh_source.history.refresh(scope="新归属", force=True)
+        self.assertEqual(fresh_source.history.relay(**args)["status"], "matched")
+        archive = hub.archive
+        archive.authorize("codex", True)
+        old = chat("first", title="旧项目机密", cwd=str(path), updated_at=stamp)
+        unknown = chat("missing", cwd=str(path), created_at=None, updated_at=stamp,
+                       turns=[dict(role="user", text="时间不明")])
+        current = chat("fresh", cwd=str(path), created_at=stamp, updated_at=stamp,
+                       turns=[dict(role="user", text="新项目消息", created_at=stamp)])
+        report = archive.sync("codex", rows=[old, unknown, current], account_sig="a")
+        with self.subTest(channel="sync"):
+            self.assertEqual([r["external_id"] for r in archive.recent_chats("新归属")["items"]], ["fresh"])
+            self.assertEqual(report["binding_conflict"], 2)
+        with self.subTest(channel="cache"):
+            self.assertEqual(History(hub).relay(conversation="first", **args)["status"], "unavailable")
+        with self.subTest(channel="dreaming"):
+            self.assertEqual(Dreaming(hub, reviewed).backfill()["covered"], 1)
+
+    def test_archives_for_reused_name_only_show_current_binding(self):
+        from memhub.models import now
+        from memhub.web import _archive_view
+        from tests.test_v11_quality_gates import project
+
+        scope, path = project(self.hub, "同名")
+        self.archive.authorize("codex", True)
+        self.archive.sync("codex", rows=[chat("before", cwd=str(path))], account_sig="a")
+        self.hub.unbind_project(scope)
+        self.hub.rebind_project(scope, None, str(path))
+        stamp = now()
+        current = chat("after", cwd=str(path), created_at=stamp, updated_at=stamp,
+                       turns=[dict(role="user", text="部署 archiveIndex", created_at=stamp)])
+        self.archive.sync("codex", rows=[current], account_sig="a")
+        epochs, = self.hub.local_state.read_readonly()["binding_history"].values()
+        self.assertNotEqual(epochs[0]["revision"], epochs[1]["revision"])
+        self.assertLess(epochs[0]["effective_at"], epochs[1]["effective_at"])
+        calls = [lambda **opts: self.archive.recent_chats(**opts),
+                 lambda **opts: self.archive.conversation_search("archiveIndex", **opts),
+                 lambda **opts: _archive_view(self.hub, opts),
+                 lambda **opts: _archive_view(self.hub, dict(opts, q="archiveIndex"))]
+        for i, call in enumerate(calls):
+            with self.subTest(query=i):
+                self.assertEqual([r["external_id"] for r in call(scope=scope)["items"]], ["after"])
+                self.assertEqual({r["external_id"]: r["binding_status"] for r in call()["items"]},
+                                 {"before": "historical", "after": "current"})
+
     def test_separate_schema_and_chapters(self):
         def schema():
             with self.hub.db.read() as db:
-                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
                 return [tuple(r) for r in db.execute("SELECT name,sql FROM sqlite_schema ORDER BY name")]
 
-        self.assertEqual(SCHEMA_VERSION, 5)
+        self.assertEqual(SCHEMA_VERSION, 6)
         before = schema()
         self.assertFalse(self.archive.path.exists())
         self.archive.initialize()

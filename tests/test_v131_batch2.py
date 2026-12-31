@@ -273,6 +273,7 @@ class TunnelTests(HubCase):
         self.assertIsNone(manager.status()["client_path"])
         self.assertFalse(list(manager.managed.parent.glob(".download-*")))
 
+    @patch.object(external_agent, "_verified_binding", lambda *_: True)
     def test_immediate_stop_exponential_backoff_and_restart_from_configuration(self):
         calls, children = [], []
         tick = 10.0
@@ -389,6 +390,7 @@ class TunnelTests(HubCase):
 
 
 class BatchTwoWebTests(WebCase):
+    @patch.object(external_agent, "_verified_binding", lambda *_: True)
     def test_authenticated_routes_reload_and_shutdown(self):
         registry, jobs = _Registry(), []
         client = self.root.parent / _CLIENT

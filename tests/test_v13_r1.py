@@ -10,6 +10,7 @@ from unittest.mock import patch
 import _winapi
 
 from memhub import external_agent as external, mcp_server, steward
+from memhub.db import SCHEMA_VERSION
 from memhub.models import HubError, compact
 from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 from tests.test_mcp import PipePeer, frame
@@ -203,7 +204,7 @@ class ExternalAgentTests(HubCase):
         current = self.current(accepted)
         self.assertEqual((current["actor"], current["visibility"]), ("external/dot", "shareable"))
         with self.hub.db.read_strict() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         undone = external.undo_proposal(self.hub, queued["proposal_id"])
         self.assertTrue(undone["undone"])
         self.assertTrue(self.current(accepted)["archived_at"])
@@ -240,6 +241,7 @@ class ExternalAgentTests(HubCase):
         restored = self.current(row)
         self.assertEqual((restored["title"], restored["body"], restored["tags"]), ("原始版本", "最初内容", []))
         self.assertEqual(restored["parent_vuid"], winner["applied_vuid"])
+        self.assertEqual(restored["changes"][0]["operation"], "undo")
 
         withdraw = self.propose_change("撤回", restored, "withdraw", reason="合成撤回理由")
         self.assertEqual(self.accept(withdraw)["status"], "accepted")
@@ -439,15 +441,21 @@ class ExternalAgentTests(HubCase):
             self.code("NOT_ENABLED", mcp_server.run, self.hub, AGENT, propose_only=True)
 
     def test_cli_propose_only_does_not_upgrade_v4(self):
+        from memhub.installation import create_layout
+        from memhub.service import Service
+        from tests.test_v5_migration import legacy_v4
+
+        self.root = self.root / "v4"
+        db = legacy_v4(self.root)
+        create_layout(self.root)
+        self.hub = Service(self.root, initialize=False, writable=True)
         self.enable()
-        with self.hub.db.write() as conn:
-            conn.execute("PRAGMA user_version=4")
         command = [PYTHON, *FLAGS, str(ENTRY), "--root", str(self.root), "--json",
                    "mcp", "--propose-only", "--agent", AGENT]
         proc = subprocess.run(command, cwd=ROOT, env=environment(self.root), capture_output=True, timeout=15)
         self.assertEqual((proc.returncode, proc.stdout), (2, b""))
         self.assertEqual(json.loads(proc.stderr)["error"]["code"], "UPGRADE_REQUIRED")
-        with self.hub.db.read_strict() as conn:
+        with db.inspect_schema() as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertFalse(list(self.hub.db.directory.glob("*.bak")))
 

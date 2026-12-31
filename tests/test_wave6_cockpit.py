@@ -690,8 +690,11 @@ class Wave6CockpitTests(WebCase):
         self.assertNotRegex(html, r'(?i)<script(?![^>]*\bsrc=)|\son\w+\s*=|<style\b|(?:href|src)="https?://')
         self.assertNotRegex(css, r"@import|https?://")
         self.assertNotRegex(html + js + css, r"(?i)innerHTML|outerHTML|insertAdjacentHTML|document\.write")
-        self.assertNotRegex(html + js, r"(?i)\.memhub\.json|staleDays|天未更新进展|data\.total\b")
-        self.assertIn("data.total_matched", js)
+        self.assertNotRegex(html + js, r"(?i)\.memhub\.json|staleDays|天未更新进展")
+        # 普通记忆分页按匹配数计，灵感搜索有独立的 total 和 next_offset。
+        memories = js.split("async function loadMemories(", 1)[1].split("\n}", 1)[0]
+        self.assertNotRegex(memories, r"data\.total\b")
+        self.assertIn("data.total_matched", memories)
         self.assertIn("state.overview.open_sync_conflicts", js)
         self.assertIn("去处理冲突", js)
         manager = html.split('<dialog id="projectsDialog"', 1)[1].split('</dialog>', 1)[0]

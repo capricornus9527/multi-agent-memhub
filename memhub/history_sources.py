@@ -355,9 +355,12 @@ class _History:
                     _unavailable()
             if len(updated) > 64:
                 _unavailable()
-            revision = _digest([self.connection, key, cwd, title, updated])
+            created = row.get("createdAt")
+            if type(created) not in (int, str) or isinstance(created, str) and len(created) > 64:
+                created = None
+            revision = _digest([self.connection, key, cwd, title, updated, created])
             found.append(dict(id=key, title=title[:256], title_digest=_digest(title),
-                              updated=updated, cwd=cwd, revision=revision))
+                              created_at=created, updated=updated, cwd=cwd, revision=revision))
         return sorted(found, key=lambda item: item["updated"], reverse=True)[:limit]
 
     def _verify(self, candidate):
@@ -369,12 +372,17 @@ class _History:
             raise HubError("VERSION_CONFLICT", "会话已变化或已离开近期目录，请重新定位")
 
     def read(self, candidate, limit=4000, *, before_read=None):
-        if type(limit) is not int or not 1 <= limit <= 24000:
+        # 接力传 None，在原有宿主响应上限内保留整条消息，交给资格检查后裁剪。
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= 24000):
             invalid("历史片段长度须为 1 至 24000 字符")
         self._verify(candidate)
         if before_read is not None:
             before_read()
         key, messages, truncated = candidate["id"], [], False
+
+        def partial(data):
+            return data.get("partial") or data.get("truncated") or data.get("text_offset")
+
         if self.codex:
             result = self._call("thread/items/list", dict(threadId=key, limit=32, sortDirection="desc"))
             if result.get("threadId", key) != key:
@@ -387,7 +395,13 @@ class _History:
                 item = row.get("item") if isinstance(row, dict) else None
                 if not isinstance(item, dict):
                     continue
+                if partial(row) or partial(item) or partial(result):
+                    truncated = True
+                    continue
                 if item.get("type") == "userMessage" and isinstance(item.get("content"), list):
+                    if any(partial(c) for c in item["content"] if isinstance(c, dict)):
+                        truncated = True
+                        continue
                     text = "\n".join(c["text"] for c in item["content"] if isinstance(c, dict)
                                      and c.get("type") == "text" and isinstance(c.get("text"), str))
                     if text:
@@ -396,7 +410,6 @@ class _History:
                     messages.append(dict(role="assistant", text=item["text"]))
         else:
             def update(event):
-                nonlocal truncated
                 if event["sessionId"] != key:
                     raise HubError("FORBIDDEN", "历史通知与获准会话不匹配")
                 change = event["update"]
@@ -405,15 +418,19 @@ class _History:
                     return
                 content = change["content"]
                 if content["type"] == "text" and isinstance(content["text"], str):
-                    if messages and messages[-1]["role"] == role:
-                        text = messages[-1]["text"] + content["text"]
-                        truncated |= len(text) > limit
-                        messages[-1]["text"] = text[-limit:]
-                    else:
-                        messages.append(dict(role=role, text=content["text"]))
+                    if not messages or messages[-1]["role"] != role:
+                        messages.append(dict(role=role, chunks=[], partial=False))
+                    messages[-1]["chunks"].append(content["text"])
+                    if partial(event) or partial(change) or partial(content):
+                        messages[-1]["partial"] = True
 
-            self._call("session/load", dict(sessionId=key, cwd=str(self.workspace), mcpServers=[]), update)
+            result = self._call("session/load", dict(sessionId=key, cwd=str(self.workspace), mcpServers=[]), update)
+            truncated = bool(partial(result) or any(m["partial"] for m in messages))
+            messages = [dict(role=m["role"], text="".join(m["chunks"])) for m in messages
+                        if not partial(result) and not m["partial"]]
         self._verify(candidate)
+        if limit is None:
+            return dict(messages=messages, truncated=truncated, complete_messages=True)
         kept = []
         for msg in reversed(messages):
             if not limit:

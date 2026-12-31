@@ -19,6 +19,22 @@ else:
 
 SDK = "1.0.4402.50"
 SDK_SHA = "ce932a5fc2e49a050839434eec3d31f8ff0b7cb8e2ffcc79cb541b256f4b1f2b"
+
+
+def _dependency_root():
+    # 仅同一仓库的独立工作树共用主树解释器和已核验 SDK。输出仍限本工作树。
+    marker = ROOT / ".git"
+    if ROOT.parent.name == ".worktrees" and marker.is_file() and not os.path.lexists(ROOT / ".venv"):
+        main = ROOT.parent.parent
+        admin = Path(marker.read_text("utf-8").strip().removeprefix("gitdir: "))
+        if (admin.parent == main / ".git/worktrees"
+                and Path((admin / "gitdir").read_text("utf-8").strip()) == marker):
+            return main
+    return ROOT
+
+
+DEPENDENCIES = _dependency_root()
+SDK_PATH = DEPENDENCIES / ".build/webview2/sdk.nupkg"
 CSC = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
 SOURCE = ROOT / "desktop"
 ENTRIES = {"MemoBridge.exe": "Shim.cs", "MemoBridgeMcp.exe": "McpShim.cs",
@@ -277,9 +293,9 @@ def main():
     if (args.compile_binaries_only or args.prebuilt_binaries_dir) and not args.output_dir:
         parser.error("分段构建须指定 --output-dir")
     if (sys.version_info[:3] != (3, 12, 3) or sys.maxsize < 2**32 or
-            not Path(sys.executable).samefile(ROOT / ".venv/Scripts/python.exe") or metadata.version("mcp") != "2.3.0"):
+            not Path(sys.executable).samefile(DEPENDENCIES / ".venv/Scripts/python.exe") or metadata.version("mcp") != "2.3.0"):
         raise SystemExit("请使用已核验的项目环境")
-    sdk = ROOT / ".build/webview2/sdk.nupkg"
+    sdk = SDK_PATH
     if not sdk.is_file() or sha256(sdk.read_bytes()).hexdigest() != SDK_SHA:
         raise SystemExit(f"缺少已核验的 Microsoft.Web.WebView2 {SDK}，请参阅 desktop/README.md")
     output = args.output_dir or ROOT / "dist"

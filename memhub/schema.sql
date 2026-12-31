@@ -213,3 +213,23 @@ CREATE TABLE IF NOT EXISTS md_conflict(
     resolution TEXT
 ) STRICT;
 CREATE UNIQUE INDEX IF NOT EXISTS md_open ON md_conflict(mid) WHERE resolved_at IS NULL;
+
+-- v6 changes
+-- 分叉的 vuid 或槽位冲突的 mid 可能仅见于 sync_conflict，不能外键到当前主链。
+CREATE TABLE memory_change(
+    change_id TEXT PRIMARY KEY NOT NULL,
+    mid TEXT NOT NULL,
+    vuid TEXT NOT NULL,
+    prev_meta_revision TEXT,
+    next_meta_revision TEXT NOT NULL,
+    before_json TEXT NOT NULL CHECK(json_valid(before_json) AND json_type(before_json)='object'),
+    after_json TEXT NOT NULL CHECK(json_valid(after_json) AND json_type(after_json)='object'),
+    operation TEXT NOT NULL,
+    source_ref_json TEXT NOT NULL CHECK(json_valid(source_ref_json) AND json_type(source_ref_json)='object'),
+    recorded_at TEXT NOT NULL,
+    occurred_at TEXT,
+    effective_at TEXT NOT NULL,
+    origin_device TEXT NOT NULL,
+    backfilled INTEGER NOT NULL DEFAULT 0 CHECK(backfilled IN (0,1))
+) STRICT;
+CREATE INDEX memory_change_mid_time ON memory_change(mid, recorded_at);

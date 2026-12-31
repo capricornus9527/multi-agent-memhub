@@ -66,7 +66,12 @@ class ProposalTests(HubCase):
     def test_default_legacy_registry_and_auto_create_revise_withdraw_undo(self):
         path = self.root / "data/steward/external_agents.json"
         legacy = read_state(path)
-        self.assertEqual(legacy["agents"][DOT].pop("approval_mode"), "auto_low_risk")
+        # 构造真正的旧注册表。新版缺失审批字段应按配置损坏拒绝。
+        agent = legacy["agents"][DOT]
+        self.assertEqual(agent.pop("approval_mode"), "auto_low_risk")
+        agent["enabled"] = agent.pop("policy_enabled")
+        for field in ("policy_version", "auth_generation", "ideas", "project_policies", "idea_grants"):
+            del agent[field]
         save_state(path, legacy)
         self.assertEqual(external.get_agent(self.hub, DOT)["approval_mode"], "auto_low_risk")
         with self.assertRaisesRegex(HubError, "approval_mode"):

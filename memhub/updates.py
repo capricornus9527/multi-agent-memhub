@@ -276,7 +276,8 @@ def _manifest(folder, version, *, target=False):
     channel = manifest.get("channel")
     if (target and channel != "stable") or (not target and channel not in (None, CHANNEL)):
         raise ValueError
-    check_schema(manifest)
+    # 新候选必须完整声明目标库版本。旧的本机源码清单可能没有兼容字段。
+    check_schema(manifest, package=target)
     files = manifest["files"]
     if manifest["version"] != version or not isinstance(files, dict) or "hub.py" not in files:
         raise ValueError

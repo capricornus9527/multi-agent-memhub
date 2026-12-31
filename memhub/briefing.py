@@ -1,6 +1,6 @@
 """分层唤醒。会话账本只保存散列和实际下发的版本标识。"""
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 
@@ -9,10 +9,11 @@ from .budget import account
 from .config import data_path
 from .coordination import read_state, save_state
 from .db import file_lock
+from .eligibility import Eligibility, checked_sources
 from .models import compact, invalid, line, meta_revision, now
 from .scope import is_reserved_scope, resolve_scope
 from .search import (INDEPENDENT_SQL, LOCAL_RECALL_SQL, REVIEW_NOTICE, _filters,
-                     _retrieve, tombstone_sql, validated_query)
+                     _retrieve, validated_query)
 
 BUDGETS = {"compact": 1200, "standard": 2200, "rich": 3800}
 
@@ -60,13 +61,30 @@ def revalidate(receipt, current):
     previous = receipt.get("revisions", {})
     changed = {v for v, rev in current.items() if v in previous and previous[v] != rev}
     if changed:
-        for key in ("seen", "summary_only"):
+        for key in ("seen", "handoffs", "summary_only", "brief_only"):
             receipt[key] = [v for v in receipt.get(key, ()) if v not in changed]
         receipt["partial_full"] = {v: n for v, n in receipt.get("partial_full", {}).items() if v not in changed}
 
 
 def delivered(receipt, result, *, detail="full", abbreviated=(), current=None):
-    versions = [item["vuid"] for item in result["items"]]
+    versions = [item["vuid"] for item in result["items"] if "cid" not in item]
+    groups = {key: dict.fromkeys(v for v in receipt.get(key, ()) if isinstance(v, str))
+              for key in ("seen", "handoffs", "events", "dormant")}
+    for item in result["items"]:
+        key = "events" if "cid" in item else "handoffs" if item.get("kind") == "handoff" else "seen"
+        groups[key].pop(item["vuid"], None)
+        groups[key][item["vuid"]] = None
+    if hint := result.get("dormant"):
+        groups["dormant"][_hint_key(hint)] = None
+    for key, values in groups.items():
+        receipt[key] = list(values)[-2048:]
+    keep = set(receipt["seen"] + receipt["handoffs"])
+    brief_only = set(receipt.get("brief_only", ()))
+    if "brief_digest" in result:
+        brief_only.update(versions)
+    elif detail == "full":
+        brief_only.difference_update(versions)
+    receipt["brief_only"] = sorted(brief_only & keep)
     # 兼容旧账本。摘要、简报省略的内容及按预算截短的全文保留展开机会。
     summaries = set(receipt.get("summary_only", ()))
     if detail == "summary":
@@ -74,21 +92,12 @@ def delivered(receipt, result, *, detail="full", abbreviated=(), current=None):
     else:
         summaries.difference_update(versions)
         summaries.update(abbreviated)
-    if hint := result.get("dormant"):
-        versions.append(hint["id"])
-    # 按最后一次下发更新顺序，升级不会占用第二个名额，同时兼容旧账本的重复项。
-    seen = dict.fromkeys(receipt.get("seen", ()))
-    for version in versions:
-        seen.pop(version, None)
-        seen[version] = None
-    receipt["seen"] = list(seen)[-2048:]
-    keep = set(receipt["seen"])
     if current or "revisions" in receipt:
         stamps = receipt.get("revisions", {}) | (current or {})
         receipt["revisions"] = {v: rev for v, rev in stamps.items() if v in keep}
     if "partial_full" in receipt:
         receipt["partial_full"] = {v: n for v, n in receipt["partial_full"].items() if v in keep}
-    receipt["summary_only"] = sorted(summaries.intersection(receipt["seen"]))
+    receipt["summary_only"] = sorted(summaries.intersection(keep))
     if result.get("brief_digest") and versions:
         receipt["brief_digest"] = result["brief_digest"]
 
@@ -127,7 +136,7 @@ def render_l0_pointer(hub):
     with hub.db.read_strict() as db:
         projects = _project_names(db, state) - set(state["archived_scopes"])
         names = "、".join(sorted(p for p in projects if not is_reserved_scope(p)))
-        allowed = tombstone_sql(db, hub.archive.tombstone_filter())
+        allowed = Eligibility(hub, db, "global").sql
         rules = db.execute(f"""SELECT v.title FROM memory m JOIN current_version v USING(mid)
             WHERE m.scope='global' AND m.archived_at IS NULL AND m.constraint_level='redline'
             AND (v.expires_at IS NULL OR v.expires_at>?) AND {INDEPENDENT_SQL} AND {allowed}
@@ -138,17 +147,21 @@ def render_l0_pointer(hub):
             '独立审视须传 mode="independent"。')
 
 
+def _hint_key(hint):
+    return _digest([hint.get("cid"), hint["text"], hint.get("condition")])
+
+
 def suggestion(hub, scope, query, mode, receipt, *, shared_routes=()):
     if mode != "independent" and query and Archive(hub).path.exists():
         from .dreaming import Dreaming
         hint = Dreaming(hub, shared_routes=shared_routes).suggest(scope, query)
-        if hint and hint["id"] not in receipt.get("seen", ()):
+        if hint and _hint_key(hint) not in receipt.get("dormant", ()):
             return hint
 
 
-def _candidates(db, scope, mode, query, clock, tombstones):
+def _candidates(db, scope, mode, query, clock, allowed):
     policy = INDEPENDENT_SQL if mode == "independent" else LOCAL_RECALL_SQL
-    where, args = _filters(db, scope, True, None, (), clock, policy, tombstone_sql(db, tombstones))
+    where, args = _filters(db, scope, True, None, (), clock, policy, allowed)
     # 先为最高优先级红线和最新交接各保留一个不受查询影响的名额。
     stable = "(m.state='considering'),v.importance DESC,v.created_at DESC,v.vid DESC"
     reserved = [("红线", "m.constraint_level='redline'", stable)]
@@ -230,7 +243,7 @@ def _select(groups, budget):
                 break
             if bucket:
                 groups["近期"].append((topic, bucket.popleft()))
-    order = ("红线", "交接", "背景", "近况", "近期")
+    order = ("红线", "更正", "交接", "背景", "近况", "近期")
     while any(groups.values()):
         for section in order:
             if groups[section]:
@@ -265,33 +278,36 @@ def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="st
     if tier not in BUDGETS:
         invalid("简报档位或查询无效")
     budget = BUDGETS[tier]
-    state = hub.local_state.project_snapshot()
-    tombstones = hub.archive.tombstone_filter()
-    with hub.db.read_strict() as db:
+    with ExitStack() as stack, hub.db.read_strict() as db, checked_sources(hub, db):
+        state = hub.local_state.project_snapshot()
         resolution = resolve_scope(db, state, explicit_scope=scope, workspace_path=workspace_path,
                                    paths=hub.runtime)
         scope = resolution["scope"] or "global"
         if scope in state["archived_scopes"]:
             scope = "global"
-        groups = _candidates(db, scope, mode, query, now(), tombstones)
+        gate = Eligibility(hub, db, scope)
+        groups = _candidates(db, scope, mode, query, now(), gate.sql)
         current = revisions(db, [item["vuid"] for pool in groups.values() for _, item in pool]) if session_id else {}
-    with delivery(hub, actor_instance or _agent, session_id, scope, mode) as receipt:
+        receipt = stack.enter_context(delivery(hub, actor_instance or _agent, session_id, scope, mode))
         # 指纹定长，去重后仍按实际下发的外层 JSON 结算字符数。
         result = dict(scope=scope, mode=mode, tier=tier, items=[], brief_digest="0"*64,
                       budget=dict(unit="characters", limit=budget, used=0))
+        if mode != "independent":
+            result.update(gate.notice)
         if mode != "independent" and Archive(hub).path.exists():
             from .dreaming import Dreaming
             for fact in Dreaming(hub).current(scope):
                 if fact["kind"] not in ("fact", "decision"):
                     continue
-                groups["近期"].append((fact["slot"] or fact["kind"], dict(
-                    section="近期", cid=fact["cid"], vuid=fact["vuid"], kind=fact["kind"],
+                section = "更正" if (fact["cid"], fact["text"]) in gate.priority else "近期"
+                groups[section].append((fact["slot"] or fact["kind"], dict(
+                    section=section, cid=fact["cid"], vuid=fact["vuid"], kind=fact["kind"],
                     body=fact["text"], event_time=fact["event_time"])))
             hint = suggestion(hub, scope, query, mode, {}, shared_routes=shared_routes)
             if hint and len(compact(hint)) <= budget // 3:
                 result["dormant"] = hint
         revalidate(receipt, current)
-        seen = set(receipt.get("seen", ()))
+        seen = set(receipt.get("seen", ())).union(receipt.get("handoffs", ()))
         abbreviated = set()
         for item in _select(groups, budget):
             incomplete = item.pop("abbreviated", False)
@@ -308,8 +324,8 @@ def build_brief(hub, scope=None, *, workspace_path=None, mode="normal", tier="st
                 abbreviated.add(item["vuid"])
         result["brief_digest"] = _digest([result["items"], result.get("dormant")])
         # 先确定稳定的预算窗口，再计算差集，避免重复唤醒逐页灌入旧内容。
-        result["items"] = [r for r in result["items"] if r["vuid"] not in seen]
-        if "dormant" in result and result["dormant"]["id"] in seen:
+        result["items"] = [r for r in result["items"] if r["vuid"] not in (receipt.get("events", ()) if "cid" in r else seen)]
+        if "dormant" in result and _hint_key(result["dormant"]) in receipt.get("dormant", ()):
             del result["dormant"]
         account(result)
         delivered(receipt, result, abbreviated=abbreviated - seen,

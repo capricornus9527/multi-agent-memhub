@@ -13,7 +13,8 @@ from .models import HubError, compact, now
 def _sources(hub):
     # 主库 actor 是代写入口，来源类别按关联的会话逐一核验。
     with hub.db.read() as db:
-        rows = db.execute("""
+        allowed = hub._active_sql(db)
+        rows = db.execute(f"""
             SELECT m.mid,m.slot,m.visibility,v.vuid,v.title,v.body,v.evidence_json
             FROM memory m JOIN current_version v USING(mid)
             WHERE m.scope='global' AND m.archived_at IS NULL AND m.state='active'
@@ -21,7 +22,7 @@ def _sources(hub):
               AND coalesce(m.slot,'') NOT GLOB 'prompt.*'
               AND coalesce(m.slot,'') NOT GLOB 'portfolio.*'
               AND lower(v.actor) NOT IN ('machine','subagent','relay','unknown','steward')
-              AND (v.expires_at IS NULL OR v.expires_at>?)
+              AND {allowed}
             ORDER BY m.slot IS 'user_card' DESC, m.slot GLOB 'profile.*' DESC,
                      v.importance DESC,v.created_at DESC,m.mid""", (now(),)).fetchall()
     evidence = {row["vuid"]: {item["ref"] for item in json.loads(row["evidence_json"])

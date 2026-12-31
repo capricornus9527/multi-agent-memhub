@@ -6,6 +6,8 @@ import json
 import subprocess
 from unittest.mock import patch
 
+from memhub.coordination import schema_declaration
+from memhub.db import SCHEMA_VERSION
 from tests.common import environment
 from tests.test_web_and_platforms import WebCase
 
@@ -155,6 +157,21 @@ class UpdateTests(WebCase):
                 return response
             self.assertEqual(run(self.paths, "check", at=self.at, opener=opener)["current_notes"], body)
             self.assertEqual(run(self.paths, at=self.at)["current_notes"], body)
+
+    def test_144_to_current_welcome_uses_only_current_notes(self):
+        from memhub.version import VERSION
+        from memhub.updates import run
+        from tests.common import ROOT
+        notes = self.install / "docs/V1-NOTES.md"
+        notes.parent.mkdir()
+        notes.write_bytes((ROOT / "docs/V1-NOTES.md").read_bytes())
+        with patch("memhub.updates.CURRENT", "v1.4.4"):
+            old = run(self.paths, "check", opener=self.http, at=self.at)
+            self.assertIn("官方可选组件", old["current_notes"])
+        current = run(self.paths, at=self.at)
+        self.assertEqual(current["welcome"], VERSION)
+        self.assertIn(f"## {VERSION.upper()} 更新亮点", current["welcome_notes"])
+        self.assertNotIn("官方可选组件", current["welcome_notes"])
 
     def test_skip_suppresses_one_version_without_blocking_manual_upgrade(self):
         from memhub.updates import run
@@ -515,7 +532,8 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
         for folder, tag, channel in ((new, "v1.10.0", "stable"), (self.install, VERSION, CHANNEL)):
             content = tag.encode()
             (folder / "hub.py").write_bytes(content)
-            manifest = dict(version=tag, channel=channel, files={"hub.py": sha256(content).hexdigest()})
+            manifest = dict(version=tag, channel=channel, files={"hub.py": sha256(content).hexdigest()},
+                            **schema_declaration())
             (folder / "MANIFEST.json").write_text(json.dumps(manifest))
         self.manifest_digest = sha256((new / "MANIFEST.json").read_bytes()).hexdigest()
         run(self.paths, "check", opener=self.http)
@@ -535,11 +553,11 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
             self.assertEqual(report()["status"], "blocked")
         with self.subTest("exclusive migration"):
             path = new / "MANIFEST.json"
-            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), schema_version=6)))
+            path.write_text(json.dumps(dict(json.loads(path.read_bytes()), schema_version=SCHEMA_VERSION + 1)))
             blocked = report()
             self.assertEqual(blocked["status"], "blocked")
             self.assertIn("schema_mismatch", blocked["blockers"])
-            self.assertRegex(blocked["message"], "主库 v6.*独占.*Setup")
+            self.assertRegex(blocked["message"], f"主库 v{SCHEMA_VERSION + 1}.*独占.*Setup")
         with self.subTest("shape"):
             (new / "MANIFEST.json").write_text("[]")
             self.assertEqual(report()["status"], "blocked")
@@ -555,7 +573,8 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
             data = version.encode()
             for name in files:
                 (folder / name).write_bytes(data)
-            manifest = dict(version=version, channel="stable" if folder == new else CHANNEL, files={name: sha256(data).hexdigest() for name in files})
+            manifest = dict(version=version, channel="stable" if folder == new else CHANNEL,
+                            files={name: sha256(data).hexdigest() for name in files}, **schema_declaration())
             (folder / "MANIFEST.json").write_text(json.dumps(manifest), encoding="utf-8")
 
         def report():
@@ -639,12 +658,13 @@ class DownloadTests(WebCase):
         self.addCleanup(worker.join)
         self.addCleanup(server.shutdown)
 
-    def prepare(self, *, extra=None, schema=5, exclusive=False, bad_member=False, inner=None, outer=None):
+    def prepare(self, *, extra=None, schema=SCHEMA_VERSION, exclusive=True, bad_member=False, inner=None, outer=None):
         import zipfile
         prefix = "versions/" + self.tag + "/"
         files = {prefix + name: name.encode() for name in ("hub.py", "runtime/python.exe", "MemoBridgeWindow.exe")}
         def encode(data, metadata):
-            return json.dumps(dict(version=self.tag, channel="stable", data_schema_min=schema,
+            return json.dumps(dict(version=self.tag, channel="stable", schema_version=schema,
+                                   archive_schema_version=1, data_schema_min=schema,
                                    data_schema_max=schema, requires_exclusive_upgrade=exclusive,
                                    files={k: sha256(v).hexdigest() for k, v in data.items()}) | (metadata or {})).encode()
         files[prefix + "MANIFEST.json"] = encode({k[len(prefix):]: v for k, v in files.items()}, inner)
@@ -742,8 +762,8 @@ class DownloadTests(WebCase):
         from memhub.models import HubError
         from memhub.updates import stage_local_update
         source = self.paths.sandbox / "MemoBridge-portable.zip"
-        for kwargs in (dict(inner=dict(schema_version=6)), dict(outer=dict(exclusive_migration=True)),
-                       dict(inner=dict(archive_schema_version=2)), dict(schema=6, exclusive=True)):
+        for kwargs in (dict(inner=dict(schema_version=SCHEMA_VERSION + 1)), dict(outer=dict(exclusive_migration=True)),
+                       dict(inner=dict(archive_schema_version=2)), dict(schema=SCHEMA_VERSION + 1, exclusive=True)):
             with self.subTest(kwargs=kwargs):
                 self.prepare(**kwargs)
                 source.write_bytes(self.payload)
@@ -903,7 +923,7 @@ class DownloadTests(WebCase):
             self.prepare(extra=extra)
             with self.subTest(member=next(iter(extra))), self.assertRaises(HubError):
                 self.stage()
-        for kwargs in ({"schema": 6}, {"exclusive": True}):
+        for kwargs in ({"schema": 5, "exclusive": False}, {"schema": SCHEMA_VERSION + 1}, {"exclusive": False}):
             self.prepare(**kwargs)
             with self.assertRaises(HubError) as error:
                 self.stage()

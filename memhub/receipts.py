@@ -22,7 +22,8 @@ def import_fields(item):
 def request_digest(operation, payload, workspace_path=None, *, expected_meta=None):
     if operation == "import":
         payload = {"item": import_fields(payload["item"])}
-    extra = {k: payload[k] for k in ("constraint_level", "state", "review_after", "evidence")
+    extra = {k: payload[k] for k in ("constraint_level", "state", "review_after", "evidence",
+                                     "occurred_at", "effective_at", "backfilled")
              if payload.get(k) is not None}
     if operation in _FIELDS:
         payload = {k: payload.get(k, default) for k, default in _FIELDS[operation].items()}
@@ -30,7 +31,8 @@ def request_digest(operation, payload, workspace_path=None, *, expected_meta=Non
         if operation == "record":
             payload["pinned"] = int(payload["pinned"])
     omitted = dict(expected_vuid=None, visibility="shareable", pinned=0, must_do=None, optional_suggestions=None)
-    omitted.update(constraint_level=None, state=None, review_after=None, evidence=None)
+    omitted.update(constraint_level=None, state=None, review_after=None, evidence=None,
+                   occurred_at=None, effective_at=None, backfilled=False)
     if operation == "supersede" or (operation == "handoff" and (
             payload["expected_vid"] is not None or payload["expected_vuid"] is not None)):
         omitted.update(visibility=None, pinned=None)
@@ -41,7 +43,7 @@ def request_digest(operation, payload, workspace_path=None, *, expected_meta=Non
         params["expected_meta"] = expected_meta
     try:
         raw = json.dumps([operation, params], ensure_ascii=False, allow_nan=False, separators=(",", ":"),
-                         sort_keys=operation in ("import", "import_batch"))
+                         sort_keys=operation in ("import", "import_batch", "idea"))
         return sha256(raw.encode()).hexdigest()
     except (TypeError, ValueError, RecursionError):
         invalid("参数必须可编码为 JSON")

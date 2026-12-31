@@ -64,7 +64,7 @@ def inspect(details=False, folder=None):
     payload = portable.read_bytes()
     if setup.count(payload) != 1 or resource_hash(installer) != digest(payload):
         raise ValueError("安装器与便携版不一致")
-    sdk = ROOT / ".build/webview2/sdk.nupkg"
+    sdk = builder.SDK_PATH
     if digest(sdk.read_bytes()) != builder.SDK_SHA:
         raise ValueError("WebView2 SDK 摘要不符")
     expected = {}

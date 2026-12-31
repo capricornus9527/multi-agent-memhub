@@ -24,10 +24,10 @@ from urllib.parse import parse_qsl
 
 from . import external_agent, launcher, platforms, portable, prompts, tunnel_manager
 from .catalog import Catalog
-from .cloud import Cloud, RESOLUTIONS, _ancestors, snapshot_compatible
+from .cloud import Cloud, RESOLUTIONS, _ancestors, backup_schedule as _backup_schedule, snapshot_compatible
 from .config import checked_path, data_path, ensure_pet_importable, pet_component_status, test_host
 from .coordination import read_state, save_state
-from .context_pack import attachment_revision, prepare_outbound, redact_outbound_text, web_brief
+from .context_pack import prepare_outbound, redact_outbound_text, web_brief
 from .db import SCHEMA_VERSION, file_lock
 from .inbox import apply_inbox_moves, confirmed_digest, inbox_history, scan_desktop_inbox, undo_inbox_batch
 from .local_state import project_binding, project_stamp
@@ -96,6 +96,8 @@ _LOCAL_PARAMS = {
 }
 _UI_THEMES = ("auto", "light", "dark")
 _V12_PARAMS = {
+    "idea_search": {"query", "scope", "tags", "state", "source", "since", "until", "offset", "limit"},
+    "idea_detail": {"vuid", "offset", "limit", "original"},
     "conversation_archive": {"action", "q", "scope", "platform", "date_from", "date_to",
                              "include_deleted", "limit", "offset", "cid", "chapter_seq", "around_turn",
                              "text_offset", "max_bytes", "revision"},
@@ -268,12 +270,15 @@ def _diff(old, new, source, target):
 
 
 def _project_rows(hub, conn, local):
+    from .eligibility import Eligibility
+    from .search import active_sql
+    gate = Eligibility(hub, conn)
     counts = {r["scope"]: r for r in conn.execute(f"""
         SELECT scope, count(*) AS count, sum(active) AS active_count,
                sum(active AND kind='handoff') AS active_handoff_count
         FROM (
-            SELECT m.scope, m.kind, ({hub._active_sql(conn)}) AS active
-            FROM memory m JOIN current_version v USING(mid)
+            SELECT m.scope, m.kind, ({active_sql(gate.sql)}) AS active
+            FROM memory m JOIN current_version v USING(mid) WHERE {gate.visible}
         ) GROUP BY scope
     """, (now(),))}
     metadata = {r["scope"]: r for r in conn.execute("SELECT * FROM scope_meta")}
@@ -301,9 +306,12 @@ def _overview(server):
     hub = server.hub
     local = hub.local_state.project_snapshot()
     with hub.db.read_strict() as conn:
-        actors = [r[0] for r in conn.execute("SELECT DISTINCT actor FROM current_version ORDER BY actor")]
+        from .eligibility import Eligibility
+        visible = Eligibility(hub, conn).visible
+        source = f"FROM memory m JOIN current_version v USING(mid) WHERE {visible}"
+        actors = [r[0] for r in conn.execute(f"SELECT DISTINCT actor {source} ORDER BY actor")]
         scopes = _project_rows(hub, conn, local)
-        kinds = dict(conn.execute("SELECT kind, count(*) FROM memory GROUP BY kind"))
+        kinds = dict(conn.execute(f"SELECT kind, count(*) {source} GROUP BY kind"))
         versions, conflicts, pending, sync_conflicts = conn.execute("""
             SELECT (SELECT count(*) FROM version),
                    (SELECT count(*) FROM md_conflict WHERE resolved_at IS NULL),
@@ -317,6 +325,58 @@ def _overview(server):
                 open_sync_conflicts=sync_conflicts, active_handoff_count=active_handoffs,
                 pet_installed=pet["installed"], pet_component=pet, app_mode=server.auto_exit,
                 writable=bool(hub._writable), csrf_token=server.csrf_token)
+
+
+def _read_ideas(hub, mid, args):
+    for name in ("offset", "limit"):
+        if name in args:
+            args[name] = _query_int(args, name)
+    if mid is not None:
+        original = args.pop("original", "0")
+        if original not in ("0", "1"):
+            invalid("original 须为 0 或 1")
+        item = hub.idea_detail(mid, original=original == "1", **args)
+        if item["visibility"] == "shareable" and item["vuid"] == item["current_vuid"]:
+            agent = external_agent.get_agent(hub, external_agent.WEB)
+            preview = external_agent.preview(hub, external_agent.WEB)
+            scope = "domain:ideas" if item["scope"].startswith("domain:") else item["scope"]
+            grant = agent["idea_grants"].get(mid, {})
+            allowed = preview["ideas"].get(scope, {}).get("read")
+            if (allowed and grant.get("vuid") == item["vuid"] and grant.get("scope") == item["scope"]
+                    and grant.get("meta") == item["meta_revision"]):
+                item["visible_to"] = "个人网页可回读此待验证版本"
+            else:
+                item["visible_to"] = "当前仅本机可读"
+                if allowed:
+                    item["grant_generation"] = agent["auth_generation"]
+        return item
+    if "tags" in args:
+        args["tags"] = args["tags"].split(",")
+    return hub.idea_search(**args)
+
+
+def _write_idea(hub, route, body):
+    if not hub._writable:
+        raise HubError("FORBIDDEN", "当前服务为只读")
+    version = {"mid", "expected_vuid", "expected_meta"}
+    line(body.get("request_id"), "request_id")
+    if route == "idea_save":
+        editing = bool(body.keys() & version)
+        required = {"body", "request_id"} | (version if editing else set())
+        optional = {"title", "tags"} if editing else {"title", "tags", "scope"}
+        if body.keys() - optional != required:
+            invalid("记灵感须提供正文，修订还需原件编号和当前正文、元数据修订")
+        if body.get("scope") == "":
+            body.pop("scope")
+        if editing:
+            line(body["mid"], "mid")
+        return hub.idea_save(**body, _tool="web_ui")
+    required = version | {"action", "request_id"}
+    if body.get("action") == "adopt":
+        required.add("kind")
+    if body.keys() != required:
+        invalid("请指定灵感操作和当前修订，采纳时还需指定正式记录类型")
+    return hub.idea_manage(**body, _tool="web_ui")
 
 
 def _memories(hub, args):
@@ -349,6 +409,7 @@ def _memory_page(hub, offset, *, scope, query, kinds, actor, status, limit,
     from .models import KINDS, expiration, meta_revision
     from .scope import resolve_scope
     from .search import _queries, _ranked
+    from .eligibility import Eligibility, checked_sources
 
     if not 1 <= limit <= 100 or len(query) > 512 or "\0" in query:
         invalid("limit 须为 1..100，query 最长 512 字且不能含有 NUL")
@@ -358,14 +419,16 @@ def _memory_page(hub, offset, *, scope, query, kinds, actor, status, limit,
         invalid("未知的浏览状态")
     clock = now()
     query = normalize("NFKC", query).strip()
-    projects = hub.local_state.project_snapshot()
-    with hub.db.read_strict() as db:
+    with hub.db.read_strict() as db, checked_sources(hub, db):
+        projects = hub.local_state.project_snapshot()
         scope = resolve_scope(db, projects, explicit_scope=scope, workspace_path=None,
                               paths=hub.runtime)["scope"]
         if include_archived_scopes is None:
             include_archived_scopes = bool(query) or scope is not None
         archived = projects["archived_scopes"]
-        where = ["m.scope NOT IN (SELECT value FROM json_each(?))"]
+        gate = Eligibility(hub, db, scope or ...)
+        where = [gate.browse_sql(status),
+                 "m.scope NOT IN (SELECT value FROM json_each(?))"]
         params = [json.dumps([] if include_archived_scopes else list(archived))]
         if status == "archived":
             where.append("m.archived_at IS NOT NULL")
@@ -568,7 +631,7 @@ def _read_local(server, route, args):
     if route == "catalog_search":
         result = Catalog(root).search(args.pop("q", ""), **args)
         for item in result["items"]:
-            item["revision"] = attachment_revision(item)
+            item["revision"] = item["version"]
         return result
     if route == "inbox_history":
         return inbox_history(root, **args)
@@ -594,15 +657,18 @@ def _timeline(hub, mid):
 
 def _conflicts(hub):
     # 在同一快照里取冻结记录和当前版本。磁盘上的编辑可能已再次变化。
+    from .ideas import is_slot, ordinary_sql
     with hub.db.read_strict() as conn:
-        pending = [dict(row) for row in conn.execute("""
+        pending = [dict(row) for row in conn.execute(f"""
             SELECT o.*, m.scope, m.kind, v.title FROM md_outbox o
-            JOIN memory m USING(mid) JOIN version v ON v.vid=o.vid ORDER BY o.vid
+            JOIN memory m USING(mid) JOIN version v ON v.vid=o.vid WHERE {ordinary_sql('m')} ORDER BY o.vid
         """)]
         items = []
         for record in conn.execute("SELECT * FROM md_conflict WHERE resolved_at IS NULL ORDER BY id"):
             conflict = dict(record)
             memory = dict(conn.execute("SELECT * FROM memory WHERE mid=?", (record["mid"],)).fetchone())
+            if is_slot(memory["slot"]):
+                continue
             _paths(hub, memory)
             current = dict(conn.execute("SELECT * FROM current_version WHERE mid=?",
                                         (record["mid"],)).fetchone())
@@ -638,6 +704,8 @@ def _cloud_status(state):
 
 
 def _cloud_conflicts(cloud):
+    from .ideas import is_slot
+
     def tip(raw):
         payload = json.loads(raw)
         memory, versions = payload["memory"], payload["versions"]
@@ -653,6 +721,12 @@ def _cloud_conflicts(cloud):
     for item in items:
         item["local"] = tip(item.pop("local_json"))
         item["remote"] = tip(item.pop("remote_json"))
+        if any(is_slot(item[side]["slot"]) for side in ("local", "remote")):
+            # 保留裁决入口及并发凭据，不把灵感原文放进普通冲突对照页。
+            receipt = {k: item[k] for k in ("id", "current_vuid", "fingerprint") if k in item}
+            item.clear()
+            item.update(receipt, idea=True)
+            continue
         item["diff"] = _diff(item["current"], item["local"], "当前主链" if item["db_advanced"] else "远端", "本地")
     return {"items": items}
 
@@ -689,8 +763,11 @@ def _cloud_request(hub, route, key=None, body=None):
                 invalid("推送不接受额外参数")
             return cloud.push()
         if route == "cloud_pull":
-            if body.keys() - {"snapshot_id", "device_id"} or not all(is_uuid4(v) for v in body.values()):
-                invalid("只接受有效的 snapshot_id 或 device_id")
+            if (body.keys() - {"snapshot_id", "device_id", "confirm_checkpoint"}
+                    or any(not is_uuid4(body[k]) for k in ("snapshot_id", "device_id") if k in body)
+                    or "confirm_checkpoint" in body and (not isinstance(body["confirm_checkpoint"], str)
+                        or not re.fullmatch("[0-9a-f]{64}", body["confirm_checkpoint"]))):
+                invalid("请核对快照、设备和检查点确认凭据")
             return cloud.pull(**body)
         if route == "cloud_resolve":
             resolution = body.get("resolution")
@@ -723,10 +800,12 @@ def _cloud_request(hub, route, key=None, body=None):
 
 
 def _markdown_path(hub, mid):
+    from .ideas import ordinary_sql
     if not re.fullmatch("[0-9a-f]{32}", mid):
         invalid("无效 mid")
     with hub.db.read_strict() as conn:
-        row = conn.execute("SELECT mid, scope, kind FROM memory WHERE mid=?", (mid,)).fetchone()
+        row = conn.execute(f"SELECT mid, scope, kind FROM memory m WHERE mid=? AND {ordinary_sql('m')}",
+                           (mid,)).fetchone()
     if row is None:
         raise HubError("NOT_FOUND", "记忆不存在")
     root = hub.root / "views"
@@ -1126,7 +1205,7 @@ def _query_int(args, name, default=None):
 
 
 def _archive_view(hub, args):
-    from .archive import _COLUMNS, _limit, _public, _time
+    from .archive import _activity_range, _chat_rows, _limit
     archive = hub.archive
     action = args.pop("action", "list")
     deleted = args.pop("include_deleted", "false")
@@ -1145,47 +1224,30 @@ def _archive_view(hub, args):
                                             include_deleted=include, **page)
     limit = _limit(_query_int(args, "limit", 30))
     offset = _query_int(args, "offset", 0)
-    if action == "recent" and args.keys() <= {"scope", "platform"} and not include and not offset:
+    if action == "recent" and args.keys() <= {"scope", "platform", "date_from", "date_to"} and not include and not offset:
         return archive.recent_chats(**args, include_unscoped=not args.get("scope"), limit=limit)
     if action not in ("list", "search") or args.keys() - {"q", "scope", "platform", "date_from", "date_to"}:
         invalid("未知档案查询或筛选条件")
     query = args.pop("q", "").strip()
     scope = args.get("scope")
-    where, values = archive._filter(None if scope == "global" else scope, args.get("platform"), include)
-    if scope == "global":
-        where += " AND (c.scope IS NULL OR c.scope='global')"
-    lower = _time(args["date_from"]) if "date_from" in args else None
-    upper = _time(args["date_to"], end=True) if "date_to" in args else None
-    if lower and upper and lower > upper:
-        invalid("开始时间晚于结束时间")
+    where, values = archive._filter(scope, args.get("platform"), include, include_unscoped=not scope or scope == "global")
+    bounds = _activity_range(args.get("date_from"), args.get("date_to"))
     if query or action == "search":
-        items = _archive_search_page(archive, query, where, values, lower, upper, limit, offset)
+        items = _archive_search_page(archive, query, where, values, bounds, limit, offset)
         return dict(items=items[:limit], has_more=len(items) > limit, grants=sorted(archive.grants()))
-    if lower:
-        where += " AND c.updated_at>=?"
-        values.append(lower)
-    if upper:
-        where += " AND c.updated_at<=?"
-        values.append(upper)
     items = []
     if archive.path.exists():
         with archive._read() as db:
-            items = [_public(row) for row in db.execute(f"""SELECT {_COLUMNS} FROM conversations c
-                WHERE {where} ORDER BY c.updated_at DESC,c.cid LIMIT ? OFFSET ?""", [*values, limit + 1, offset])]
+            items = list(_chat_rows(db, where, values, bounds, limit=limit + 1, offset=offset))
     return dict(items=items[:limit], has_more=len(items) > limit, grants=sorted(archive.grants()))
 
 
-def _archive_search_page(archive, query, where, values, lower, upper, limit, offset):
+def _archive_search_page(archive, query, where, values, bounds, limit, offset):
     from . import archive_index
-    from .archive import _COLUMNS, _public
+    from .archive import _COLUMNS, _chapter_activity, _public
 
     query, terms, tri = archive_index.archive_queries(line(query, "query", 512))
-    if lower:
-        where += " AND h.ended_at>=?"
-        values.append(lower)
-    if upper:
-        where += " AND h.started_at<=?"
-        values.append(upper)
+    where, values = _chapter_activity(where, values, bounds)
     if not archive.path.exists():
         return []
     scores, hits = defaultdict(float), {}
@@ -1222,7 +1284,7 @@ def _archive_search_page(archive, query, where, values, lower, upper, limit, off
             row = db.execute(f"""SELECT {_COLUMNS},h.chid,h.seq AS chapter_seq,h.heading,
                 h.start_seq,h.end_seq,h.started_at,h.ended_at,h.generated_by,h.keywords_json,h.summary
                 FROM chapters h JOIN conversations c ON c.cid=h.cid WHERE h.chid=?""", (chid,)).fetchone()
-            basis = archive_index.match_basis(db, row, query)
+            basis = archive_index.match_basis(db, row, query, bounds)
             if not basis:
                 continue
             if offset:
@@ -1272,11 +1334,6 @@ def _about_view(hub, args):
     if key == "cid":
         return hub.archive.conversation_chapter(value)
     return _timeline(hub, value)
-
-
-def _backup_schedule(hub):
-    # Cloud.config 同时开启未加密快照。加密备份单独记住用户选择，绝不隐式开启明文推送。
-    return data_path(hub.db.directory, "encrypted_schedule.json")
 
 
 def _scheduled_backup(hub):
@@ -1340,18 +1397,36 @@ def _external_available_scopes(hub):
                        and not PureWindowsPath(name).anchor and not redact_outbound_text(name)[1])]
 
 
+def _external_overview(hub):
+    # 不把本机逐项许可、内部绑定信息随管理台概览下发给浏览器。
+    fields = {"agent_id", "display_name", "provider_family", "transport", "enabled", "account_label",
+              "capabilities", "allowed_scopes", "approval_mode", "scope_state", "policy_version",
+              "auth_generation", "ideas", "project_policies"}
+    agents = {key: {k: v for k, v in agent.items() if k in fields}
+              for key, agent in external_agent.get_agents(hub).items()}
+    return dict(external_agents=agents,
+                external_previews={key: external_agent.preview(hub, key) for key in agents},
+                external_status=external_agent.coordinator_check(hub, advance_watermark=False, persist=False))
+
+
 def _external_platform_write(server, body):
     hub = server.hub
     params = _confirmed(hub, body)
     action = body.get("action")
     if action == "configure" and "agent_id" in params and params.keys() <= {
-            "agent_id", "enabled", "allowed_scopes", "account_label", "capabilities", "approval_mode"}:
+            "agent_id", "enabled", "allowed_scopes", "account_label", "capabilities", "approval_mode",
+            "ideas", "project_policies", "expected_generation"}:
         agent = external_agent.save_agent(hub, params.pop("agent_id"), params)
         if agent["agent_id"] == tunnel_manager.AGENT:
             server.tunnel.refresh()
-        status = external_agent.coordinator_check(hub, advance_watermark=False, persist=False)
-        agents = external_agent.get_agents(hub)
-        return dict(agent=agents[agent["agent_id"]], external_agents=agents, external_status=status)
+        overview = _external_overview(hub)
+        return dict(agent=overview["external_agents"][agent["agent_id"]],
+                    preview=overview["external_previews"][agent["agent_id"]], **overview)
+    if action == "preview" and params.keys() == {"agent_id"}:
+        return external_agent.preview(hub, **params)
+    if action == "grant_idea" and params.keys() == {"mid", "expected_vuid", "expected_meta", "expected_generation"}:
+        from .external_ideas import grant_readback
+        return grant_readback(hub, **params)
     if action == "prompt" and params.keys() == {"agent_id"}:
         return external_agent.build_access_prompt(hub, **params)
     if action == "check" and params.keys() <= {"agent_id"}:
@@ -1604,6 +1679,8 @@ def _skill_write(hub, route, key, body):
 
 
 def _write(server, route, key, body):
+    if route in ("idea_save", "idea_manage"):
+        return _write_idea(server.hub, route, body)
     if route == "skills" or route.startswith("skill_"):
         return _skill_write(server.hub, route, key, body)
     if route == "conversation_archive":
@@ -1704,6 +1781,8 @@ def _write(server, route, key, body):
         if (not isinstance(action, str) or action not in fields
                 or body.keys() != fields[action] | {"action", "confirm"} or body["confirm"] is not True):
             invalid("请确认整理操作与所选范围")
+        if action == "undo":
+            _confirmed(hub, body)
         result = steward.run(hub, executor=getattr(server, "steward_executor", None), **body)
         if action == "idle" and hub._writable:
             result["background"] = hub.steward_tick()
@@ -1781,8 +1860,8 @@ def _write(server, route, key, body):
     if route.startswith("project_"):
         return _projects(hub, route, body)
     if route == "catalog_sources":
-        if body.keys() - {"path", "api_url", "label"} != {"source_type"}:
-            invalid("须指定来源类型、路径或本机 API 地址，可选 label")
+        if body.keys() - {"path", "api_url", "label", "mode"} != {"source_type"}:
+            invalid("须指定来源类型、路径或本机 API 地址，可选 label 和目录授权 mode")
         return Catalog(hub.runtime).add_source(**body)
     if route in ("catalog_remove", "catalog_scan"):
         catalog = Catalog(hub.runtime, http_opener=server.catalog_http_opener)
@@ -1794,10 +1873,12 @@ def _write(server, route, key, body):
             invalid("扫描仅接受 source_id 与 rebuild")
         return catalog.scan(**body)
     if route == "catalog_open":
-        if body.keys() - {"id", "mode"} or "id" not in body:
-            invalid("须指定资料 id，可选 mode（file 或 folder）")
+        if (body.keys() - {"id", "mode", "expected_source_id", "expected_version"} or "id" not in body
+                or any(body[k] is None for k in ("expected_source_id", "expected_version") if k in body)):
+            invalid("须指定资料 id，可选 mode、expected_source_id 和 expected_version")
         mode = body.get("mode", "file")
-        target = Catalog(hub.runtime).resolve_open_target(body["id"], mode=mode)
+        target = Catalog(hub.runtime).resolve_open_target(body["id"], mode=mode,
+            expected_source_id=body.get("expected_source_id"), expected_version=body.get("expected_version"))
         server.md_opener(target)
         return dict(id=body["id"], mode=mode, opened=True, path=str(target))
     if route == "ui_prefs":
@@ -1856,7 +1937,7 @@ def _write(server, route, key, body):
     if route in ("promote", "move-scope"):
         required = {"expected_vuid", "target_scope"}
         optional = {"kind", "slot", "title", "body", "tags", "importance", "pinned", "archive_source",
-                    "request_id", "expected_visibility"}
+                    "request_id", "expected_visibility", "expected_meta"}
         if route == "move-scope":
             optional.update(("actor", "reason"))
         if body.keys() - optional != required or not is_uuid4(body["expected_vuid"]):
@@ -2280,6 +2361,9 @@ _ROUTES = {
     "/api/projects/organize": ("project_organize", "POST"),
     "/api/projects/rules": ("project_rules", "GET"),
     "/api/memories": ("memories", "GET"),
+    "/api/ideas": ("idea_search", "GET"),
+    "/api/ideas/save": ("idea_save", "POST"),
+    "/api/ideas/manage": ("idea_manage", "POST"),
     "/api/catalog/sources": ("catalog_sources", "GET, POST"),
     "/api/catalog/search": ("catalog_search", "GET"),
     "/api/catalog/scan": ("catalog_scan", "POST"),
@@ -2335,6 +2419,7 @@ _ROUTES = {
     "/api/cloud/pull": ("cloud_pull", "POST"),
 }
 _DYNAMIC = (
+    (r"/api/ideas/([0-9a-f]{32})", "idea_detail", "GET"),
     (r"/api/skills/([0-9a-f]{32})", "skill_detail", "GET"),
     (r"/api/skills/([0-9a-f]{32})/preview", "skill_preview", "GET"),
     *((r"/api/skills/([0-9a-f]{32})/" + action, "skill_" + action, "POST")
@@ -2513,6 +2598,8 @@ class _Handler(BaseHTTPRequestHandler):
                 data = _overview(server)
             elif route == "memories":
                 data = _memories(hub, args)
+            elif route in ("idea_search", "idea_detail"):
+                data = _read_ideas(hub, key, args)
             elif route in _LOCAL_PARAMS:
                 data = _read_local(server, route, args)
             elif route in _READ_PARAMS:
@@ -2559,8 +2646,7 @@ class _Handler(BaseHTTPRequestHandler):
                 data = server.tray_startup.status()
             elif route == "platform_overview":
                 data = hub.platform_overview()
-                data.update(relay_directions=_RELAY_DIRECTIONS, external_agents=external_agent.get_agents(hub),
-                            external_status=external_agent.coordinator_check(hub, advance_watermark=False, persist=False),
+                data.update(relay_directions=_RELAY_DIRECTIONS, **_external_overview(hub),
                             external_available_scopes=_external_available_scopes(hub))
             elif route == "platform_migrate":
                 if args.keys() != {"source", "target"}:
@@ -2605,7 +2691,8 @@ class _Handler(BaseHTTPRequestHandler):
             if re.search(r"%(?![a-fA-F0-9]{2})", query):
                 invalid("查询参数编码无效")
             pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True, errors="strict",
-                              max_num_fields={"context_pack": 64, "conversation_archive": 9}.get(route, 8))
+                              max_num_fields={"context_pack": 64, "conversation_archive": 9,
+                                              "idea_search": 9}.get(route, 8))
             args = _unique(pairs, repeated="playbook" if route == "context_pack" else None)
         except ValueError:
             invalid("查询参数无效")
@@ -2706,12 +2793,14 @@ def make_server(hub, port=0, *, auto_exit=False, idle_grace=3.0, startup_timeout
         invalid("端口须在 0..65535")
     if not hub.db.path.is_file():
         raise HubError("NOT_FOUND", "请先执行 init")
-    with hub.db.read_strict() as conn:
+    with hub.db.inspect_schema() as conn:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         if version < SCHEMA_VERSION:
             raise HubError("NOT_FOUND", "请先执行 init 初始化或升级数据库")
         if version > SCHEMA_VERSION:
             invalid(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
+        from .db import _require_current
+        _require_current(conn)
     return _Server(hub, port, auto_exit, idle_grace, startup_timeout, md_opener=md_opener,
                    desktop_host=desktop_host, steward_interval=steward_interval,
                    adapter_factory=adapter_factory, clipboard_relay_factory=clipboard_relay_factory,

@@ -3,16 +3,18 @@ import json
 import re
 import sqlite3
 
-from . import receipts
-from .models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, flag, invalid,
-                     is_uuid4, line, validate_body, validate_tags, visibility_value, weight)
+from . import ideas, receipts
+from .models import (KINDS, LEVELS, REQUIRED_SLOT, STATES, HubError, compact, evidence_json, expiration,
+                     flag, invalid, is_uuid4, line, meta_revision, validate_body, validate_tags,
+                     visibility_value, weight)
 from .scope import is_reserved_scope, resolve_scope
 from .search import find_near_duplicates
 from .service import _check_mid, _handoff_slot, _unique_keys
 
 _ACTIONS = ("record", "supersede", "handoff", "promote")
 _FENCE = re.compile(r"^[ \t]*`{3}json[ \t]*\r?\n(.*?)^[ \t]*`{3}[ \t]*\r?$", re.I | re.M | re.S)
-_CURRENT = """SELECT m.scope,m.kind,m.slot,m.visibility,m.pinned,v.*
+_CURRENT = """SELECT m.scope,m.kind,m.slot,m.visibility,m.pinned,m.state,m.constraint_level,
+                     m.archived_at,m.meta_device,m.meta_updated_at,v.*
               FROM memory m JOIN current_version v USING(mid) WHERE m.archived_at IS NULL AND """
 
 
@@ -45,6 +47,7 @@ def _check_current(row, expected, report, applying):
         raise HubError("NOT_FOUND", "记忆不存在或已归档")
     for key in ("mid", "vid", "vuid", "title", "visibility"):
         report["current_" + key] = row[key]
+    report["current_meta"] = meta_revision(row)
     if expected is None and not applying:
         report["warnings"].append("确认续写或升格时请携带当前版本的 expected_vuid")
     elif not is_uuid4(expected):
@@ -64,7 +67,7 @@ def _promotion_options(item):
     if "visibility" in item:
         visibility_value(item["visibility"])
     options = {key: item[key] for key in ("kind", "slot", "title", "body", "tags", "importance",
-                                          "pinned", "actor", "reason", "archive_source") if key in item}
+                                          "pinned", "actor", "reason", "archive_source", "expected_meta") if key in item}
     if "expected_visibility" in item:
         options["expected_visibility"] = visibility_value(item["expected_visibility"])
     if item.get("visibility") == "private":
@@ -85,6 +88,8 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
     if action == "supersede" or copying:
         mid = _check_mid(item.get("source_mid" if copying else "mid"))
         source = conn.execute(_CURRENT + "m.mid=?", (mid,)).fetchone()
+        if source:
+            ideas.guard(source["slot"])
         _check_current(source, expected, report, applying)
         if copying:
             _promotion_options(item)
@@ -116,6 +121,12 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
             invalid("record 不接受 expected_vuid")
 
     if source:
+        if "expected_meta" in item and item["expected_meta"] != report["current_meta"]:
+            raise HubError("VERSION_CONFLICT", "源记忆的范围或属性已变更，请刷新后重新确认")
+        if copying:
+            from .eligibility import conflicted_mids
+            if source["mid"] in conflicted_mids(conn):
+                raise HubError("CONFLICT_PENDING", "请先裁决源记忆的同步冲突")
         if source["visibility"] == "private" and item.get("visibility") == "shareable":
             report["warnings"].append("源记忆为 private，禁止改为 shareable，强制继承 private")
         # 续写与复制都要保留预览时的限制，单独恢复共享不会改变正文版本。
@@ -142,7 +153,7 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
     fields = dict(title=line(field("title"), "title", 512), body=validate_body(field("body")),
                   tags=tags, actor=line(item.get("actor", "user"), "actor"), reason=reason,
                   importance=weight(field("importance", 0.5)),
-                  expires_at=source["expires_at"] if action == "move_scope" else expiration(item.get("expires_at")))
+                  expires_at=source["expires_at"] if copying else expiration(item.get("expires_at")))
 
     if action == "supersede" or (action == "handoff" and source):
         # 交接槽位已按规范化 task 定位。续写仅允许收紧隐私，绝不自动公开。
@@ -159,8 +170,26 @@ def prepare_item(conn, item, *, applying, report=None, reference_time=None):
         invalid("未知的记忆类型")
     if slot is not None or kind in REQUIRED_SLOT:
         slot = line(slot, "slot")
+        ideas.guard(slot)
     fields.update(scope=scope, kind=kind, slot=slot, pinned=flag(field("pinned", 0), "pinned"),
                   visibility=visibility)
+    if copying:
+        # 原件的资格和证据由本次事务确定。换类型、改正文、导入建议均不构成转正。
+        level = source["constraint_level"]
+        if archive_mid is None and level != "redline" and item.get("pinned") is not None:
+            level = "core" if fields["pinned"] else "none"
+        fields.update(state=source["state"], constraint_level=level, review_after=source["review_after"],
+                      evidence=json.loads(source["evidence_json"]))
+    else:
+        for key, choices in (("state", STATES), ("constraint_level", LEVELS)):
+            if item.get(key) is not None:
+                if item[key] not in choices:
+                    invalid(f"未知的 {key}")
+                fields[key] = item[key]
+        fields["review_after"] = expiration(item.get("review_after"), "review_after")
+        if item.get("evidence") is not None:
+            evidence_json(item["evidence"])
+            fields["evidence"] = item["evidence"]
     owner = _slot_owner(conn, scope, kind, slot)
     if owner:
         report["slot_conflict"] = True

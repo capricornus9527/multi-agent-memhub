@@ -46,10 +46,11 @@ def local_keywords(projection):
     return [k for k, _ in Counter(k for k in words if len(k) > 1 and not k.isdigit()).most_common(6)]
 
 
-def _turns(db, chapter):
-    return db.execute("""SELECT seq,role,text_body FROM turns
-        WHERE cid=? AND seq BETWEEN ? AND ? ORDER BY seq""",
-        (chapter["cid"], chapter["start_seq"], chapter["end_seq"]))
+def _turns(db, chapter, bounds=()):
+    dates = " AND created_at BETWEEN ? AND ?" if bounds else ""
+    return db.execute(f"""SELECT seq,role,text_body FROM turns
+        WHERE cid=? AND seq BETWEEN ? AND ?{dates} ORDER BY seq""",
+        (chapter["cid"], chapter["start_seq"], chapter["end_seq"], *bounds))
 
 
 def _projection(db, chapter):
@@ -141,10 +142,10 @@ def extra_hits(db, columns, where, args, query, limit):
                 break
 
 
-def match_basis(db, chapter, query):
+def match_basis(db, chapter, query, bounds=()):
     """FTS 是候选生成器，旧库也必须回到同一读快照中的各个字段核对来源。"""
     needle = query.casefold()
-    turns = list(_turns(db, chapter))
+    turns = list(_turns(db, chapter, bounds))
     generated = _generated(chapter)
 
     def locate(matches, kind):

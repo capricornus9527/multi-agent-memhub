@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import re
 
-from . import lineage
+from . import changes, ideas, lineage
 from .cloud import _catalog
 from .db import file_lock
 from .migration_db import _reader
@@ -31,16 +31,22 @@ def _snapshot(cloud, directory, manifest, expected_sha256=None):
 
 
 def _selection(cloud, snapshot, mid):
-    source = snapshot.execute("SELECT * FROM memory WHERE mid=?", (_check_mid(mid),)).fetchone()
+    source = snapshot.execute(f"SELECT * FROM memory m WHERE mid=? AND {ideas.ordinary_sql()}",
+                              (_check_mid(mid),)).fetchone()
     if not source:
         raise HubError("NOT_FOUND", "该快照中没有这条记忆")
     with cloud.db.read_strict() as live:
         linked = lineage.source_edges(snapshot, mid) <= lineage.source_edges(live, mid)
-        current = live.execute("""SELECT m.*,v.vuid,v.title,v.body FROM memory m
+        current = live.execute(f"""SELECT m.*,v.vuid,v.title,v.body,{ideas.ordinary_sql()} AS ordinary FROM memory m
                                   JOIN current_version v USING(mid) WHERE m.mid=?""", (mid,)).fetchone()
-    eligible = linked and current is not None and current["archived_at"] is None and all(
-        source[k] == current[k] for k in ("scope", "kind", "slot"))
-    return dict(mid=mid, scope=source["scope"], visibility=source["visibility"], can_restore=eligible,
+        if current and not current["ordinary"]:
+            raise HubError("NOT_FOUND", "该快照中没有这条记忆")
+    # 先核对整条状态，取回时再检查所选版本当时的资格。
+    eligible = (linked and current is not None and current["archived_at"] is None
+                and all(source[k] == current[k] for k in ("scope", "kind", "slot"))
+                and ("state" not in source.keys() or source["state"] == current["state"]))
+    return dict(mid=mid, scope=source["scope"], visibility=source["visibility"], state=source["state"],
+                can_restore=eligible, current_state=current and current["state"],
                 current_vuid=current and current["vuid"], current_meta=current and meta_revision(current),
                 current_visibility=current and current["visibility"], current_title=current and current["title"],
                 current_body=current and current["body"])
@@ -67,15 +73,19 @@ def history(cloud, snapshot_id=None, *, mid=None, limit=50, offset=0):
         with _snapshot(cloud, directory, manifest) as conn:
             result = _summary(manifest)
             if mid is None:
-                rows = conn.execute("""SELECT m.mid,m.scope,m.kind,m.slot,m.visibility,m.archived_at,
+                ordinary = ideas.ordinary_sql()
+                total = conn.execute(f"SELECT count(*) FROM memory m WHERE {ordinary}").fetchone()[0]
+                rows = conn.execute(f"""SELECT m.mid,m.scope,m.kind,m.slot,m.visibility,m.archived_at,m.state,
                         v.vuid,v.rev,v.title,v.created_at FROM memory m JOIN current_version v USING(mid)
-                        ORDER BY v.vid DESC LIMIT ? OFFSET ?""", (limit, offset))
-                return dict(result, items=[dict(row) for row in rows], total=manifest["memory_count"])
+                        WHERE {ordinary} ORDER BY v.vid DESC LIMIT ? OFFSET ?""", (limit, offset))
+                return dict(result, items=[dict(row) for row in rows], total=total)
             result.update(_selection(cloud, conn, mid))
             total = conn.execute("SELECT count(*) FROM version WHERE mid=?", (mid,)).fetchone()[0]
             rows = conn.execute("""SELECT mid,vuid,rev,title,body,created_at,actor,reason FROM version
                                   WHERE mid=? ORDER BY rev DESC LIMIT ? OFFSET ?""", (mid, limit, offset))
-            return dict(result, items=[dict(row) for row in rows], total=total)
+            events = changes.history(conn, mid)
+            return dict(result, items=[dict(row, **events[row["vuid"]]) for row in rows], total=total,
+                        history_gap=any(not v["state_known"] for v in events.values()))
 
 
 def restore(cloud, snapshot_id, mid, vuid, *, expected_vuid, expected_meta, expected_sha256, request_id=None,
@@ -95,19 +105,33 @@ def restore(cloud, snapshot_id, mid, vuid, *, expected_vuid, expected_meta, expe
             entry = _selection(cloud, conn, mid)
             edges = lineage.source_edges(conn, mid)
             if not entry["can_restore"]:
-                raise HubError("VERSION_CONFLICT", "当前链、派生来源、归属或归档状态不符，请先核对并合并快照")
+                raise HubError("VERSION_CONFLICT", "当前链、派生来源、归属、资格或归档状态不符，请先核对并合并快照")
             row = conn.execute("SELECT title,body,tags_json FROM version WHERE mid=? AND vuid=?",
                                (mid, vuid)).fetchone()
             if not row:
                 raise HubError("NOT_FOUND", "所选版本不属于这份快照中的该条记忆")
+            evidence = changes.history(conn, mid)[vuid]
+            if evidence["state_known"] and evidence["historical_state"] != entry["state"]:
+                raise HubError("VERSION_CONFLICT", "所选历史版本的资格与当前不符，请先核对")
+            rows = conn.execute("SELECT * FROM memory_change WHERE mid=?", (mid,)).fetchall()
+            ref = dict(snapshot_id=snapshot_id, source_vuid=vuid, history_gap=not evidence["state_known"])
+            # 保留验证过的远端版本引用，不改写原始变更 ID 或给本地链补造正文。
+            with cloud.db.read_strict() as live:
+                local = {r[0] for r in live.execute("SELECT vuid FROM version WHERE mid=?", (mid,))}
+            linked = {r["vuid"] for r in rows} - local - {vuid}
+            if linked:
+                ref["linked_vuids"] = sorted(linked)
             from .archive_backup import guard_snapshot
             guard_snapshot(cloud.hub, directory, conn, vuid=vuid)
         if request_id is None:
             intent = [snapshot_id, expected_sha256, mid, vuid, expected_vuid, expected_meta]
             request_id = "history-" + sha256(compact(intent).encode()).hexdigest()
         # 目标正文及元数据由 Service 在同一写事务中复核。重复操作先核对持久回执。
-        return cloud.hub.supersede(
+        result = cloud.hub.supersede(
             mid, expected_vuid=expected_vuid, expected_meta=expected_meta, request_id=request_id,
             title=row["title"], body=row["body"], tags=json.loads(row["tags_json"]), _required_edges=edges,
             visibility="private" if entry["visibility"] == "private" else None,
-            reason=f"从私人快照 {snapshot_id} 取回版本 {vuid}")
+            reason=f"从私人快照 {snapshot_id} 取回版本 {vuid}", _restore=(ref, rows))
+        return dict(result, history_gap=ref["history_gap"], state=entry["state"],
+                    visibility="private" if "private" in (entry["visibility"], entry["current_visibility"])
+                    else "shareable")

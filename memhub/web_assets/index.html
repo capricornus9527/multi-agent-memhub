@@ -136,6 +136,7 @@
           <button id="personalAboutTab" role="tab" aria-controls="personalAbout" aria-selected="true" data-personal="about">关于我</button>
           <button id="personalArchiveTab" role="tab" aria-controls="personalArchive" aria-selected="false" tabindex="-1" data-personal="archive">对话档案</button>
           <button id="personalEntriesTab" role="tab" aria-controls="personalEntries" aria-selected="false" tabindex="-1" data-personal="entries">全部条目</button>
+          <button id="personalIdeasTab" role="tab" aria-controls="personalIdeas" aria-selected="false" tabindex="-1" data-personal="ideas">灵感与想法</button>
         </div>
         <article id="personalAbout" class="plate stack" role="tabpanel" aria-labelledby="personalAboutTab">
           <p class="hint">如需纠正，可在已接入的 AI 对话里说明。</p>
@@ -147,8 +148,8 @@
             <label>平台<select name="platform" id="archivePlatform"></select></label>
             <label>项目<select name="scope" id="archiveScope"></select></label>
             <div class="archive-dates">
-              <label>开始日期<input name="date_from" type="date"></label>
-              <label>结束日期<input name="date_to" type="date"></label>
+              <label>活动开始日期<input name="date_from" type="date"></label>
+              <label>活动结束日期<input name="date_to" type="date"></label>
             </div>
             <div class="row wrap gap-xs"><label><input name="include_deleted" type="checkbox">查看已删除或已排除档案</label><button class="btn primary sm" type="submit">查询</button></div>
           </form>
@@ -169,6 +170,7 @@
             </div>
             <div class="row wrap gap-xs">
               <button id="copyCalibratePrompt" class="btn ghost sm">复制记忆校准口令</button>
+              <button id="entryAddIdea" class="btn primary sm">记灵感</button>
             </div>
           </div>
 
@@ -186,6 +188,7 @@
               <option value="preference">习惯偏好</option>
               <option value="pitfall">避坑提醒</option>
               <option value="fact">背景与事实</option>
+              <option value="ideas">灵感与想法</option>
             </select>
             <select id="memActor" class="select-sm" aria-label="按记录来源筛选"><option value="">全部来源</option></select>
             <select id="memStatus" class="select-sm" aria-label="按状态筛选">
@@ -216,6 +219,38 @@
               <button id="memRetry" class="btn primary" hidden>重试加载记忆</button>
             </div>
           </div>
+        </article>
+        <article id="personalIdeas" class="plate stack" role="tabpanel" aria-labelledby="personalIdeasTab" hidden>
+          <div class="row between wrap gap-sm">
+            <div class="stack-sm">
+              <h2>灵感与想法</h2>
+              <p class="hint">先存下问题或猜想，日后再验证。灵感不进入日常简报。</p>
+            </div>
+            <button type="button" id="addIdea" class="btn primary">记灵感</button>
+          </div>
+          <div id="ideaReceipt" class="row wrap gap-sm" role="status"></div>
+          <form id="ideaSearch" class="v3-grid">
+            <label>搜索<input name="query" type="search" maxlength="512" placeholder="题名、原句或还没确定的想法"></label>
+            <label>项目<select name="scope" id="ideaScope"></select></label>
+            <label>状态<select name="state">
+              <option value="">未收起</option><option value="considering">待验证</option>
+              <option value="deferred">已搁置</option><option value="archived">已收起</option>
+            </select></label>
+            <label>标签<input name="tags" placeholder="多个标签用逗号分隔"></label>
+            <label>来源<select name="source">
+              <option value="">所有来源</option><option>手动保存</option><option>会话原话</option>
+              <option value="web_ui">管理台</option><option value="local_mcp">本机 MCP</option>
+              <option value="steward">管家自动保存</option>
+            </select></label>
+            <label>保存起始日期（UTC）<input name="since" type="date"></label>
+            <label>保存截止日期（UTC）<input name="until" type="date"></label>
+            <div class="row wrap gap-xs">
+              <button type="submit" class="btn primary sm">查找灵感</button>
+              <button type="button" id="resetIdeas" class="btn ghost sm">清空筛选</button>
+            </div>
+          </form>
+          <div id="ideaResults" class="stack-sm" aria-live="polite"></div>
+          <button type="button" id="ideaMore" class="btn ghost sm" hidden>加载更多</button>
         </article>
       </section>
 
@@ -273,7 +308,7 @@
       <section id="page-external" class="page stack" hidden>
         <article class="plate stack">
           <h2>外部助手</h2>
-          <p class="hint">选择允许助手读取的项目。需要你审核的修改都会出现在「记忆管家 → 待确认」。</p>
+          <p class="hint">分别设置助手的读写权限，预览实际可见范围。需要审核的修改会出现在「记忆管家 → 待确认」。</p>
           <div id="externalRefreshStatus" role="status"></div>
           <div id="externalAgents" class="platform-grid"></div>
         </article>
@@ -282,6 +317,7 @@
         <article class="plate stack">
           <div class="row wrap between">
             <h2>已知平台</h2>
+            <button id="platformExternalSettings" class="btn ghost sm">外部助手与分类授权</button>
             <button id="addPlatformBtn" class="btn ghost sm"><svg><use href="#ic-plus"/></svg>新增平台</button>
           </div>
           <p class="hint">已自动查找常用配置文件夹。宿主目录指配置文件夹，不是软件安装目录。先登记，再预览接入改动。历史访问和自动规则同步需要另行授权。</p>
@@ -677,7 +713,8 @@
             <div class="row wrap between">
               <div>
                 <h2><svg class="inline-ic"><use href="#ic-cloud"/></svg>普通云盘快照同步（未加密）</h2>
-                <p class="hint">活跃数据库始终留在本机，推送的是未加密的不可变快照（含私有记忆）；如需端到端加密换机，请使用上方「加密换机备份」</p>
+                <p class="hint">活跃数据库始终留在本机。推送的兼容快照不可变、未加密，可能包含私有记忆。如需端到端加密，请使用上方「加密换机备份」。</p>
+                <p class="hint">暂停上方加密换机自动备份不会暂停兼容快照。拉取合并前如需写入含私有记忆的检查点，会先请你确认。</p>
               </div>
               <button id="cloudConfigBtn" class="btn ghost sm"><svg><use href="#ic-folder"/></svg>使用上方目录开启兼容快照</button>
             </div>
@@ -968,6 +1005,12 @@
             <input id="srcLabel" class="input" maxlength="256" placeholder="默认取文件夹名">
           </label>
         </div>
+        <label>目录授权
+          <select id="srcMode" class="select-sm">
+            <option value="bound">绑定当前目录和项目（默认）</option>
+            <option value="path_only">始终按路径读取（目录或项目更换后仍读取）</option>
+          </select>
+        </label>
         <div class="row wrap end">
           <label class="grow">本地目录绝对路径 / Zotero 只读接口地址
             <input id="srcLocation" class="input" required autocomplete="off" spellcheck="false" placeholder="输入已有目录路径，或 http://127.0.0.1:23119/api/users/0/items/top?limit=100">

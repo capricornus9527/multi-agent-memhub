@@ -151,7 +151,8 @@ def resolve_scope(conn, local_state_data, *, explicit_scope, workspace_path, bin
 
     mapping = local_state_data.get("path_to_scope", {})
     config_scope, local_scope = binding_context(workspace, mapping, paths=paths)
-    result["binding_basis"] = (mapping.get(workspace), config_scope)
+    result["binding_basis"] = (mapping.get(workspace), config_scope,
+                               local_state_data.get("binding_revisions", {}).get(workspace))
     if binding_check:
         result["binding_context"] = (config_scope, local_scope)
 

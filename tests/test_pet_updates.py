@@ -74,7 +74,13 @@ class PetUpdates(unittest.TestCase):
 
     @patch("memhub.updates.CURRENT", "v1.4.4")
     @patch("memhub.version.VERSION", "v1.4.4")
+    def test_144_compatible_with_higher_api_and_core(self):
+        self._compatible_with_higher_api_and_core()
+
     def test_latest_compatible_with_higher_api_and_core(self):
+        self._compatible_with_higher_api_and_core()
+
+    def _compatible_with_higher_api_and_core(self):
         self.add("v1.0.0")
         self.add("v2.0.0", low="v1.5.0")
         target = self.add("v1.0.1")
@@ -124,7 +130,13 @@ class PetUpdates(unittest.TestCase):
         self.assertEqual(len(self.calls), 10)
 
     @patch("memhub.version.VERSION", "v1.4.4")
+    def test_144_incompatible_directions(self):
+        self._incompatible_directions()
+
     def test_incompatible_directions(self):
+        self._incompatible_directions()
+
+    def _incompatible_directions(self):
         for bounds, reason, hint in [
                 (dict(low="v1.5.0"), "core_too_old", "先更新核心"),
                 (dict(low="v1.0.0", high="v1.4.3"), "core_too_new", "更早"),

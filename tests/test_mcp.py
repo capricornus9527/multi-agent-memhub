@@ -22,6 +22,7 @@ from tests.common import ENTRY, FLAGS, PYTHON, ROOT, HubCase, environment
 TOOLS = {
     "memory_brief", "memory_recall", "memory_record", "memory_supersede", "memory_archive",
     "memory_handoff", "memory_timeline", "memory_sync_md", "memory_meta",
+    "memory_idea_search", "memory_idea_save",
     "roundtable_read", "roundtable_act", "memory_relay",
     "recent_chats", "conversation_search", "conversation_chapter",
     "rule_propose_or_apply", "patrol_upsert_task",
@@ -33,6 +34,8 @@ RECORD = dict(scope=SCOPE, kind="decision", slot="部署", title="发布流程",
 
 def expected_tools(agent):
     expected = TOOLS.copy()
+    if (agent or "user").strip().lower() not in ("user", "codex", "antigravity", "workbuddy", "dsh"):
+        expected.difference_update({"memory_idea_search", "memory_idea_save"})
     if agent in ("codex", "antigravity"):
         expected.add("memory_resolve_proposal")
     if (agent or "").lower() == "antigravity":
@@ -106,7 +109,7 @@ class PipePeer:
         self.case.assertNotIn("error", obj)
         return obj["result"]
 
-    def initialize(self):
+    def list_on_start(self):
         self.send(frame(
             "initialize", 1, protocolVersion="2025-11-25", capabilities={},
             clientInfo=dict(name="memhub-pipe", version="1"),
@@ -114,7 +117,10 @@ class PipePeer:
         self.case.assertEqual(self.receive(1)["protocolVersion"], "2025-11-25")
         # 粘包，一次写两个完整帧。
         self.send(frame("notifications/initialized") + frame("tools/list", 2))
-        tools = self.receive(2)["tools"]
+        return self.receive(2)["tools"]
+
+    def initialize(self):
+        tools = self.list_on_start()
         self.case.assertCountEqual([t["name"] for t in tools], expected_tools(self.agent))
         return {t["name"]: t["inputSchema"] for t in tools}
 
@@ -127,6 +133,7 @@ class PipePeer:
         payload = json.loads(block["text"])
         self.case.assertEqual(block["text"], compact(payload))
         self.case.assertEqual(payload["error"]["code"], code)
+        return payload
 
     def call(self, request_id, name, /, **params):
         self.send(frame("tools/call", request_id, name=name, arguments=params))

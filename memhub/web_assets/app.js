@@ -156,6 +156,7 @@ const state = {
   selectedCatalogId: null,
   catalogTotal: 0,
   inboxData: null,
+  inboxApplying: false,
   importReports: [],
   cloudState: null,
   cloudBusy: false,
@@ -177,7 +178,8 @@ const pendingMemoryWrites = new Map();
 async function api(path, body, method) {
   const opts = { method: method || (body !== undefined ? 'POST' : 'GET'), credentials: 'same-origin', headers: {} };
   let intent;
-  if (body && (path === '/api/import/apply' || /^\/api\/memories\/[a-f0-9]+\/(promote|move-scope|archive)$/.test(path))) {
+  if (body && (path === '/api/import/apply' || path === '/api/ideas/save' || path === '/api/ideas/manage' ||
+      /^\/api\/memories\/[a-f0-9]+\/(promote|move-scope|archive)$/.test(path))) {
     intent = JSON.stringify([path, body]);
     const requestId = pendingMemoryWrites.get(intent) || crypto.randomUUID();
     pendingMemoryWrites.set(intent, requestId);
@@ -522,7 +524,6 @@ function promptReader(promptObj) {
     }
     if (promptObj.dynamicDesktop) {
       const scan = await api('/api/inbox/scan');
-      state.inboxData = scan;
       if (scan.items && scan.items.length) {
         desktopText = '桌面路径：' + scan.desktop_dir + '\n' + scan.items.map(function (it) {
           const name = it.src_path.split(/[\\/]/).pop();
@@ -2156,7 +2157,8 @@ function openMoveScopeModal(m) {
       const scope = target.value === 'domain:' ? 'domain:' + domain.value.trim().replace(/^domain:/, '').trim() : target.value;
       if (!scope || scope === 'domain:' || scope === m.scope) throw new Error('请选择与当前不同的有效范围');
       await api('/api/memories/' + m.mid + '/move-scope', {
-        expected_vuid: m.vuid, expected_visibility: m.visibility, target_scope: scope, archive_source: archive.checked
+        expected_vuid: m.vuid, expected_meta: m.meta_revision, expected_visibility: m.visibility,
+        target_scope: scope, archive_source: archive.checked
       });
       showToast('已调整到' + memoryScopeLabel(scope));
       await refreshAll();
@@ -2174,7 +2176,7 @@ function openPromoteModal(m) {
     return async function () {
       const targetScope = targetInput.value.trim() || 'global';
       await api('/api/memories/' + m.mid + '/promote', {
-        expected_vuid: m.vuid, expected_visibility: m.visibility, target_scope: targetScope
+        expected_vuid: m.vuid, expected_meta: m.meta_revision, expected_visibility: m.visibility, target_scope: targetScope
       });
       showToast('✓ 已升格到 ' + friendlyScope(targetScope));
       await refreshAll();
@@ -2254,13 +2256,13 @@ function renderCatalogDetail() {
   if (!isApi) {
     actions.appendChild(btn('直接打开文件', async function () {
       try {
-        await api('/api/catalog/open', { id: it.id, mode: 'file' });
+        await api('/api/catalog/open', { id: it.id, mode: 'file', expected_source_id: it.source_id, expected_version: it.version });
         showToast('✓ 已打开本机文件');
       } catch (err) { showToast(err.message); }
     }, 'btn primary sm', 'ic-file'));
     actions.appendChild(btn('打开所在文件夹', async function () {
       try {
-        await api('/api/catalog/open', { id: it.id, mode: 'folder' });
+        await api('/api/catalog/open', { id: it.id, mode: 'folder', expected_source_id: it.source_id, expected_version: it.version });
         showToast('✓ 已打开所在文件夹');
       } catch (err) { showToast(err.message); }
     }, 'btn ghost sm', 'ic-folder'));
@@ -2348,6 +2350,8 @@ async function loadCatalogSources() {
       const left = el('div', 'row wrap gap-xs');
       left.appendChild(el('span', 'tag blue', SOURCE_TYPES[s.source_type] || s.source_type));
       left.appendChild(el('strong', '', s.label || '未命名'));
+      if (s.mode) left.appendChild(el('span', 'tag', s.mode === 'path_only'
+        ? '按路径授权，换目录仍读取' : '绑定目录' + (s.scope ? ' · ' + s.scope : '')));
       top.appendChild(left);
       top.appendChild(btn('移除', async function () {
         try {
@@ -2359,6 +2363,11 @@ async function loadCatalogSources() {
       }, 'btn danger xs'));
       card.appendChild(top);
       card.appendChild(el('div', 'mono hint', s.api_url || s.path));
+      if (s.status === 'paused_rebound') {
+        card.appendChild(el('p', 'hint', '已暂停读取。' + s.warning + '。请核对目录，确认更换后移除旧来源并重新添加。'));
+      } else if (s.status === 'pending_check') {
+        card.appendChild(el('p', 'hint', '旧来源尚未核验，请核对目录后更新索引。'));
+      }
       return card;
     });
     list.replaceChildren.apply(list, rows);
@@ -2379,10 +2388,12 @@ $('sourceForm').onsubmit = async function (e) {
     body.path = loc;
   }
   if (label) body.label = label;
+  if ($('srcMode').value === 'path_only') body.mode = 'path_only';
   try {
     await api('/api/catalog/sources', body);
     $('srcLocation').value = '';
     $('srcLabel').value = '';
+    $('srcMode').value = 'bound';
     $('srcStatus').textContent = '✓ 已添加，关闭后点「更新索引」即可生效';
     await loadCatalogSources();
   } catch (err) {
@@ -2413,6 +2424,9 @@ function buildImportProposal(report) {
   const item = Object.assign({}, report.item);
   if (report.current_vuid && !item.expected_vuid && (item.action === 'supersede' || item.action === 'promote' || item.action === 'handoff')) {
     item.expected_vuid = report.current_vuid;
+  }
+  if (report.current_meta && !item.expected_meta && item.expected_vuid) {
+    item.expected_meta = report.current_meta;
   }
   if (report.effective_visibility) {
     item.expected_visibility = report.effective_visibility;
@@ -2510,6 +2524,7 @@ function renderInboxRows(items) {
     card.appendChild(top);
 
     if (it.error) card.appendChild(el('small', 'alert warn', it.error));
+    if (it.target_warning) card.appendChild(el('small', 'alert warn', it.target_warning));
 
     const ctrl = el('div', 'row wrap gap-xs');
     const dst = el('input', 'input grow inbox-dst');
@@ -2533,7 +2548,7 @@ function renderInboxRows(items) {
 
 function updateInboxApplyBtn() {
   const count = document.querySelectorAll('#inboxRows .inbox-cb:checked').length;
-  $('inboxApplyBtn').disabled = count === 0;
+  $('inboxApplyBtn').disabled = state.inboxApplying || count === 0;
 }
 
 function renderInboxHistory(items) {
@@ -3406,22 +3421,85 @@ function showExternalPrompt(agent, data) {
   $('externalPromptDialog').showModal();
 }
 
+const externalWriteModes = [['off', '关闭'], ['propose', '仅提议'], ['write', '允许写入']];
+
+function externalPolicyControls(agent, scopes, web) {
+  const root = el('div', 'stack-sm');
+  const ideas = agent.ideas || {};
+  const personal = v3Check(ideas.personal_unscoped), read = v3Check(ideas.read);
+  const write = v3Select(externalWriteModes, ideas.write);
+  if (web) {
+    const category = el('div', 'row wrap gap-xs');
+    category.append(el('strong', '', '灵感与想法'), v3Label('读取', read), v3Label('写入', write),
+      v3Label('包括未归属项目的灵感', personal));
+    root.append(category, el('small', 'hint', '无项目灵感无需勾选通用习惯。只回读逐条授权的待验证版本，私有原件不共享。'));
+  }
+  root.append(el('strong', '', '普通记忆与逐项目授权'),
+    el('small', 'hint', web ? '项目读写同时限制普通记忆和灵感。仅开放项目灵感时，保持「普通记忆」未勾选。'
+      : '勾选普通记忆后，分别选择该项目允许的读写方式。'));
+  const rows = scopes.map(scope => {
+    const policy = agent.project_policies[scope] || {};
+    const ordinary = v3Check(agent.allowed_scopes.includes(scope));
+    const row = el('div', 'row wrap gap-xs external-policy-row');
+    row.append(el('span', '', friendlyScope(scope)), v3Label('普通记忆', ordinary));
+    const read = v3Check(policy.read), write = v3Select(externalWriteModes, policy.write);
+    if (scope !== 'global') row.append(v3Label('读取', read), v3Label('写入', write));
+    root.append(row);
+    return {scope, ordinary, read, write};
+  });
+  function values() {
+    const result = {allowed_scopes:[], project_policies:Object.create(null)};
+    for (const {scope, ordinary, read, write} of rows) {
+      if (ordinary.checked) result.allowed_scopes.push(scope);
+      if (scope !== 'global' && (read.checked || write.value !== 'off')) {
+        result.project_policies[scope] = {read:read.checked, write:write.value};
+      }
+    }
+    if (web) result.ideas = {read:read.checked, write:write.value, personal_unscoped:personal.checked};
+    return result;
+  }
+  return {root, values};
+}
+
+function showExternalPreview(box, preview) {
+  const lines = [el('strong', '', '实际可见范围（已保存设置）')];
+  if (preview && preview.diagnostic) lines.push(el('p', 'hint', preview.diagnostic));
+  if (preview) {
+    const headerSize = lines.length;
+    for (const [category, scopes] of [['普通记忆', preview.ordinary], ['灵感与想法', preview.ideas]]) {
+      for (const [scope, policy] of Object.entries(scopes || {})) {
+        const rights = policy.read ? ['可读'] : [];
+        if (policy.write === 'propose') rights.push('仅提议');
+        if (policy.write === 'write') rights.push('可写');
+        const name = scope === 'domain:ideas' ? '未归属项目' : friendlyScope(scope);
+        if (rights.length) lines.push(el('div', '', [category, name, rights.join('、')].join(' · ')));
+      }
+    }
+    if (lines.length === headerSize) lines.push(el('p', '', '当前没有可读、可写或可提议的范围。'));
+  } else lines.push(el('p', 'hint', '尚未核对实际权限。'));
+  box.replaceChildren(...lines);
+}
+
 function renderExternalAgent(agent, scopes) {
   const web = agent.agent_id === 'web_chatgpt_memory';
   const enabled = v3Check(agent.enabled), account = el('input', 'input');
   account.type = 'text';
   account.value = agent.account_label;
+  const policies = agent.project_policies && externalPolicyControls(agent, scopes, web);
   const permissions = [['read', '仅只读'], ['propose', '读取 + 提案']];
-  if (!agent.capabilities.read) permissions.unshift(['', '未授权读取']);
-  const permission = v3Select(permissions, !agent.capabilities.read ? '' : agent.capabilities.propose ? 'propose' : 'read');
+  if (policies) permissions.splice(0, 2, ['none', '全部关闭'], ['read', '仅允许读取'],
+    ['submit', '仅允许提交'], ['propose', '允许读取和提交']);
+  else if (!agent.capabilities.read) permissions.unshift(['', '未授权读取']);
+  const permission = v3Select(permissions, agent.capabilities.read ? agent.capabilities.propose ? 'propose' : 'read'
+    : !policies ? '' : agent.capabilities.propose ? 'submit' : 'none');
   const approval = v3Select([['auto_low_risk', '低风险自动入库（高风险拦截，推荐）'],
     ['manual_all', '全部待确认']], agent.approval_mode || 'auto_low_risk');
-  if (!agent.capabilities.read) permission.children[0].disabled = true;
+  if (!policies && !agent.capabilities.read) permission.children[0].disabled = true;
   const scopeGroup = el('div', 'row wrap gap-xs');
   scopeGroup.setAttribute('role', 'group');
   scopeGroup.setAttribute('aria-label', '授权项目');
   scopeGroup.append(el('strong', '', '授权项目'));
-  const boxes = scopes.map(scope => {
+  const boxes = policies ? [] : scopes.map(scope => {
     const input = v3Check(agent.allowed_scopes.includes(scope));
     scopeGroup.append(v3Label(friendlyScope(scope), input));
     return [scope, input];
@@ -3430,19 +3508,24 @@ function renderExternalAgent(agent, scopes) {
   status.setAttribute('role', 'status');
   const buttons = el('div', 'row wrap gap-xs');
   const form = el('fieldset', 'stack-sm');
+  const preview = el('div', 'stack-sm external-preview');
+  preview.setAttribute('aria-live', 'polite');
   form.append(v3Label('启用', enabled), v3Label('账号归属', account),
-    el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），标签填简称即可。'),
-    scopeGroup, v3Label('权限', permission), status, buttons, v3Label('入库策略', approval));
+    el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），账号备注不能证明身份。'));
+  if (policies) form.append(v3Label('所有类别的权限上限', permission), v3Label('入库策略', approval),
+    policies.root, el('small', 'hint', '权限变化后旧回读许可会失效。撤权只能停止后续投递。'), status, buttons, preview);
+  else form.append(scopeGroup, v3Label('权限', permission), status, buttons, v3Label('入库策略', approval));
   const card = v3Card(agent.display_name);
   if (!web) card.append(form);
-  const view = {card, status, dirty:false, busy:false};
+  const view = {card, status, preview, dirty:false, busy:false};
   let savedEnabled = agent.enabled;
   form.oninput = event => {
     if (!event || event.target !== enabled || enabled.checked) view.dirty = true;
   };
 
   function applyConfiguration(data) {
-    Object.assign(platformSnapshot, {external_agents:data.external_agents, external_status:data.external_status});
+    Object.assign(platformSnapshot, {external_agents:data.external_agents, external_status:data.external_status,
+      external_previews:data.external_previews});
     savedEnabled = data.external_agents[agent.agent_id].enabled;
   }
 
@@ -3477,14 +3560,19 @@ function renderExternalAgent(agent, scopes) {
         if (action === 'configure') Object.assign(body, {
           enabled:enabled.checked, account_label:account.value,
           allowed_scopes:boxes.filter(([, input]) => input.checked).map(([scope]) => scope),
-          capabilities:permission.value ? {read:true, propose:permission.value === 'propose'} : agent.capabilities
+          capabilities:permission.value ? {read:['read','propose'].includes(permission.value),
+            propose:['submit','propose'].includes(permission.value)} : agent.capabilities
         });
+        if (action === 'configure' && policies) Object.assign(body, policies.values(),
+          {expected_generation:agent.auth_generation});
         if (action === 'configure' && (agent.approval_mode || approval.value !== 'auto_low_risk')) {
           body.approval_mode = approval.value;
         }
         const data = await api('/api/platforms/external', body);
         if (action === 'prompt') showExternalPrompt(agent, data);
         if (action === 'check') Object.assign(platformSnapshot.external_status, data);
+        if (action === 'preview') platformSnapshot.external_previews = Object.assign({},
+          platformSnapshot.external_previews, {[agent.agent_id]:data});
         if (action === 'configure') {
           applyConfiguration(data);
           view.dirty = false;
@@ -3493,6 +3581,10 @@ function renderExternalAgent(agent, scopes) {
         }
       } catch (err) {
         showToast(err.message);
+        if (err.code === 'VERSION_CONFLICT') {
+          view.dirty = false;
+          await refreshPlatforms({afterWrite:true, quiet:true});
+        }
       } finally {
         if (affectsTunnel) endTunnelWrite();
         view.busy = form.disabled = false;
@@ -3501,6 +3593,7 @@ function renderExternalAgent(agent, scopes) {
     }, cls);
   }
   buttons.append(control(web ? '保存授权设置' : '保存配置', 'configure', 'btn primary sm'), control('刷新状态', 'check'));
+  if (policies) buttons.append(control('预览实际权限', 'preview'));
   if (!web) buttons.append(control('查看/复制接入提示词', 'prompt'));
   if (agent.agent_id === 'dot') {
     const path = el('p', 'hint external-local-path');
@@ -3526,11 +3619,11 @@ function renderExternalAgent(agent, scopes) {
     debug.append(el('summary', '', '开发者调试与完整脚本'),
       el('p', 'hint', '手动部署时才需要这些命令。不要把密钥粘贴到聊天中。'),
       control('查看完整脚本与配置', 'prompt'));
-    const guide = '请一步一步帮我在个人 Plus 账号的网页 ChatGPT 中接入忆桥。先确认账号与个人隧道归属，' +
+    const guide = '请一步一步帮我检查个人 Plus 账号的网页 ChatGPT 能否接入忆桥。先确认账号与个人隧道归属，' +
       '如果是团队、共享或实验室账号，请立即停止。请指导我选择自己的隧道并添加连接，' +
-      '不要索取密钥。先只检查忆桥能否连接，告诉我授权范围，等我确认后再读取指定内容。无法连接时请说明原因。';
+      '不要索取密钥。没有独占账号与工作区绑定证明时，停止读写，请我在本机核对。';
     third.append(el('h3', '', '③ 授权并复制接入引导'),
-      el('p', 'hint', '勾选启用，选好可读范围并保存。把下方引导复制给个人网页 ChatGPT。'),
+      el('p', 'hint', '隧道连通不代表身份已核验。没有独占账号与工作区绑定证明时，网页读写关闭，请在本机记灵感或核对待确认提案。'),
       form, btn('一键复制白话接入引导', () => copyText(guide, '已复制，请发给个人网页 ChatGPT'), 'btn primary sm'), debug);
     personal.onchange = () => { second.disabled = third.disabled = !personal.checked; };
     personal.onchange();
@@ -3674,7 +3767,8 @@ function renderExternalAgents(data) {
   const scopes = data.external_available_scopes || [];
   const cards = Object.values(data.external_agents || {}).map(agent => {
     const stamp = JSON.stringify([agent.display_name, agent.enabled, agent.account_label,
-      agent.allowed_scopes, agent.capabilities, agent.approval_mode, scopes]);
+      agent.allowed_scopes, agent.capabilities, agent.approval_mode, agent.auth_generation,
+      agent.ideas, agent.project_policies, scopes]);
     let view = externalAgentViews.get(agent.agent_id);
     if (!view || (stamp !== view.stamp && !view.dirty && !view.busy)) {
       view = renderExternalAgent(agent, scopes);
@@ -3682,7 +3776,18 @@ function renderExternalAgents(data) {
       externalAgentViews.set(agent.agent_id, view);
     }
     const report = (data.external_status || {})[agent.agent_id];
-    const text = externalStatusText[report && report.last_status] || '待刷新';
+    const preview = (data.external_previews || {})[agent.agent_id];
+    let text = externalStatusText[report && report.last_status] || '待刷新';
+    if (preview && preview.enabled) {
+      if (!preview.verified) text = '身份待核验，已关闭读写';
+      else if (report && report.last_status === 'unconfigured') text = '未授权普通记忆';
+      else text = '普通记忆 · ' + text;
+    }
+    const previewStamp = JSON.stringify(preview);
+    if (view.previewStamp !== previewStamp) {
+      showExternalPreview(view.preview, preview);
+      view.previewStamp = previewStamp;
+    }
     if (view.status.textContent !== text) view.status.textContent = text;
     return view.card;
   });
@@ -3969,6 +4074,7 @@ function renderCloudState(c) {
 
   const tags = $('cloudStateTags');
   const tagNodes = [];
+  if (c.archive_reason) tagNodes.push(el('span', 'tag amber', c.archive_reason));
   if (c.dirty) tagNodes.push(el('span', 'tag amber', '有未备份改动'));
   else if (c.cloud_dir && !c.incomplete_heads) tagNodes.push(el('span', 'tag', lastPushTime ? '已写入本地云盘' : '尚未推送'));
   if (c.pending_pull) tagNodes.push(el('span', 'tag amber', '上次拉取待恢复'));
@@ -4105,6 +4211,17 @@ function renderCloudConflicts(items) {
   if (!items.length) { box.replaceChildren(); return; }
   const nodes = items.map(function (c) {
     const card = el('div', 'row-card');
+    if (c.idea) {
+      card.append(el('strong', '', '冲突 #' + c.id + ' · 私有灵感'),
+        el('p', 'hint', '灵感不会自动合并。保留当前主链后，可到「灵感与想法」核对和补充。'),
+        btn('保留当前主链', () => confirmAction('保留当前主链', '本地分支不会覆盖当前灵感。', async () => {
+          await api('/api/cloud/conflicts/' + c.id + '/resolve', {
+            resolution:'keep_remote', expected_vuid:c.current_vuid, fingerprint:c.fingerprint
+          });
+          await refreshAll();
+        })));
+      return card;
+    }
     card.appendChild(el('strong', '', '冲突 #' + c.id + ' · ' + friendlyScope(c.remote.scope) + ' · ' + c.current.title));
     const cols = el('div', 'diff-cols');
     const L = el('div', 'sub-box');
@@ -4992,6 +5109,7 @@ $('modalCancel').onclick = function () { $('modal').close(); };
 $('modalClose').onclick = function () { $('modal').close(); };
 
 /* ==================== 事件绑定 ==================== */
+$('platformExternalSettings').onclick = () => navigate('external');
 document.querySelectorAll('.nav button[data-page]').forEach(function (b) {
   b.onclick = function () { navigate(b.dataset.page); };
 });
@@ -5153,7 +5271,14 @@ $('copyCalibratePrompt').onclick = () => copyBuiltin('steward_calibrate');
 // 我的画像筛选
 $('memRetry').onclick = () => loadMemories();
 ['memScope', 'memKind', 'memActor', 'memStatus'].forEach(function (id) {
-  $(id).onchange = () => loadMemories();
+  $(id).onchange = () => {
+    if ($('memKind').value !== 'ideas') return loadMemories();
+    $('memKind').value = '';
+    resetIdeaFilters();
+    $('ideaSearch').elements.query.value = $('memQuery').value;
+    $('ideaScope').value = $('memScope').value;
+    switchPersonal('ideas');
+  };
 });
 $('memQuery').oninput = function () {
   ++state.memReqId;
@@ -5221,39 +5346,57 @@ $('importApplyBtn').onclick = async function () {
 $('inboxScanBtn').onclick = refreshInbox;
 $('inboxCopyPromptBtn').onclick = () => copyBuiltin('desktop_organize_prompt');
 function collectInboxMoves(items, cards) {
+  function pathKey(value) {
+    const path = (value || '').trim().toLowerCase().replace(/\\/g, '/')
+      .replace(/^\/\/\?\/unc\//, '//').replace(/^\/\/\?\//, '');
+    // 只折叠等价写法，保留 .. 分量交给服务端拒绝。
+    return (path.startsWith('//') ? '//' : '') + path.split('/').filter(part => part && part !== '.').join('/');
+  }
   const moves = [];
   cards.forEach(function (card) {
     const cb = card.querySelector('.inbox-cb');
     if (!cb || !cb.checked) return;
     const it = items[Number(card.dataset.index)];
     if (!it) return;
-    moves.push({
+    const dstDir = card.querySelector('.inbox-dst').value.trim();
+    const move = {
       confirmed: true,
       src_path: it.src_path,
-      dst_dir: card.querySelector('.inbox-dst').value.trim(),
+      dst_dir: dstDir,
       expected_size: it.file_size,
       expected_mtime_ns: it.mtime_ns_text,
       expected_sha256: it.sha256,
       on_conflict: card.querySelector('.inbox-conflict').value
-    });
+    };
+    if (dstDir && pathKey(dstDir) === pathKey(it.suggested_dst_dir)) {
+      move.dst_dir = it.suggested_dst_dir;
+      move.dst_mode = 'suggested';
+      move.suggested_source_id = it.suggested_source_id;
+      move.suggested_dst_identity = it.suggested_dst_identity;
+    }
+    moves.push(move);
   });
   return moves;
 }
 
 $('inboxApplyBtn').onclick = async function () {
-  if (!state.inboxData || !state.inboxData.items) return;
+  if (state.inboxApplying || !state.inboxData || !state.inboxData.items) return;
   const moves = collectInboxMoves(state.inboxData.items, Array.from(document.querySelectorAll('#inboxRows .row-card')));
   if (!moves.length) return;
+  state.inboxApplying = true;
   $('inboxApplyBtn').disabled = true;
   $('inboxResults').textContent = '正在安全校验并移动…';
   try {
     const res = await api('/api/inbox/apply', { moves: moves });
     $('inboxResults').textContent = '完成：移动 ' + res.moved + ' 个，跳过 ' + res.skipped + ' 个，失败 ' + res.failed + ' 个';
-    showToast('✓ 桌面整理执行完成（可随时一键撤销）');
+    const failed = res.items.find(it => it.status === 'failed');
+    if (failed) $('inboxResults').textContent += '。' + failed.error;
+    else showToast('✓ 桌面整理执行完成（可随时一键撤销）');
     await refreshInbox();
   } catch (err) {
     $('inboxResults').textContent = '移动失败：' + err.message;
   } finally {
+    state.inboxApplying = false;
     updateInboxApplyBtn();
   }
 };
@@ -5310,12 +5453,18 @@ $('cloudPushBtn').onclick = async function () {
   }
 };
 
-$('cloudPullBtn').onclick = async function () {
-  const chosen = $('cloudRemoteSelect').value;
+async function pullCloudSnapshot(chosen, token) {
   if (!chosen || state.cloudBusy) return;
   setCloudBusy(true);
   try {
-    const result = await api('/api/cloud/pull', {snapshot_id: chosen});
+    const body = {snapshot_id: chosen};
+    if (token) body.confirm_checkpoint = token;
+    const result = await api('/api/cloud/pull', body);
+    if (result.confirmation_required) {
+      confirmAction('写入未加密检查点并合并', result.message,
+        () => pullCloudSnapshot(chosen, result.checkpoint_token));
+      return;
+    }
     showToast(result.already_included ? '本机已包含这份快照' : result.merged ? '已合并所选分支' : '已拉取所选快照');
     await refreshAll();
   } catch (err) {
@@ -5323,7 +5472,8 @@ $('cloudPullBtn').onclick = async function () {
   } finally {
     setCloudBusy(false);
   }
-};
+}
+$('cloudPullBtn').onclick = () => pullCloudSnapshot($('cloudRemoteSelect').value);
 
 $('mdCheckBtn').onclick = async function () {
   try {
@@ -5483,19 +5633,23 @@ $('skillTrials').ontoggle = async function () {
   }
 };
 
-const externalOperationLabels = {create:'新增', revise:'修订', withdraw:'撤回'};
+const externalOperationLabels = {create:'新增', revise:'修订', withdraw:'撤回', idea:'待验证灵感'};
 
 function externalSource(item) {
   return el('span', 'tag blue', '来自 ' + item.source.display_name);
 }
 
 function renderExternalProposal(item) {
-  const payload = item.payload, target = item.target;
+  const payload = item.payload, target = item.target || {};
+  const idea = payload.operation === 'idea' || item.operation === 'idea';
+  const operation = idea ? (payload.mid ? '修订灵感' : '新增灵感') : externalOperationLabels[item.operation];
+  const scope = idea && item.scope === 'domain:ideas' ? '未归属项目' : friendlyScope(item.scope);
   const card = v3Card(item.title);
   const info = el('div', 'row wrap gap-xs');
-  info.append(externalSource(item), el('small', 'hint', externalOperationLabels[item.operation] + ' · ' + friendlyScope(item.scope)));
+  info.append(externalSource(item), el('small', 'hint', operation + ' · ' + scope));
   if (item.state === 'conflict') info.append(el('span', 'tag amber', '冲突'));
   card.append(info);
+  if (idea) card.append(el('p', 'hint', '请核对提出者和内容。采纳后只记为待验证灵感，不作为事实或立项决定。'));
   const changes = [];
   if (item.operation === 'revise' && 'title' in payload) changes.push('原标题 ' + target.current_title);
   if ('tags' in payload) changes.push('标签 ' + (payload.tags.join('、') || '清空'));
@@ -5504,7 +5658,7 @@ function renderExternalProposal(item) {
   if (payload.slot) changes.push('固定标识 ' + payload.slot);
   if (payload.reason) changes.push('理由 ' + payload.reason);
   if (changes.length) card.append(el('pre', '', changes.join('\n')));
-  if (item.operation === 'revise' && 'body' in payload && target.current_body) {
+  if ((item.operation === 'revise' || idea) && 'body' in payload && target.current_body) {
     const before = el('details');
     before.append(el('summary', '', '原正文'), el('pre', '', target.current_body));
     card.append(before);
@@ -5524,7 +5678,7 @@ function renderExternalProposal(item) {
   actions.append(accept, stewardButton('一键忽略', () => stewardAction('external_ignore', revision)));
   if (item.state === 'conflict') {
     card.append(el('p', 'hint', item.resolution_hint || '冲突提案无法一键采纳，也不可精核。请先忽略，再核对最新内容后重提。'));
-  } else {
+  } else if (!idea) {
     actions.append(stewardButton('用复核模型精核', () => stewardAction('external_refine', params)));
   }
   card.append(actions);
@@ -5608,7 +5762,7 @@ async function stewardAction(action, options, onError) {
       try {
         response = await api('/api/steward', Object.assign({action:action, confirm:true}, options));
       } catch (err) {
-        if (!external || err.code !== 'VERSION_CONFLICT') throw err;
+        if ((!external && action !== 'undo') || err.code !== 'VERSION_CONFLICT') throw err;
         conflict = err;
       }
     }
@@ -5705,6 +5859,13 @@ async function stewardAction(action, options, onError) {
     }
     const recentRows = data.recent.map(function (item) {
       const row = el('div','row wrap gap-xs');
+      if (item.action === 'idea_create') {
+        row.append(el('span', '', item.title), el('small', 'hint', ideaSummary(item)));
+        if (item.undone) row.append(el('small', 'hint', '已撤销'));
+        else if (!item.can_undo) row.append(el('small', 'hint', '已有后续变更'));
+        else if (state.overview.writable) row.append(control('一键撤销', 'undo', item));
+        return [item.time, row];
+      }
       row.appendChild(el(item.level === 'L3' ? 'mark' : 'span','',
         [fmtDate(item.time,true), actions[item.action], stewardDiagnostic(item.title)].filter(Boolean).join(' · ')));
       if (item.body) row.appendChild(el('pre','',item.body));
@@ -5959,6 +6120,211 @@ $('projectBack').onclick = () => {
   $('manageProjects').focus();
 };
 
+/* 私有灵感仅从专用入口读写，编辑以完整、固定的版本为准。 */
+let ideaRequest = 0;
+
+function ideaProjects() {
+  return activeProjectScopes().map(p => [p.scope, projectLabel(p)]);
+}
+
+function ideaVersion(item) {
+  return {mid:item.mid, expected_vuid:item.vuid, expected_meta:item.meta_revision};
+}
+
+function ideaSummary(item) {
+  const status = item.archived ? '已收起' : item.state === 'deferred' ? '已搁置' : '待验证';
+  const scope = item.scope.startsWith('domain:') ? '未归属项目' : scopeLabel(item.scope);
+  const tool = {manual:'手动', local_mcp:'本机 MCP', web_ui:'管理台', steward:'管家自动保存灵感'}[item.tool];
+  const proposer = item.proposer === 'unknown' ? '提出者待核' : item.proposer === 'ai' ? 'AI 提出，用户确认' : '用户提出';
+  return [status, scope, proposer, item.source, tool,
+    fmtDate(item.created_at, true), item.visible_to].filter(Boolean).join(' · ');
+}
+
+function ideaTags(text) {
+  return text.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+}
+
+async function writeIdea(path, payload) {
+  const generation = modalGeneration;
+  let result;
+  try {
+    result = await api(path, payload);
+  } catch (err) {
+    if (err.code === 'VERSION_CONFLICT') throw new Error('内容或授权有变化，请重新核对');
+    throw err;
+  }
+  if (generation !== modalGeneration) return;
+  const message = result.message || '已记为待验证灵感';
+  const receipt = $('ideaReceipt');
+  receipt.replaceChildren(el('span', '', [message, result.visible_to].filter(Boolean).join(' · ')));
+  if (result.status !== 'duplicate' && (!payload.action || ['defer', 'archive', 'restore'].includes(payload.action))) {
+    receipt.append(btn('撤销', () => manageIdea(result, 'undo')));
+  }
+  if (!payload.mid) resetIdeaFilters();
+  switchPersonal('ideas');
+}
+
+function editIdea(item) {
+  openModal(item ? '补充或修订灵感' : '记灵感', box => {
+    const body = el('textarea', 'textarea'), title = el('input', 'input'), tags = el('input', 'input');
+    body.rows = 6;
+    body.required = true;
+    body.value = item ? item.body : '';
+    title.value = item ? item.title : '';
+    title.placeholder = '留空由正文自动建议题名';
+    tags.value = item ? item.tags.join(', ') : '';
+    const scope = v3Select([['', '未归属项目'], ...ideaProjects()], '');
+    box.append(v3Label('内容', body), v3Label('题名（可选）', title), v3Label('标签（用逗号分隔）', tags));
+    if (!item) box.append(v3Label('项目（可选）', scope));
+    box.append(el('p', 'hint', '私有保存，可由本机管理台和获准的本机 MCP 读取。保存不会立项。'));
+    $('modalSubmit').textContent = item ? '保存修订' : '保存灵感';
+    return () => {
+      const payload = item ? ideaVersion(item) : {scope:scope.value};
+      if (title.value.trim()) payload.title = title.value.trim();
+      return writeIdea('/api/ideas/save', Object.assign(payload, {body:body.value, tags:ideaTags(tags.value)}));
+    };
+  });
+}
+
+function manageIdea(item, action) {
+  const label = {defer:'搁置', archive:'收起', restore:'恢复', undo:'撤销', adopt:'采纳为正式记录'}[action];
+  openModal(label, box => {
+    if (item.title) box.append(el('strong', '', item.title));
+    const payload = Object.assign(ideaVersion(item), {action});
+    if (action === 'adopt') {
+      const kind = v3Select([['fact', '事实'], ['decision', '决策'], ['plan', '计划']], 'fact');
+      box.append(el('p', 'hint', '将新建一条正式记录，原灵感和历史版本保留。'), v3Label('正式记录类型', kind));
+      $('modalSubmit').textContent = '确认采纳';
+      return () => writeIdea('/api/ideas/manage', Object.assign(payload, {kind:kind.value}));
+    }
+    box.append(el('p', '', action === 'undo' ? '确认撤销这条灵感最近一次变更？' : '确认' + label + '这条灵感？'));
+    $('modalSubmit').textContent = label;
+    return () => writeIdea('/api/ideas/manage', payload);
+  });
+}
+
+function ideaDetail(item, params = {}) {
+  return v3Query('/api/ideas/' + encodeURIComponent(item.mid), params);
+}
+
+async function showIdeaText(box, item, original, first) {
+  const content = el('div', 'detail-body');
+  const more = btn('继续读取');
+  const load = async (page, offset) => {
+    more.disabled = true;
+    try {
+      page = page || await ideaDetail(item, {vuid:item.vuid, original:original ? '1' : '0', offset});
+      if (original && page.unavailable_reason) {
+        box.replaceChildren(el('p', 'hint', page.unavailable_reason));
+        return;
+      }
+      if (original && !offset) {
+        const positions = (page.evidence || []).map(e => (e.role === 'assistant' ? 'AI' : '用户') + '发言 #' + e.seq);
+        box.append(el('p', 'hint', positions.length ? positions.join(' · ') : page.tool === 'web_chatgpt_memory' ? '网页直接提交的初版' : '手动保存的初版'));
+      }
+      item.body = (offset ? item.body : '') + page.body;
+      content.textContent = item.body;
+      item.truncated = page.truncated;
+      more.hidden = !page.truncated;
+      more.onclick = () => load(null, page.next_offset);
+    } catch (err) {
+      box.replaceChildren(el('p', 'hint', err.message));
+    } finally { more.disabled = false; }
+  };
+  box.replaceChildren(content, more);
+  await load(first, 0);
+}
+
+async function openIdeaDetail(box, row) {
+  await v3Load(box, async () => {
+    const item = await ideaDetail(row);
+    const text = el('div', 'stack-sm'), tools = el('div', 'row wrap gap-xs'), source = el('div', 'stack-sm');
+    box.replaceChildren(el('h3', '', item.title), el('p', 'hint', ideaSummary(item)),
+      el('p', 'hint', item.tags.join(' · ')), text, tools, source);
+    await showIdeaText(text, item, false, item);
+    tools.append(btn('回原话', () => showIdeaText(source, Object.assign({}, item), true)));
+    if (state.overview.writable) {
+      if (Number.isInteger(item.grant_generation)) {
+        tools.append(btn('授权个人网页回读', () => openModal('核对本次回读范围', panel => {
+          if (item.truncated) throw new Error('请先继续读取完整内容');
+          panel.append(el('p', 'hint', '仅授权个人网页回读当前待验证版本。撤权只能阻止后续读取。'),
+            el('strong', '', item.title), el('pre', '', item.body));
+          $('modalSubmit').textContent = '确认授权';
+          return async () => {
+            await api('/api/platforms/external', Object.assign(ideaVersion(item),
+              {action:'grant_idea', confirm:true, expected_generation:item.grant_generation}));
+            await openIdeaDetail(box, row);
+          };
+        })));
+      }
+      if (!item.archived) {
+        tools.append(btn('补充修订', () => {
+          if (item.truncated) return showToast('请先继续读取完整内容，再修订');
+          editIdea(item);
+        }, 'btn primary sm'));
+        if (item.state !== 'deferred') tools.append(btn('搁置', () => manageIdea(item, 'defer')));
+        tools.append(btn('收起', () => manageIdea(item, 'archive')));
+      }
+      if (item.archived || item.state === 'deferred') tools.append(btn('恢复', () => manageIdea(item, 'restore')));
+      tools.append(btn('撤销', () => manageIdea(item, 'undo')));
+      if (!item.archived) tools.append(btn('采纳为正式记录', () => manageIdea(item, 'adopt')));
+    }
+    const history = el('details', 'stack-sm');
+    history.append(el('summary', '', '版本历史'));
+    const actions = {create:'记灵感', revise:'修订', defer:'搁置', archive:'收起', restore:'恢复', undo:'撤销'};
+    for (const version of item.history) {
+      const preview = el('div', 'stack-sm');
+      const label = ['v' + version.rev, fmtDate(version.created_at, true), actions[version.reason], version.title];
+      history.append(btn(label.filter(Boolean).join(' · '),
+        () => showIdeaText(preview, {mid:item.mid, vuid:version.vuid}, false)), preview);
+    }
+    box.append(history);
+    if (item.suggestions && item.suggestions.length) {
+      box.append(el('p', 'hint', '相似灵感（仅供参考） · ' + item.suggestions.map(s => s.title).join('、')));
+    }
+  });
+}
+
+async function loadIdeas(offset = 0, params) {
+  const id = ++ideaRequest, box = $('ideaResults'), more = $('ideaMore');
+  more.hidden = true;
+  if (!params) {
+    params = {};
+    for (const [name, value] of new FormData($('ideaSearch'))) {
+      if (value.trim()) params[name] = name === 'tags' ? ideaTags(value).join(',') : value.trim();
+    }
+    box.textContent = '正在查找…';
+  }
+  try {
+    const data = await v3Query('/api/ideas', Object.assign({}, params, {offset}));
+    if (id !== ideaRequest) return;
+    if (!offset) box.replaceChildren(el('p', 'hint', data.total ? '共 ' + data.total + ' 条灵感' : '没有符合条件的灵感'));
+    for (const item of data.items) {
+      const entry = el('details', 'card compact'), summary = el('summary'), detail = el('div', 'stack-sm');
+      summary.append(el('strong', '', item.title), el('span', 'hint', ideaSummary(item)), el('span', '', item.summary));
+      entry.append(summary, detail);
+      entry.ontoggle = () => {
+        if (entry.open) openIdeaDetail(detail, item);
+        else detail.replaceChildren();
+      };
+      box.append(entry);
+    }
+    more.hidden = data.next_offset == null;
+    more.onclick = () => loadIdeas(data.next_offset, params);
+  } catch (err) {
+    if (id === ideaRequest) box.replaceChildren(el('p', 'hint', err.message));
+  }
+}
+
+function resetIdeaFilters() {
+  $('ideaSearch').reset();
+  $('ideaScope').value = '';
+}
+
+$('ideaSearch').onsubmit = event => { event.preventDefault(); return loadIdeas(); };
+$('resetIdeas').onclick = () => { resetIdeaFilters(); return loadIdeas(); };
+$('addIdea').onclick = $('entryAddIdea').onclick = () => editIdea();
+
 function switchPersonal(tab) {
   state.personal = tab;
   const buttons = Array.from(document.querySelectorAll('[data-personal]'));
@@ -5969,6 +6335,17 @@ function switchPersonal(tab) {
     $(button.getAttribute('aria-controls')).hidden = !active;
   }
   if (!state.overview.csrf_token) return;
+  $('addIdea').hidden = $('entryAddIdea').hidden = !state.overview.writable;
+  if (tab === 'entries' || tab === 'ideas') {
+    const selector = $('ideaScope');
+    v3Select([['', '全部项目与未归属'], ['domain:ideas', '未归属项目'], ...ideaProjects()], selector.value, selector);
+  }
+  if (tab === 'ideas') loadIdeas();
+  else {
+    ++ideaRequest;
+    $('ideaResults').replaceChildren();
+    $('ideaReceipt').replaceChildren();
+  }
   if (tab === 'about') loadAboutMe();
   if (tab === 'archive') loadArchive();
   if (tab === 'entries') loadMemories();
@@ -6055,11 +6432,12 @@ function renderChapters(box, data, includeDeleted, hit = null) {
   const directory = el('div', 'stack-sm');
   const params = {action:'chapter', cid:data.conversation.cid, include_deleted:includeDeleted,
     revision:data.conversation.revision};
-  function addChapter(chapter, matched = false) {
+  function addChapter(chapter, matched = false, anchor = null) {
     const details = el('details', 'sub-box'), text = el('div', 'stack-sm');
     const title = (matched ? '匹配章节 · ' : '') + (chapter.heading || '章节 ' + chapter.seq);
-    details.append(el('summary', '', title), text);
-    const selection = Object.assign({chapter_seq:chapter.seq}, params);
+    details.append(el('summary', '', anchor ? '定位第 ' + anchor + ' 条消息及下文' : title), text);
+    const selection = Object.assign(anchor ? {around_turn:anchor, offset:anchor - hit.start_seq}
+      : {chapter_seq:chapter.seq}, params);
     let lastText, lastSeq;
     function appendTurns(page) {
       for (const turn of page.turns) {
@@ -6093,7 +6471,12 @@ function renderChapters(box, data, includeDeleted, hit = null) {
   }
   if (data.chapters.length) {
     box.append(directory);
-    if (hit && hit.chapter_seq) addChapter({seq:hit.chapter_seq, heading:hit.heading}, true);
+    if (hit && hit.chapter_seq) {
+      const chapter = {seq:hit.chapter_seq, heading:hit.heading};
+      const anchor = hit.around_turn || (hit.matched_turns && hit.matched_turns[0].seq);
+      if (anchor > hit.start_seq) addChapter(chapter, true, anchor);
+      addChapter(chapter, true);
+    }
     appendChapters(data);
   } else {
     box.append(el('p', 'hint', '这场对话暂无可读原文'));
@@ -6116,6 +6499,8 @@ function renderArchiveList(box, items, editable, includeDeleted = false, append 
     const setTitle = title => {
       item.title = title;
       summary.textContent = [title || '未命名对话', platform, fmtDate(item.updated_at, true),
+        item.activity_at ? '期间有活动 ' + fmtDate(item.activity_at, true) + ' · 章节 ' + item.chapter_seq : '',
+        item.coverage_gap ? '采集不全，旧副本待核' : '',
         source ? '匹配' + source + ' · 章节 ' + item.chapter_seq : '',
         item.status === 'hidden_deleted' ? '已删除' : ''].filter(Boolean).join(' · ');
     };
@@ -6448,12 +6833,16 @@ function renderStewardGroups(data) {
       const lastFailure = stewardDiagnostic(failure && failure.message);
       card.append(stewardStatus(Object.assign({}, item, {backlog:0, reason:''})));
       card.append(el('p', 'hint', [item.enabled && progress.paused ? '已暂停' : '',
-        '已覆盖 ' + (progress.covered || 0),
+        '完整覆盖 ' + (progress.fully_covered == null ? progress.covered || 0 : progress.fully_covered),
         '待处理 ' + (typeof progress.pending === 'number' ? progress.pending : item.backlog || 0),
-        progress.pending_review ? '待复核 ' + progress.pending_review +
-          (data.models && data.models.L3 && data.models.L3.enabled ? '' : '（需开启复核模型）') : '',
+        progress.pending_review ? '待复核 ' + progress.pending_review : '',
         failed > 0 ? '异常 ' + failed : ''].filter(Boolean).join(' · ')));
       const actions = el('div', 'row wrap gap-xs');
+      for (const [label, point] of [['最早缺口', progress.earliest_gap], ['最近成功', progress.latest_success]]) {
+        if (point) card.append(el('p', 'hint', label + ' · ' + point.cid.slice(0, 8) + ' · 第 ' +
+          point.chapter + ' 章 · 消息 ' + point.start_seq + '–' + point.end_seq +
+          (point.error_code ? ' · ' + point.error_code : '')));
+      }
       if (item.enabled) actions.append(stewardButton(progress.paused ? '继续深度回顾' : '暂停深度回顾', () =>
         stewardAction(progress.paused ? 'dreaming_resume' : 'dreaming_pause')));
       if (failed > 0) actions.append(stewardButton('重试异常项', () => stewardAction('dreaming_retry_failed')));
@@ -6708,12 +7097,12 @@ async function loadBackupStatus() {
     technical.append(el('summary', '', '技术详情'), el('p', 'hint', '当前已记录的遗忘序号 ' + data.clock));
     box.replaceChildren(el('p', '', !data.configured ? '请选择云盘目录' : data.backed_up
       ? '已有加密备份' : '尚无加密备份'), technical);
-    if (auto.directory && !auto.enabled) box.append(el('p', 'hint', '加密自动备份已暂停，输入口令即可重新开启。'));
+    if (auto.directory && !auto.enabled) box.append(el('p', 'hint', '加密换机自动备份已暂停，输入口令即可重新开启。暂停不影响另行配置的未加密兼容快照。'));
     if (auto.enabled) {
       box.append(el('p', 'hint', '自动备份已开启 · 上次成功 ' + fmtDate(auto.last_success, true) +
         (auto.directory === data.directory ? '' : ' · 仍在使用 ' + auto.directory)),
         btn('暂停加密自动备份', async () => {
-          try { await v3Post('/api/archive-backup', 'pause_auto'); await loadBackupStatus(); }
+          try { await v3Post('/api/archive-backup', 'pause_auto'); await loadBackupStatus(); await loadCloud(); }
           catch (err) { showToast(err.message); }
         }));
       if (auto.failed) box.append(el('p', 'alert warn', '上次自动备份失败，请核对目录和解锁状态。'));
@@ -6775,10 +7164,28 @@ $('backupForm').onsubmit = event => {
     if (report.ok !== false && secret.value === (opts.secret || '')) secret.value = '';
     box.replaceChildren(el('p', '', report.ok === false ? report.message : names[action] + '已完成'));
     if (report.schedule_error) box.replaceChildren(el('p', 'alert warn', '加密备份已保存，自动备份未能开启。请保管好恢复码。'));
+    if (report.verified_recovery === false) box.append(el('p', 'alert warn', '恢复演练未通过完整性核验。'));
+    if (report.cache_reason) {
+      const counts = report.omitted_caches;
+      const skipped = counts ? '未备份提炼批次 ' + counts.dream_batch + ' 条、模型摘录 ' + counts.dream_extract + ' 条。'
+        : '旧备份未统计跳过的缓存条数。';
+      box.append(el('p', 'hint', skipped + report.cache_reason));
+    }
+    if (report.skipped && report.skipped.length) {
+      const reasons = {memory:'记忆含敏感内容', conversation:'会话含敏感内容', sensitive_file:'敏感文件',
+        oversize:'附件过大', memory_change_without_memory:'缺少原件的分支变更'};
+      const counts = new Map();
+      for (const key of report.skipped) counts.set(key, (counts.get(key) || 0) + 1);
+      const details = Array.from(counts, ([key, n]) => (reasons[key] || key) + ' ' + n + ' 项');
+      box.append(el('p', 'alert warn', '未备份项目包括' + details.join('、') + '。'));
+    }
+    if (report.missing && report.missing.length) box.append(el('p', 'alert warn',
+      '旧备份缺少' + report.missing.map(k => k === 'memory_change' ? '记忆变更记录' : k).join('、') + '。'));
     if (report.recovery_code) box.append(el('strong', '', '请离线保管恢复码'), el('pre', '', report.recovery_code),
       btn('收起恢复码', () => box.replaceChildren(), 'btn ghost sm'));
     if (action === 'restore' && report.ok) box.append(el('p', '', '使用恢复目录启动管理台后，可在此处重绑项目。'));
     await loadBackupStatus();
+    if (action === 'start_auto') await loadCloud();
   });
 };
 

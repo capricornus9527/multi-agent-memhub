@@ -785,8 +785,8 @@ class RoundtableStore:
     def get_appearance(self):
         if not self.path.exists():
             return _appearance({})
-        # 复用严格读的空闲库与活跃 WAL 两条路径。只用本实例的 path 和 read，避免 GET 新建边车。
-        with Database.read_strict(self) as db:
+        # 避免空闲库 GET 新建边车。圆桌版本由 _read_appearance 校验。
+        with Database.strict_snapshot(self.path, self.read) as db:
             return _read_appearance(db)
 
     def default_relay_meeting(self, current):

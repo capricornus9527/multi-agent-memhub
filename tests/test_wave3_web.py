@@ -341,9 +341,18 @@ class WriteTests(WebCase):
         self.assertEqual(promoted["mid"], result["mid"])
         self.assertEqual(promoted["visibility"], "private")
         self.assertEqual(promoted["scope"], "domain:playbook")
-        for field in ("kind", "slot", "title", "body", "tags", "importance", "pinned"):
+        for field in ("kind", "slot", "title", "body", "tags", "importance"):
             self.assertEqual(promoted[field], body[field])
+        # 归档原件相当于移动。保留原件的约束等级，不能借升格顺带置顶。
+        self.assertEqual((promoted["constraint_level"], promoted["pinned"]), ("none", 0))
         self.assertTrue(self.hub.timeline(mid=self.mid)["items"][0]["archived_at"])
+
+    def test_promotion_without_archiving_allows_explicit_pin(self):
+        result = self.api(self.promote, dict(self.options, pinned=True))
+        promoted = self.hub.timeline(mid=result["mid"])["items"][0]
+        self.assertEqual((promoted["constraint_level"], promoted["pinned"]), ("core", 1))
+        source = self.hub.timeline(mid=self.mid)["items"][0]
+        self.assertEqual((source["archived_at"], source["pinned"]), (None, 0))
 
 
 class OutboundTests(WebCase):
@@ -625,18 +634,27 @@ class ConsoleTests(WebCase):
                  dict(action="handoff", scope="demo", task="next", body="私有交接", pinned=True,
                       visibility="private"),
                  dict(action="promote", source_mid=record["mid"], target_scope="domain:demo")]
-        reports = self.api(PREVIEW, items)["items"]
         js = request(self.server.url, target="/assets/app.js", headers=self.auth)[2].decode()
         fn = js[js.index("function buildImportProposal"):js.index("function renderImportRows")]
-        proposals = run_dialog_script(
-            fn + "const result = " + json.dumps(reports) + ".map(buildImportProposal);"
-        )
-        for item in proposals[:2]:
+
+        def preview(entries):
+            reports = self.api(PREVIEW, entries)["items"]
+            return run_dialog_script(fn + "const result = " + json.dumps(reports) + ".map(buildImportProposal);")
+
+        proposals = preview(items)
+        for item in proposals:
             self.assertEqual((item["expected_visibility"], item["visibility"]), ("private", "private"))
-        self.assertEqual(proposals[2]["expected_visibility"], "private")
         other = Service(self.root, initialize=False)
         confirm_share(other, record["mid"])
-        promoted, updated, continued = self.api(APPLY, [proposals[2], *proposals[:2]])["results"]
+        # 只改共享属性也会使旧确认失效。分别验证两条受影响的建议，避免误提交独立的交接。
+        for proposal in (proposals[2], proposals[0]):
+            self.assertEqual(self.api(APPLY, [proposal], status=409)["code"], "VERSION_CONFLICT")
+        self.assertEqual(other.verify()["versions"], 2)
+        fresh = preview([dict(item, visibility="private") for item in items])
+        for i in (0, 2):
+            self.assertEqual(fresh[i]["expected_vuid"], proposals[i]["expected_vuid"])
+            self.assertNotEqual(fresh[i]["expected_meta"], proposals[i]["expected_meta"])
+        promoted, updated, continued = self.api(APPLY, [fresh[2], *fresh[:2]])["results"]
         self.assertEqual([r["visibility"] for r in (promoted, updated, continued)],
                          ["private", "private", "private"])
         self.assertEqual(other.timeline(mid=task["mid"])["items"][0]["pinned"], 1)

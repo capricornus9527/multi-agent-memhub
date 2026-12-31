@@ -17,6 +17,25 @@ def _unavailable():
     raise HubError("NOT_CONFIGURED", "档案来源不可达、身份变化或枚举不完整")
 
 
+def _owner_error():
+    raise HubError("OWNER_UNVERIFIED", "来源所有者不明、混杂或发生变化，已暂停采集")
+
+
+def _owner(*rows):
+    """只接受宿主的稳定标识，不使用当前显示名、目录或登录凭证。"""
+    owners = []
+    for row in rows:
+        for name in ("owner_id", "ownerId", "account_id", "accountId"):
+            if name in row:
+                value = row[name]
+                if not isinstance(value, str) or not value.strip():
+                    _owner_error()
+                owners.append(value)
+    if len(set(owners)) > 1:
+        _owner_error()
+    return owners[0] if owners else None
+
+
 def _id(value):
     if not isinstance(value, str) or not value.strip():
         _unavailable()
@@ -41,14 +60,14 @@ def _message(turns, role, content, timestamp):
 
 
 def _record(key, turns, *, title=None, cwd=None, created=None, updated=None, model=None,
-            origin="user", archived=False, **meta):
+            origin="user", archived=False, owner=None, **meta):
     if any(v is not None and not isinstance(v, str) for v in (title, cwd, model)):
         _unavailable()
     return dict(external_id=_id(key), cwd=cwd or None, origin_kind=origin, title_raw=title or "",
                 created_at=created or (turns[0]["created_at"] if turns else None),
                 updated_at=updated or (turns[-1]["created_at"] if turns else None) or created,
                 model_observed=model or None, meta_json=meta, turns=turns,
-                status="archived" if archived else "active")
+                status="archived" if archived else "active", **({"owner_id": owner} if owner else {}))
 
 
 def _pages(client, method, *, check=lambda: None, **params):
@@ -66,9 +85,13 @@ def _pages(client, method, *, check=lambda: None, **params):
             yield row
         cursor = result.get("nextCursor")
         if cursor is None:
+            if result.get("hasMore") or result.get("hasNextPage"):
+                raise HubError("PARTIAL_SNAPSHOT", "宿主仍有后续页却没有提供游标")
             return
-        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+        if not isinstance(cursor, str) or not cursor:
             _unavailable()
+        if cursor in cursors:
+            raise HubError("REPEATED_CURSOR", "宿主游标重复，无法确认完整性")
         cursors.add(cursor)
         params["cursor"] = cursor
 
@@ -92,32 +115,44 @@ def _codex_origin(row):
     return "user"
 
 
-def collect_codex(client, *, check=lambda: None):
+def collect_codex(client, *, check=lambda: None, require_owner=False, expected_owner=None):
     """归档和未归档各有游标，移动中重复的会话不能构成完整枚举。"""
-    seen = set()
+    seen, listing, owners = set(), [], set()
     kinds = ["cli", "vscode", "appServer", "exec", "subAgent", "subAgentReview",
              "subAgentCompact", "subAgentThreadSpawn", "subAgentOther", "unknown"]
     for archived in (False, True):
-        for row in _pages(client, "thread/list", modelProviders=[], currentAccountOnly=False,
+        for row in _pages(client, "thread/list", modelProviders=[], currentAccountOnly=require_owner,
                           sourceKinds=kinds, archived=archived, limit=64, check=check):
             key = _id(row.get("id"))
             if key in seen:
                 _unavailable()
             seen.add(key)
-            turns = []
-            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
-                item = entry.get("item", entry)
-                if not isinstance(item, dict):
-                    _unavailable()
-                role = {"userMessage": "user", "agentMessage": "assistant"}.get(item.get("type"))
-                timestamp = item.get("createdAt") or entry.get("createdAt") or entry.get("timestamp")
-                _message(turns, role, item.get("text") if role == "assistant" else item.get("content"), timestamp)
-            turns.reverse()
-            yield _record(key, turns, title=row.get("name") or (row.get("preview") or "")[:256],
-                          cwd=row.get("cwd"), created=row.get("createdAt"), updated=row.get("updatedAt"),
-                          model=row.get("model"), origin=_codex_origin(row), archived=archived,
-                          parentThreadId=row.get("parentThreadId"), ephemeral=bool(row.get("ephemeral")),
-                          originator=row.get("originator"))
+            owner = _owner(row)
+            if require_owner and not owner and _codex_origin(row) in ("machine", "subagent"):
+                continue
+            owners.add(owner)
+            if (require_owner and not owner or len(owners) > 1
+                    or expected_owner and hashlib.sha256(compact(owner).encode()).hexdigest() != expected_owner):
+                _owner_error()
+            listing.append((key, archived, row, owner))
+    # 先确认整个目录归属，不能遇到另一账号前先读取一部分正文。
+    for key, archived, row, owner in listing:
+        turns = []
+        for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
+            item = entry.get("item", entry)
+            if not isinstance(item, dict):
+                _unavailable()
+            if _owner(entry, item) not in (None, owner):
+                _owner_error()
+            role = {"userMessage": "user", "agentMessage": "assistant"}.get(item.get("type"))
+            timestamp = item.get("createdAt") or entry.get("createdAt") or entry.get("timestamp")
+            _message(turns, role, item.get("text") if role == "assistant" else item.get("content"), timestamp)
+        turns.reverse()
+        yield _record(key, turns, title=row.get("name") or (row.get("preview") or "")[:256], owner=owner,
+                      cwd=row.get("cwd"), created=row.get("createdAt"), updated=row.get("updatedAt"),
+                      model=row.get("model"), origin=_codex_origin(row), archived=archived,
+                      parentThreadId=row.get("parentThreadId"), ephemeral=bool(row.get("ephemeral")),
+                      originator=row.get("originator"))
 
 
 def _workspace(raw):
@@ -160,7 +195,7 @@ def collect_antigravity(db_path, *, check=lambda: None):
                 _unavailable()
             child = row.get("parent_conversation_id") or int(row.get("nesting_depth") or 0) > 0
             sessions[key] = _record(
-                key, [], cwd=_workspace(row.get("workspace_uris") or row.get("cwd")),
+                key, [], cwd=_workspace(row.get("workspace_uris") or row.get("cwd")), owner=_owner(row),
                 title=row.get("title") or row.get("summary"),
                 created=row.get("created_at") or row.get("creation_time") or row.get("create_time"),
                 updated=row.get("last_user_input_time") or row.get("updated_at") or row.get("last_modified_time"),
@@ -173,6 +208,8 @@ def collect_antigravity(db_path, *, check=lambda: None):
             if key not in sessions:
                 sessions[key] = _record(key, [], origin="unknown", title=chunk.get("title"))
             row = sessions[key]
+            if _owner(chunk) not in (None, _owner(row)):
+                _owner_error()
             if chunk["archived"] in (True, "1", "true"):
                 row["status"] = "archived"
             for role, field in (("user", "user_body"), ("assistant", "agent_body")):
@@ -190,6 +227,7 @@ def _entries(directory, suffix, *, check=lambda: None):
 
 def _workbuddy(file, *, check=lambda: None):
     session = title = cwd = model = created = updated = parent = None
+    owner = None
     turns, parents = [], []
     with file.open(encoding="utf-8-sig") as stream:
         for line in stream:
@@ -203,6 +241,10 @@ def _workbuddy(file, *, check=lambda: None):
             data = row.get("data") or row.get("meta") or {}
             if not isinstance(data, dict):
                 data = {}
+            claimed = _owner(row, data)
+            if owner and claimed and owner != claimed:
+                _owner_error()
+            owner = claimed or owner
             if key := row.get("sessionId") or data.get("sessionId"):
                 if session and session != key:
                     _unavailable()
@@ -221,6 +263,8 @@ def _workbuddy(file, *, check=lambda: None):
                 message = row.get("message") or data.get("message") or (data if "role" in data else row)
                 if not isinstance(message, dict):
                     _unavailable()
+                if _owner(message) not in (None, owner):
+                    _owner_error()
                 provider = message.get("providerData") or row.get("providerData") or data.get("providerData") or {}
                 if isinstance(provider, dict):
                     model = provider.get("model") or model
@@ -229,7 +273,8 @@ def _workbuddy(file, *, check=lambda: None):
                     parents.append(row.get("parentId") or message.get("parentId"))
     if not turns and not session and not title:
         _unavailable()
-    return _record(session or file.stem, turns, title=title, cwd=cwd, model=model, created=created, updated=updated,
+    return _record(session or file.stem, turns, title=title, cwd=cwd, model=model, created=created,
+                   updated=updated, owner=owner,
                    origin="subagent" if parent else "user", parentId=parent, message_parents=parents)
 
 
@@ -304,7 +349,7 @@ def _dsh_record(data, fallback):
             _time(stamp)
     return _record(key, turns, cwd=cwd if isinstance(cwd, str) else None, created=created, updated=updated,
                    title=title if isinstance(title, str) else None, model=model if isinstance(model, str) else None,
-                   origin="subagent" if child else "user", full_text_available=False)
+                   origin="subagent" if child else "user", full_text_available=False, owner=_owner(identity, record))
 
 
 def _dsh_file(file):
@@ -313,7 +358,11 @@ def _dsh_file(file):
         if record is not None:
             compact(record).encode("utf-8")
         return record
-    except (OSError, ValueError, RecursionError, HubError):
+    except HubError as exc:
+        if exc.code == "OWNER_UNVERIFIED":
+            raise
+        return None
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -372,7 +421,7 @@ class _Snapshot:
 
 @contextmanager
 def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=lambda: None, check=lambda: None,
-                   cancel_event=None):
+                   cancel_event=None, expected_owner=None):
     """退出上下文后，快照的 complete 才能用于判断是否可确认缺失。"""
     runtime = hub.runtime
     if path is None:
@@ -384,7 +433,8 @@ def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=la
                                          isolated=runtime.isolated, scratch_root=hub.db.directory,
                                          cancel_event=cancel_event) as client:
             signature, complete = _codex_identity(client)
-            yield _Snapshot(signature, collect_codex(client, check=check), complete)
+            yield _Snapshot(signature, collect_codex(client, check=check, require_owner=True,
+                                                     expected_owner=expected_owner), complete)
             check()
             if _codex_identity(client) != (signature, complete):
                 _unavailable()

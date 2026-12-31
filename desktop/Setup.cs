@@ -53,7 +53,7 @@ internal sealed class Setup : DpiForm
             description.Text = upgrade ? "检测到已有忆桥。升级保留全部个人资料，请先从托盘退出旧管理台。" :
                                          "仅为当前用户安装，个人记忆单独保存在用户资料目录。";
             status.Text = "管理台默认每天向 GitHub 查询公开版本信息，可在设置中关闭。"
-                + (upgrade ? "旧版 MCP 可继续运行，升级后请重新启动对应客户端。" : "安装后也可从开始菜单打开。");
+                + (upgrade ? "主库升级需独占，请先退出所有 MCP 宿主和旧版客户端。" : "安装后也可从开始菜单打开。");
         };
         path.TextChanged += delegate { showPlan(); };
         showPlan();
@@ -134,7 +134,7 @@ internal sealed class Setup : DpiForm
         bool flat = !File.Exists(pointer) && File.Exists(legacy);
         if (flat) {
             var old = InstallLayout.Read(Path.Combine(target, "MANIFEST.json"));
-            InstallLayout.CheckSchema(old);
+            InstallLayout.CheckSchema(old, upgradeSource: true);
             var files = (Dictionary<string, object>)old["files"];
             foreach (string name in new[] {"MemoBridge.exe", "runtime/python.exe", "hub.py"})
                 if (InstallLayout.Get(files, name) != InstallLayout.Hash(InstallLayout.Plain(Path.Combine(target, name.Replace('/', '\\')))))
@@ -153,7 +153,7 @@ internal sealed class Setup : DpiForm
                 if (!File.Exists(InstallLayout.Plain(Path.Combine(current, "MANIFEST.json"))) ||
                     !File.Exists(InstallLayout.Plain(Path.Combine(current, "hub.py"))))
                     throw new IOException("找不到可升级的忆桥版本，请检查原安装位置。");
-                InstallLayout.CheckSchema(InstallLayout.Read(Path.Combine(current, "MANIFEST.json")), true);
+                InstallLayout.CheckSchema(InstallLayout.Read(Path.Combine(current, "MANIFEST.json")), true, upgradeSource: true);
                 if (new Version(active.Substring(1)) > new Version(version.Substring(1)))
                     throw new IOException("当前版本更新，请保留现有安装。");
             }

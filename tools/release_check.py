@@ -19,13 +19,12 @@ if not __package__:
     sys.path.insert(0, str(ROOT))
 
 from memhub.roundtable.web_api import AVATAR_FILES
-from memhub.coordination import check_schema
+from memhub.coordination import check_schema, schema_declaration
 from memhub.models import HubError
 from runpy import run_path
 _version = run_path(str(ROOT / "memhub/version.py"))
 VERSION, CHANNEL = _version["VERSION"], _version["CHANNEL"]
-COMPATIBILITY = dict(data_schema_min=5, data_schema_max=5, requires_exclusive_upgrade=False,
-                     schema_version=5, archive_schema_version=1)
+COMPATIBILITY = schema_declaration()
 # 源码清单也检查本文件，避免定义本身含有完整哨兵。运行时仍逐字节拒绝同一标记。
 CANARY = b"MEMHUB_PRIVATE_" + b"RELEASE_CANARY"
 _MAX = 8 * 1024 * 1024
@@ -64,9 +63,9 @@ FILES = frozenset({
     "hub.py", "README.md", "LICENSE", "THIRD-PARTY.md", "HISTORY.md", "创建管理台快捷方式.ps1", "memhub/schema.sql",
     "docs/DESIGN.md", "docs/USAGE.md", "docs/STEWARD_PLAYBOOK.md", "docs/V1-GUIDE.md", "docs/V1-NOTES.md",
     "memhub/archive_schema.sql", "tools/mb_agent_bridge.py",
-    *_py("memhub", """__init__ about_me archive archive_backup archive_collectors archive_index briefing dreaming title_patrol
-        budget catalog cli cloud cloud_devices cloud_history config consolidation context_pack
-        coordination db evidence external_agent history history_sources importer inbox installation launcher lineage local_state
+    *_py("memhub", """__init__ about_me archive archive_backup archive_collectors archive_index briefing dreaming dream_store dream_reference dream_writeback dream_ideas title_patrol
+        budget catalog changes cli cloud cloud_devices cloud_history config consolidation context_pack
+        coordination db eligibility evidence external_agent external_ideas history history_sources ideas importer inbox installation launcher lineage local_state
         markdown mcp_server migration migration_db migration_files migration_snippets models pet_component pet_install pet_process platforms
         model_catalog host_readers workbuddy_records patrols platform_sync rules_writer skills skill_validation
         portable prompt_drift prompts receipts retention scope search service steward sync tunnel_manager updates version web"""),
@@ -99,7 +98,8 @@ def _local(path, *, workspace=False, test_file=False, read_pet=False):
     parts = path.relative_to(ROOT).parts
     _require((len(parts) > 1 and parts[0].startswith(".test-")) or (workspace and "/".join(parts) in FILES)
              or (read_pet and parts == ("dist", "MemoBridge-pet.zip"))
-             or (test_file and len(parts) == 2 and parts[0] == "tests" and path.suffix == ".py"),
+             or (test_file and path.suffix == ".py"
+                 and (parts[:-1] == ("tests",) or parts == ("tests", "worktree", "sitecustomize.py"))),
              "非隔离目录", path.name)
     current = ROOT
     for part in parts:
@@ -191,8 +191,8 @@ def _verify(path, component):
                 text = data.decode("utf-8-sig")
                 # 检查归档内的实际版本声明，不执行待发布的 Python 或 SQL。
                 if name == "memhub/db.py":
-                    _require(re.findall(r"(?m)^SCHEMA_VERSION\s*=\s*(\d+)\s*$", text) == ["5"],
-                             "主库 Schema 必须保持 5", name)
+                    _require(re.findall(r"(?m)^SCHEMA_VERSION\s*=\s*(\d+)\s*$", text) == ["6"],
+                             "主库 Schema 必须保持 6", name)
                 elif name == "memhub/archive_schema.sql":
                     _require(re.findall(r"(?i)\bPRAGMA\s+user_version\s*=\s*(\d+)\s*;", text) == ["1"],
                              "档案库 Schema 必须保持 1", name)
@@ -247,7 +247,7 @@ def _manifest(value, *, component=None):
     except HubError as exc:
         raise ValueError("Schema 声明与兼容准备版不符") from exc
     _require((value["data_schema_min"], value["data_schema_max"], value.get("schema_version"),
-              value.get("archive_schema_version")) == (5, 5, 5, 1), "Schema 冻结范围不符", "MANIFEST.json")
+              value.get("archive_schema_version")) == (6, 6, 6, 1), "Schema 冻结范围不符", "MANIFEST.json")
     return (json.dumps(value, sort_keys=True, ensure_ascii=False, indent=2) + "\n").encode()
 
 

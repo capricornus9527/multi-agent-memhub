@@ -170,14 +170,26 @@ def evidence_json(items):
             invalid("证据必须为对象")
         line(item.get("kind"), "kind", 64)
         line(item.get("ref"), "ref", 1024)
+        session = item["kind"] in ("session", "session_revision")
+        if ("confirmed_by_seq" in item) != ("confirmed_by_role" in item):
+            invalid("确认发言需要同时给出序号和角色")
         for key, value in item.items():
-            if key in ("start_line", "end_line"):
+            if session and key in ("seq", "confirmed_by_seq"):
+                if type(value) is not int or not 1 <= value <= 2**31 - 1:
+                    invalid("证据发言序号无效")
+            elif session and key in ("role", "proposer", "confirmed_by_role"):
+                if value not in ("user", "assistant"):
+                    invalid("证据发言角色无效")
+            elif key in ("start_line", "end_line"):
                 if type(value) is not int or not 1 <= value <= 2**31 - 1:
                     invalid("证据行号无效")
             elif key not in ("kind", "ref", "digest", "snippet_hash", "revision"):
                 invalid("未知证据字段")
             else:
                 line(value, key, 1024)
+        if "confirmed_by_seq" in item and (not {"seq", "role"} <= item.keys()
+                                          or item["confirmed_by_seq"] <= item["seq"]):
+            invalid("确认引用必须定位在提议发言之后")
     return compact(items)
 
 

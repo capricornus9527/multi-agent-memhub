@@ -231,7 +231,9 @@ class V12WebTests(WebCase):
         html = page.decode("utf-8")
         for copy in ("查看已删除或已排除档案", r'placeholder="例如：D:\Downloads\chatgpt-export.zip"',
                      "☁️ 云盘同步与备份", "加密换机备份", "普通云盘快照同步（未加密）",
-                     "活跃数据库始终留在本机，推送的是未加密的不可变快照（含私有记忆）；如需端到端加密换机，请使用上方「加密换机备份」",
+                     "活跃数据库始终留在本机", "推送的兼容快照不可变、未加密，可能包含私有记忆",
+                     "如需端到端加密，请使用上方「加密换机备份」", "暂停上方加密换机自动备份不会暂停兼容快照",
+                     "拉取合并前如需写入含私有记忆的检查点，会先请你确认",
                      "预期最低遗忘序号（选填，新机防旧备份回滚）", 'name="expected_clock"', "全部条目"):
             self.assertTrue(copy in html, copy)
         result = cockpit_script("""

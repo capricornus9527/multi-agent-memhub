@@ -61,6 +61,15 @@ class StewardChanges(HubCase):
     def configure(self):
         self.run_as("configure", scopes=["项目", "global"], confirm=True)
 
+    def test_project_ideas_are_not_regular_patrol_items(self):
+        scope = self.hub.create_project("潮汐")["scope"]
+        self.hub.idea_save("能否用潮位变化预测盐度？", scope=scope)
+        self.run_as("configure", scopes=[scope], confirm=True)
+        self.assertEqual(self.run_as("check")["items"], [])
+        patrol = self.run_as("patrol", confirm=True)
+        self.assertEqual(patrol["checks"], {})
+        self.assertEqual(patrol["recent"], [])
+
     def keep(self, page):
         choices = [dict(mid=item["mid"], action="keep") for item in page["items"]]
         return self.run_as("apply", review_id=page["review_id"], items=choices, confirm=True)

@@ -11,6 +11,8 @@ import stat
 import time
 import uuid
 
+from . import changes
+from .ideas import ordinary_sql
 from .config import data_path
 from .db import file_lock
 from .markdown import BEGIN, digest, fields, header, parse, relative_path, render, render_index
@@ -95,12 +97,12 @@ def _merge(base, db, file):
     return {k: db[k] if file[k] == base[k] else file[k] for k in base}, conflicts
 
 
-_ROWS = """
+_ROWS = f"""
 SELECT m.mid, m.scope, m.kind, m.slot, v.vid, v.vuid, v.title, v.tags_json, v.body,
        s.base_vid, coalesce(s.header_vid,s.base_vid) header_vid,
        s.file_hash, c.id blocked, c.base_vid frozen_header, c.db_vid frozen_db,
        o.vid pending, i.mid recovering
-FROM memory m JOIN current_version v USING(mid)
+FROM memory m JOIN current_version v ON v.mid=m.mid AND {ordinary_sql()}
 LEFT JOIN md_state s USING(mid)
 LEFT JOIN md_conflict c ON c.mid=m.mid AND c.resolved_at IS NULL
 LEFT JOIN md_outbox o ON o.mid=m.mid
@@ -152,6 +154,8 @@ class Sync:
         fault("conflict_saved")
 
     def _remember(self, mid, vid, file_hash, header_vid=None, *, intent=None):
+        resolving = intent is not None and intent["conflict_id"] is not None
+        device = self.hub.device_id if resolving else None
         with self.db.write() as conn:
             conn.execute("""INSERT INTO md_state(mid,base_vid,file_hash,header_vid) VALUES(?,?,?,?)
                     ON CONFLICT(mid) DO UPDATE SET base_vid=excluded.base_vid,
@@ -168,6 +172,11 @@ class Sync:
                         (now(), intent["resolution"], intent["conflict_id"], mid))
                     if closed.rowcount != 1:
                         raise HubError("MD_CONFLICT", "待裁决的冲突已改变")
+                    # 裁决只在文件确认并关闭冲突时生效。并发新版本不改变实际发布的引用。
+                    source, = conn.execute("SELECT vuid FROM version WHERE vid=? AND mid=?", (vid, mid)).fetchone()
+                    changes.save(conn, mid, changes.snapshot(conn, mid), "resolve", device,
+                                 source=dict(source_vuid=source, resolution=intent["resolution"]))
+                    conn.execute("UPDATE hub_meta SET int_val=int_val+1 WHERE key='change_seq'")
 
     @staticmethod
     def _slots(path, nonce):
@@ -362,7 +371,8 @@ class Sync:
         """在本地目标库预置可重试的发布队列，调用方持有 sync.lock。"""
         previous = {mid: (str(rel), fingerprint) for rel, (mid, fingerprint, _) in old.items()}
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute("INSERT INTO md_outbox(mid,vid) SELECT mid,vid FROM current_version")
+        conn.execute(f"""INSERT INTO md_outbox(mid,vid) SELECT mid,vid FROM current_version
+                         JOIN memory m USING(mid) WHERE {ordinary_sql()}""")
         for row in conn.execute(_ROWS):
             rel = relative_path(row)
             if rel not in old and self._safe(rel).exists():
@@ -423,11 +433,11 @@ class Sync:
 
     def _index(self):
         with self.db.read() as conn:
-            data = render_index(conn.execute("""
+            data = render_index(conn.execute(f"""
                 SELECT m.mid,m.scope,m.kind,
                        CASE WHEN m.pinned THEN '置顶 · ' ELSE '' END ||
                        CASE WHEN m.visibility='private' THEN '私有 · ' ELSE '' END || v.title AS title
-                FROM memory m JOIN current_version v USING(mid) WHERE m.archived_at IS NULL
+                FROM memory m JOIN current_version v USING(mid) WHERE m.archived_at IS NULL AND {ordinary_sql()}
                 ORDER BY m.scope,m.kind,m.pinned DESC,m.mid"""))
         path = self._safe(Path("INDEX.md"))
         for orphan in path.parent.glob(".index-*.tmp"):

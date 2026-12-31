@@ -5,7 +5,7 @@ from pathlib import Path
 import uuid
 
 from .config import DESKTOP_NAMES, data_path, desktop_root, overlaps
-from .coordination import check_schema, journal, key
+from .coordination import check_schema, journal, key, save_state, schema_declaration
 from .models import HubError, compact, invalid, is_uuid4
 
 LAYOUT = 1
@@ -60,7 +60,7 @@ def read_layout(root):
     except (ValueError, RecursionError) as exc:
         raise HubError("RECOVERY_REQUIRED", "安装状态损坏，请核验恢复点") from exc
     if isinstance(data, dict):
-        check_schema(data)
+        check_schema(data, legacy_layout=True)
     if (not isinstance(data, dict) or type(data.get("layout")) is not int
             or type(data.get("has_main", True)) is not bool
             or data["layout"] != LAYOUT or not is_uuid4(data.get("dataset"))
@@ -71,7 +71,8 @@ def read_layout(root):
 
 def create_layout(root, *, migration=None, has_main=True):
     path = layout_path(root)
-    data = dict(layout=LAYOUT, dataset=str(uuid.uuid4()), phase="active", has_main=has_main)
+    data = dict(layout=LAYOUT, dataset=str(uuid.uuid4()), phase="active", has_main=has_main,
+                **schema_declaration())
     if migration is not None:
         data.update(batch=migration["batch"], migrated_from=migration["source"])
     temp = path.with_name(f".installation.{data['dataset']}.tmp")
@@ -90,7 +91,7 @@ def _has_entries(root, name):
 
 def partial_main(root):
     return (_has_entries(root, "views") or _has_entries(root, "data/backups")
-            or any(data_path(root, "data").glob("hub.sqlite3.v4.*.bak")) or any(
+            or any(data_path(root, "data").glob("hub.sqlite3.v[45].*.bak")) or any(
         data_path(root, "data", "hub.sqlite3" + suffix).exists()
         for suffix in ("-wal", "-shm", "-journal", ".v3.bak")))
 
@@ -174,17 +175,21 @@ def preflight(paths):
     elif layout:
         if not db.path.is_file() or db.path.stat().st_size == 0:
             raise HubError("RECOVERY_REQUIRED", "数据集缺少主库，禁止重新初始化")
-        with db.read_strict() as conn:
+        with db.inspect_schema() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 check_schema({"schema_version": version})
-            if version == 4:
+            if version in (4, 5):
                 from .migration_db import _main
                 _main(conn, version)
                 state = "upgrade_required"
-            elif version != SCHEMA_VERSION or not conn.execute(
-                    "SELECT 1 FROM sqlite_schema WHERE name='memory' AND type='table'").fetchone():
+            elif version != SCHEMA_VERSION or conn.execute(
+                    "SELECT count(*) FROM sqlite_schema WHERE name IN ('memory','memory_change') AND type='table'"
+            ).fetchone()[0] != 2:
                 raise HubError("RECOVERY_REQUIRED", "数据库版本或结构不受支持，请预检升级")
+            elif layout.get("schema_version") != SCHEMA_VERSION:
+                # 数据事务可能已提交而布局尚未发布。重试只补布局，不重建恢复点。
+                state = "upgrade_required"
             else:
                 state = "ready"
     elif db.path.exists() or partial_main(root):
@@ -245,12 +250,17 @@ def upgrade_installed(paths):
     from .db import Database
 
     with access(paths, exclusive=True):
-        state = check_start(paths, allow_upgrade=True)
+        report = preflight(paths)
+        state = report["state"]
         if state == "ready":
             return
         if state != "upgrade_required":
             raise HubError("RECOVERY_REQUIRED", "数据集已变化，请重新预检")
-        Database(paths).initialize(backup_v4=True)
+        version = report["database_version"]
+        layout = read_layout(paths.user_root)
+        if version in (4, 5):
+            Database(paths).initialize(backup_v4=version == 4, backup_v5=version == 5)
+        save_state(layout_path(paths.user_root), dict(layout, **schema_declaration()))
         if check_start(paths) != "ready":
             raise HubError("RECOVERY_REQUIRED", "升级后主库未就绪")
 

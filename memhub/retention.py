@@ -10,7 +10,7 @@ from . import cloud_devices as devices
 from .catalog import open_file, plain_file, verified_info
 from .config import data_path, runtime
 from .coordination import read_state, save_state
-from .db import file_lock
+from .db import SCHEMA_VERSION, file_lock
 from .inbox import _delete_handle
 from .local_state import unique_keys
 from .models import HubError, fault, invalid, is_uuid4
@@ -34,7 +34,7 @@ def _binding(hub, directory):
     # 不能仅信任可跨机同步的策略文件。换云盘、换设备或同路径重建目录都须重新验证。
     path = data_path(hub.runtime.external(directory))
     info = path.stat()
-    return _hash([hub.device_id, str(path).casefold(), info.st_dev, info.st_ino])
+    return _hash([SCHEMA_VERSION, hub.device_id, str(path).casefold(), info.st_dev, info.st_ino])
 
 
 def record_verified_recovery(hub, cloud_dir):

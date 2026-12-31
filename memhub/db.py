@@ -13,7 +13,7 @@ import weakref
 from .config import LOCK_TIMEOUT, WAL_LIMIT, checked_path, data_path, runtime
 from .models import HubError, fault
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
@@ -187,7 +187,34 @@ def upgrade_v4(conn):
     conn.execute("UPDATE hub_meta SET int_val=? WHERE key='change_seq'", (seq[0],))
     conn.executescript(sql.split("-- v5 indexes")[1].split("-- end v5 local")[0])
     _finish_upgrade(conn)
+    conn.execute("PRAGMA user_version=5")
+
+
+def upgrade_v5(conn):
+    """调用者独占写事务。没有逐版记录的旧内容保持未知。"""
+    if not conn.in_transaction or conn.execute("PRAGMA user_version").fetchone()[0] != 5:
+        raise HubError("MIGRATION_FAILED", "需要 v5 主库的独占写事务")
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE lower(name)='memory_change'").fetchone():
+        raise HubError("MIGRATION_FAILED", "发现未登记的变更表，请先核对来源")
+    for table, fields in (("memory", {"state", "constraint_level"}), ("version", {"review_after", "evidence_json"})):
+        if not fields <= {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+            raise HubError("MIGRATION_FAILED", "v5 主库结构不完整")
+    sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
+    conn.executescript(sql.split("-- v6 changes")[1])
+    fault("v6_changes_created")
+    _verify_upgrade(conn)
     conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _require_current(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
+    if (version != SCHEMA_VERSION or conn.execute("""SELECT count(*) FROM sqlite_schema
+            WHERE type='table' AND name IN ('memory','version','memory_change','request_log')""").fetchone()[0] != 4
+            or not conn.execute("SELECT 1 FROM pragma_table_info('memory_change') WHERE name='change_id' AND pk=1"
+                                ).fetchone()):
+        raise HubError("SCHEMA_MISMATCH", "数据库架构不匹配，请预检升级并重启本客户端的忆桥 MCP 进程")
 
 
 def _finish_upgrade(conn):
@@ -198,6 +225,10 @@ def _finish_upgrade(conn):
     if conn.execute("SELECT count(*) FROM memory").fetchone()[0] != conn.execute(
             "SELECT count(*) FROM dedup_index").fetchone()[0]:
         raise HubError("MIGRATION_FAILED", "当前版本与记忆数量不一致")
+    _verify_upgrade(conn)
+
+
+def _verify_upgrade(conn):
     _check_fk(conn)
     if [r[0] for r in conn.execute("PRAGMA integrity_check")] != ["ok"]:
         raise HubError("MIGRATION_FAILED", "迁移完整性检查失败")
@@ -240,25 +271,33 @@ class Database:
             except (OSError, sqlite3.Error):
                 logging.exception("WAL 检查点推迟至下次写入")
 
-    def initialize(self, *, backup_v4=False):
+    def initialize(self, *, backup_v4=False, backup_v5=False, staged=False):
         checked_path(self.directory).mkdir(parents=True, exist_ok=True)
         with file_lock(self.lock), _busy_errors():
             with self._writer() as src:
                 version = src.execute("PRAGMA user_version").fetchone()[0]
-                if backup_v4 and version != 4:
+                if (backup_v4 and version != 4) or (backup_v5 and version != 5):
                     raise HubError("MIGRATION_FAILED", "主库版本已变化，请重新预检")
                 if version == SCHEMA_VERSION:
+                    _require_current(src)
                     return
-                if version not in (0, 1, 2, 3, 4):
+                if version not in (0, 1, 2, 3, 4, 5):
                     raise HubError("SCHEMA_VERSION", f"不支持的数据库版本 {version}")
-                if version == 4:
-                    if backup_v4:
-                        self._backup_v4(src)
+                if version in (4, 5):
+                    # 独占升级必须先留恢复点。只有迁出入口已核验的独立暂存副本例外。
+                    if not (backup_v4 or backup_v5 or staged):
+                        raise HubError("RECOVERY_REQUIRED", "旧主库缺少匹配的安装标记，请核对数据根及成对恢复点")
+                    if backup_v4 or backup_v5:
+                        self._backup(src, version)
                     with _transaction(src):
-                        upgrade_v4(src)
+                        if version == 4:
+                            upgrade_v4(src)
+                        upgrade_v5(src)
                     return
                 sql = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
                 if version == 0:
+                    if src.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone():
+                        raise HubError("SCHEMA_VERSION", "已有数据库缺失版本，不能重新初始化")
                     with _transaction(src):
                         src.executescript(sql)
                         src.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -286,9 +325,9 @@ class Database:
                     _foreign_keys(conn, True)
                 _check_fk(conn)
 
-    def _backup_v4(self, src):
+    def _backup(self, src, version):
         # 与原库共用写锁。每次尝试保留独立恢复点，绝不覆盖上次备份。
-        backup = data_path(self.directory, f"hub.sqlite3.v4.{uuid.uuid4().hex}.bak")
+        backup = data_path(self.directory, f"hub.sqlite3.v{version}.{uuid.uuid4().hex}.bak")
         temp = backup.with_suffix(".tmp")
         with temp.open("xb"):
             pass
@@ -296,16 +335,22 @@ class Database:
             with closing(sqlite3.connect(temp, autocommit=True)) as dest:
                 dest.execute("PRAGMA wal_autocheckpoint=0")
                 src.backup(dest)
-                if (dest.execute("PRAGMA user_version").fetchone()[0] != 4
+                if (dest.execute("PRAGMA user_version").fetchone()[0] != version
                         or dest.execute("PRAGMA integrity_check").fetchall() != [("ok",)]
                         or dest.execute("PRAGMA foreign_key_check").fetchone()):
-                    raise HubError("MIGRATION_FAILED", "v4 恢复点完整性检查失败")
+                    raise HubError("MIGRATION_FAILED", f"v{version} 恢复点完整性检查失败")
             temp.rename(backup)
         finally:
             temp.unlink(missing_ok=True)
 
     @contextmanager
     def read(self):
+        with self._reader() as conn:
+            _require_current(conn)
+            yield conn
+
+    @contextmanager
+    def _reader(self):
         check_database(self.path)
         uri = self.path.as_uri() + "?mode=ro"
         with _busy_errors(), closing(sqlite3.connect(uri, uri=True, autocommit=True)) as conn:
@@ -313,11 +358,21 @@ class Database:
             conn.execute("BEGIN")
             yield conn
 
-    @contextmanager
     def read_strict(self):
+        # 活跃 WAL 沿用正常读入口及其版本守卫。直读空闲文件时单独核验。
+        return self.strict_snapshot(self.path, self.read, idle_check=_require_current)
+
+    def inspect_schema(self):
+        """仅供启动预检判别待升级库，业务查询必须走 read 或 read_strict。"""
+        return self.strict_snapshot(self.path, self._reader)
+
+    @staticmethod
+    @contextmanager
+    def strict_snapshot(path, reader, *, idle_check=None):
+        """只处理空闲文件与活跃 WAL 的读快照。主库、圆桌等各自核验版本和结构。"""
         # mode=ro 仍可能新建 WAL 边车。仅空闲时直读主文件，复核期间是否有写入。
-        check_database(self.path)
-        wal = self.path.with_name(self.path.name + "-wal")
+        check_database(path)
+        wal = path.with_name(path.name + "-wal")
 
         def has_frames():
             try:
@@ -330,31 +385,32 @@ class Database:
             with ExitStack() as pins:
                 try:
                     pins.enter_context(wal.open("rb"))
-                    pins.enter_context(self.path.with_name(self.path.name + "-shm").open("rb"))
+                    pins.enter_context(path.with_name(path.name + "-shm").open("rb"))
                 except FileNotFoundError:
                     if has_frames():
                         raise HubError("DB_BUSY", "WAL 尚未就绪，请稍后重试") from None
                     # 最后一个连接刚完成回写并清理了边车，重新取得主文件基线。
                 else:
-                    with self.read() as conn:
+                    with reader() as conn:
                         conn.execute("PRAGMA schema_version").fetchone()
                         pins.close()
                         yield conn
                     return
-        before = self.path.stat()
-        uri = self.path.as_uri() + "?mode=ro"
+        before = path.stat()
+        uri = path.as_uri() + "?mode=ro"
         with _busy_errors(), closing(sqlite3.connect(uri, uri=True, autocommit=True,
                                                     factory=_immutable_connection)) as conn:
             _setup(conn, readonly=True)
             conn.execute("BEGIN")
+            if idle_check is not None:
+                idle_check(conn)
             yield conn
-        after = self.path.stat()
+        after = path.stat()
         if has_frames() or (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
             raise HubError("DB_BUSY", "查询期间数据库发生变化，请重试")
 
     @contextmanager
     def write(self, timeout=LOCK_TIMEOUT):
         with file_lock(self.lock, timeout), _busy_errors(), self._writer() as conn, _transaction(conn):
-            if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise HubError("SCHEMA_MISMATCH", "数据库架构已升级，请重启本客户端的忆桥 MCP 进程")
+            _require_current(conn)
             yield conn

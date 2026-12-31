@@ -215,6 +215,11 @@ svg {
 .v3-grid > *, .plate label, .plate input, .plate select { min-width: 0; max-width: 100%; }
 .plate details > summary { overflow-wrap: anywhere; cursor: pointer; }
 .plate pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+#ideaSearch { align-items: end; }
+#ideaReceipt:empty { display: none; }
+#ideaResults summary > span { display: block; margin-top: 6px; }
+#ideaResults details[open] > summary > span { display: none; }
+#ideaResults .btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .project-progress {
   display: grid;
   align-content: start;
@@ -342,6 +347,9 @@ svg {
 .tunnel-account { background: var(--warn-soft); border-radius: var(--radius-sm); padding: 6px 8px; }
 .external-local-path { overflow-wrap: anywhere; }
 #externalAgents input, #externalAgents select { min-width: 0; max-width: 100%; }
+#externalAgents .external-policy-row { padding-top: 8px; border-top: 1px solid var(--border); }
+#externalAgents .external-policy-row > span { flex: 1 1 10rem; overflow-wrap: anywhere; }
+#externalAgents .external-preview { padding: 12px; background: var(--surface); overflow-wrap: anywhere; }
 .steward-error {
   position: sticky; top: 0; z-index: 2; background: var(--card);
   border: 1px solid var(--danger); color: var(--danger); padding: 12px 16px; border-radius: 8px;

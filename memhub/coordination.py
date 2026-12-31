@@ -45,13 +45,22 @@ def read_state(path, *, object_pairs_hook=None):
         raise HubError("RECOVERY_REQUIRED", "迁移记录不可读，需核对恢复点") from exc
 
 
-def check_schema(doc, *, package=False):
-    """v5 只识别升级要求。旧布局可省略字段，正式桌面更新包仍须显式声明兼容范围。"""
+def schema_declaration():
+    return dict(schema_version=SCHEMA_VERSION, archive_schema_version=1,
+                data_schema_min=SCHEMA_VERSION, data_schema_max=SCHEMA_VERSION,
+                requires_exclusive_upgrade=True)
+
+
+def check_schema(doc, *, package=False, legacy_layout=False):
+    """独占升级声明描述目标版本。exclusive_migration 则是尚未解除的停写标记。"""
     main = doc.get("schema_version", SCHEMA_VERSION)
     archive = doc.get("archive_schema_version", 1)
     lo, hi = doc.get("data_schema_min"), doc.get("data_schema_max")
+    required = doc.get("requires_exclusive_upgrade")
+    bounded = package or "data_schema_min" in doc or "data_schema_max" in doc
+    identified = "schema_version" in doc or bounded
     newer = max(v for v in (SCHEMA_VERSION, main, lo) if type(v) is int)
-    if (doc.get("requires_exclusive_upgrade") is True or doc.get("exclusive_migration") is True
+    if (doc.get("exclusive_migration") is True or required is True and not identified
             or newer > SCHEMA_VERSION or type(archive) is int and archive > 1):
         reason = (f"主库 v{newer}" if newer > SCHEMA_VERSION else
                   f"档案库 v{archive}" if type(archive) is int and archive > 1 else "当前声明")
@@ -59,11 +68,14 @@ def check_schema(doc, *, package=False):
                        f"EXCLUSIVE_MIGRATION：{reason} 需要独占迁移，请停止所有宿主，使用新版 Setup 核对数据根"
                        "和程序、数据成对恢复点。未提交时回滚事务，尚无新版写入时才可成对恢复。"
                        "已有新版写入或撤回时须使用兼容程序，禁止只切回 v5 或恢复旧快照。")
-    if (type(main) is not int or main != SCHEMA_VERSION or type(archive) is not int or archive != 1
+    # v5 只作为待升级数据根，不可作为更新包、回退目标或程序清单。
+    legacy = legacy_layout and not package and main == 5
+    expected = not legacy
+    if (type(main) is not int or not (legacy or main == SCHEMA_VERSION)
+            or type(archive) is not int or archive != 1
             or doc.get("exclusive_migration", False) is not False
-            or doc.get("requires_exclusive_upgrade", None if package else False) is not False
-            or (package or "data_schema_min" in doc or "data_schema_max" in doc)
-            and (type(lo) is not int or type(hi) is not int or not 1 <= lo <= SCHEMA_VERSION <= hi)):
+            or (bounded or "requires_exclusive_upgrade" in doc) and required is not expected
+            or bounded and (type(lo) is not int or type(hi) is not int or lo != main or hi != main)):
         raise HubError("SCHEMA_MISMATCH", "数据兼容声明无效或不支持当前版本，请核对安装清单及恢复点。")
 
 

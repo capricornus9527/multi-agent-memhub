@@ -3,8 +3,10 @@ import atexit
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 
+from memhub import config
 from memhub.config import test_host
 
 
@@ -51,3 +53,9 @@ def _isolate():
 
 
 HOST = _isolate()
+
+# 仅独立工作树的测试进程复用启动解释器，须在各模块按值导入 PYTHON 前绑定。
+SHARED_VENV = (_ROOT.parent.name == ".worktrees" and not os.path.lexists(_ROOT / ".venv")
+               and config.PYTHON == _ROOT / ".venv/Scripts/python.exe")
+if SHARED_VENV:
+    config.PYTHON = Path(sys.executable)

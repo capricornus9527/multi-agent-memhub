@@ -1,4 +1,6 @@
 """桌面收件口。扫描只给建议，确认移动和撤销共用不覆盖的文件操作。"""
+import _winapi
+from contextlib import contextmanager
 import ctypes
 import errno
 import hashlib
@@ -10,7 +12,8 @@ import shutil
 import stat
 import uuid
 
-from .catalog import Catalog, check_limit, open_file, plain_directory, plain_file, verified_info
+from .catalog import (Catalog, check_limit, covers_directory, directory_identity, open_file, plain_directory,
+                      plain_file, verified_info)
 from .config import is_protected, overlaps, protected_storage, test_host
 from .db import file_lock
 from .models import HubError, invalid, is_uuid4, now
@@ -121,6 +124,39 @@ def _error(exc):
     return str(exc)
 
 
+def _target_credentials(catalog, state, directory):
+    sources = list(catalog.checked_sources(state, directory=directory))
+    if any(s.get("status") not in (None, "active") for s in sources):
+        invalid("目标来源已暂停或待核")
+    # 对外保留最近来源的编号。所有上级来源及最终子目录各有独立身份，不能相互替代。
+    sources.sort(key=lambda s: (-len(Path(s["path"]).parts), s["source_type"] != "office_folder", s["id"]))
+    source = sources[0] if sources else {}
+    chain = []
+    for s in sources:
+        root_id = s.get("directory_id") or directory_identity(catalog.runtime.external(s["path"]))
+        chain.append(dict(source_id=s["id"], mode=s["mode"], binding_revision=s.get("binding_revision"),
+                          directory_id=root_id))
+    return dict(suggested_source_id=source.get("id"),
+                suggested_dst_identity=dict(directory_id=directory_identity(directory),
+                                            binding_revision=source.get("binding_revision"), sources=chain))
+
+
+def _confirmed_destination(catalog, move, state):
+    mode = move.get("dst_mode")
+    suggested = mode == "suggested" or "suggested_source_id" in move or "suggested_dst_identity" in move
+    try:
+        directory = _destination(catalog.runtime, move.get("dst_dir"), state["cloud_dir"])
+        if mode == "path_only" and not suggested:
+            return directory, directory_identity(directory)
+        # 兼容只传路径的旧预览。即使没有凭据，也不能越过已登记来源的暂停状态。
+        expected = _target_credentials(catalog, state, directory)
+    except (HubError, OSError) as exc:
+        invalid(f"目标目录不可用，请重新扫描：{exc}")
+    if mode not in (None, "suggested") or (suggested and not expected.items() <= move.items()):
+        invalid("目标来源或目录身份已变，或建议凭据不完整，请重新扫描")
+    return directory, expected
+
+
 def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
     catalog = Catalog(root)
     desktop = resolve_desktop_dir(desktop_dir, paths=catalog.runtime)
@@ -131,7 +167,23 @@ def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
         rules = {}
     if not isinstance(rules, dict):
         invalid("rules 必须是扩展名或分类到目标目录的映射")
-    office = next((s["path"] for s in state["catalog_sources"] if s["source_type"] == "office_folder"), None)
+    previews = {}
+
+    def preview(target):
+        key = str(target)
+        if key not in previews:
+            try:
+                directory = _destination(catalog.runtime, target, state["cloud_dir"])
+                previews[key] = dict(suggested_dst_dir=str(directory),
+                                     **_target_credentials(catalog, state, directory))
+            except (HubError, OSError) as exc:
+                # 保留尚未创建的桌面分类路径提示，但不能把失效的登记路径当作分类目录兜底。
+                covered = any(covers_directory(s, Path(key)) for s in state["catalog_sources"])
+                previews[key] = dict(suggested_dst_dir="" if covered else key, target_warning=str(exc))
+        return previews[key]
+
+    office = next((s["path"] for s in state["catalog_sources"] if s["source_type"] == "office_folder"
+                   and preview(s["path"])["suggested_dst_dir"]), None)
     items = []
     for path in sorted(desktop.iterdir()):
         try:
@@ -144,13 +196,9 @@ def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
         category = next((k for k, extensions in _CATEGORIES.items() if ext in extensions), "其他")
         target = rules.get(ext, rules.get(category, rules.get("default", office or desktop / category)))
         item = dict(src_path=str(path), file_size=info.st_size, mtime_ns=info.st_mtime_ns,
-                    category=category, sha256=None, occupied=False, suggested_dst_dir=str(target),
-                    conflict=False, error=None)
-        try:
-            directory = _destination(catalog.runtime, target, state["cloud_dir"])
-            item["conflict"] = os.path.lexists(directory / path.name)
-        except (HubError, OSError) as exc:
-            item["target_warning"] = str(exc)
+                    category=category, sha256=None, occupied=False, conflict=False, error=None, **preview(target))
+        if "target_warning" not in item:
+            item["conflict"] = os.path.lexists(Path(item["suggested_dst_dir"]) / path.name)
         try:
             with open_file(path, delete=True) as stream:
                 verified_info(stream, info)
@@ -161,7 +209,7 @@ def scan_desktop_inbox(root, *, desktop_dir=None, rules=None):
     return {"desktop_dir": str(desktop), "items": items}
 
 
-def _place(stream, dest, policy, prepare, *, src=None, move_op=None):
+def _place(stream, dest, policy, prepare, guard, *, src=None, move_op=None):
     candidate = dest
     index = 0
     while True:
@@ -169,8 +217,8 @@ def _place(stream, dest, policy, prepare, *, src=None, move_op=None):
         try:
             if move_op:
                 move_op(src, candidate)
-            plain_directory(candidate.parent)
-            _rename_handle(stream, candidate)
+            with guard():
+                _rename_handle(stream, candidate)
             return candidate
         except FileExistsError:
             if policy == "skip":
@@ -181,10 +229,12 @@ def _place(stream, dest, policy, prepare, *, src=None, move_op=None):
             candidate = dest.with_name(f"{dest.stem} ({index}){dest.suffix}")
 
 
-def _cross_volume(src, stream, dest, policy, digest, original, prepare):
-    plain_directory(dest.parent)
+def _cross_volume(src, stream, dest, policy, digest, original, prepare, guard):
     temp = dest.parent / f".memhub-{uuid.uuid4().hex}.tmp"
-    with open_file(temp, delete=True, create=True) as output:
+    # 在保护范围内创建文件，避免把临时副本写入已经失效的目录。大文件复制不占状态锁。
+    with guard():
+        output = open_file(temp, delete=True, create=True)
+    with output:
         committed = False
         try:
             created = os.fstat(output.fileno())
@@ -195,7 +245,7 @@ def _cross_volume(src, stream, dest, policy, digest, original, prepare):
             output.seek(0)
             if _digest(output) != digest:
                 invalid("跨盘副本 SHA256 校验失败")
-            placed = _place(output, dest, policy, lambda candidate, actual: prepare(candidate, actual, temp))
+            placed = _place(output, dest, policy, lambda candidate, actual: prepare(candidate, actual, temp), guard)
             if placed is None:
                 return None
             if not os.path.samestat(plain_file(placed), created):
@@ -214,7 +264,19 @@ def _identity(info):
     return f"{info.st_dev}:{info.st_ino}"
 
 
-def _transfer(catalog, log, src, dest, policy, move_op, info, expected_hash, *, restoring=False):
+def _transfer(catalog, log, src, dest, policy, move_op, info, expected_hash, *, recheck):
+    restoring = recheck is None
+
+    @contextmanager
+    def guard():
+        if restoring:
+            plain_directory(dest.parent)
+            yield
+        else:
+            with file_lock(catalog.state.lock):
+                recheck()
+                yield
+
     def prepare(candidate, actual, temp=None):
         # 先提交本次占名的精确路径和文件身份。重名改道或跨盘发布时须刷新意图。
         intent = _identity(actual)
@@ -245,13 +307,13 @@ def _transfer(catalog, log, src, dest, policy, move_op, info, expected_hash, *, 
         plain_directory(dest.parent)
         if src.drive.casefold() == dest.drive.casefold():
             try:
-                return _place(stream, dest, policy, prepare, src=src, move_op=move_op)
+                return _place(stream, dest, policy, prepare, guard, src=src, move_op=move_op)
             except OSError as exc:
                 if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
                     raise
         else:
             prepare(dest, info)
-        return _cross_volume(src, stream, dest, policy, digest, info, prepare)
+        return _cross_volume(src, stream, dest, policy, digest, info, prepare, guard)
 
 
 def confirmed_digest(move, *, required=False):
@@ -268,8 +330,8 @@ def _apply_one(catalog, desktop, move, move_op, log):
     if policy not in ("rename", "skip"):
         invalid("on_conflict 必须为 rename 或 skip")
     src = Path(log["src_path"])
-    cloud = catalog.state.read_readonly()["cloud_dir"]
-    _check_restore(catalog.runtime, desktop, src, cloud)
+    state = catalog.state.read_readonly()
+    _check_restore(catalog.runtime, desktop, src, state["cloud_dir"])
     info = plain_file(src)
     log["file_size"] = info.st_size
     if not _eligible(src, info):
@@ -278,12 +340,30 @@ def _apply_one(catalog, desktop, move, move_op, log):
     if (type(size) is not int or type(mtime) is not int or
             (size, mtime) != (info.st_size, info.st_mtime_ns)):
         invalid("源文件大小或修改时间与确认时不一致，请重新扫描")
-    directory = _destination(catalog.runtime, move.get("dst_dir"), cloud)
+    # 旧客户端只给路径，也须固定首次核验结果。之后来源消失不能按手选目录重新解释。
+    initial = _confirmed_destination(catalog, move, state)
+    directory, _ = initial
+
+    def recheck():
+        if _confirmed_destination(catalog, move, catalog.state.read_readonly()) != initial:
+            invalid("目标来源或目录身份已变，请重新扫描")
+
     if directory == desktop:
         invalid("目标目录不能是原桌面")
     dest = directory / src.name
     log["dst_path"] = str(dest)
-    placed = _transfer(catalog, log, src, dest, policy, move_op, info, confirmed_digest(move))
+    # 打开目录本身，不共享删除。核对到发布期间不允许把目标换成另一个目录或联接。
+    try:
+        handle = _winapi.CreateFile(str(directory), 1, 0x1 | 0x2, 0, _winapi.OPEN_EXISTING,
+                                    0x02000000 | 0x00200000, 0)
+    except OSError as exc:
+        invalid(f"目标目录无法锁定，请重新扫描：{exc}")
+    try:
+        # 首次核验与拿到句柄之间也可能换址，跨卷时不得先把临时副本写入新目录。
+        recheck()
+        placed = _transfer(catalog, log, src, dest, policy, move_op, info, confirmed_digest(move), recheck=recheck)
+    finally:
+        _winapi.CloseHandle(handle)
     if placed is None:
         log.update(status="skipped", error="目标重名，已跳过")
     else:
@@ -409,7 +489,7 @@ def _undo_one(catalog, desktop, log, on_conflict, move_op):
         invalid("原移动文件身份缺失或已变化，请手工核对")
     if log["status"] == "pending" and os.path.lexists(dest):
         invalid("移动中断，文件位置不明确，请核对")
-    return _transfer(catalog, log, src, dest, on_conflict, move_op, info, log["sha256"], restoring=True)
+    return _transfer(catalog, log, src, dest, on_conflict, move_op, info, log["sha256"], recheck=None)
 
 
 def undo_inbox_batch(root, batch_id, *, desktop_dir=None, on_conflict="error", move_op=None):

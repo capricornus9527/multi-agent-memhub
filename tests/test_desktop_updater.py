@@ -10,6 +10,7 @@ from unittest.mock import call, patch
 import zipfile
 
 from memhub.config import Runtime
+from memhub.db import SCHEMA_VERSION
 from memhub.updates import cleanup_versions
 from memhub.version import VERSION
 from tests import host_environment
@@ -22,7 +23,7 @@ def manifest(folder):
     return doc["files"]
 
 
-def sample(folder, version, window, *, runtime=b"fixture"):
+def sample(folder, version, window, *, runtime=b"fixture", schema=SCHEMA_VERSION):
     folder.mkdir(parents=True, exist_ok=True)
     files = {}
     for name, data in {"hub.py": b"# sample", "runtime/python.exe": runtime,
@@ -31,17 +32,18 @@ def sample(folder, version, window, *, runtime=b"fixture"):
         target.parent.mkdir(exist_ok=True)
         target.write_bytes(data)
         files[name] = sha256(data).hexdigest()
-    raw = json.dumps(dict(version=version, channel="stable", data_schema_min=5, data_schema_max=5,
-                          requires_exclusive_upgrade=False, files=files)).encode()
+    raw = json.dumps(dict(version=version, channel="stable", schema_version=schema, archive_schema_version=1,
+                          data_schema_min=schema, data_schema_max=schema,
+                          requires_exclusive_upgrade=schema != 5, files=files)).encode()
     (folder / "MANIFEST.json").write_bytes(raw)
     return sha256(raw).hexdigest()
 
 
 class WindowPreferenceTests(unittest.TestCase):
     def test_compiled_host_reads_current_close_behavior_and_tolerates_invalid_json(self):
-        from tools.build_desktop import CORE, CSC, FORMS, WINDOW, compile_exe, extract_sdk
+        from tools.build_desktop import CORE, CSC, FORMS, SDK_PATH, WINDOW, compile_exe, extract_sdk
 
-        sdk = ROOT / ".build/webview2/sdk.nupkg"
+        sdk = SDK_PATH
         if not CSC.is_file() or not sdk.is_file():
             self.skipTest("本机没有已缓存的 WebView2 SDK 或 C# 编译器")
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT, prefix=".test-window-prefs-")))
@@ -287,7 +289,7 @@ class Fixture {
         from memhub import updates
         from tools import build_desktop as builder
 
-        self.assertEqual(VERSION, "v1.4.4")
+        self.assertEqual(updates.CURRENT, VERSION)
         old = self.versions / "v1.4.3"
         slot = self.home / "components/pet"
         from tests.test_pet_lifecycle import package
@@ -393,7 +395,8 @@ class Fixture {
         check(VERSION, "component", True)
         before = {p: sha256(p.read_bytes()).digest() for p in slot.rglob("*") if p.is_file()}
 
-        patch = self.home / "staging" / ("b" * 32) / "versions/v1.4.5"
+        major_minor, number = VERSION.rsplit(".", 1)
+        patch = self.home / "staging" / ("b" * 32) / "versions" / f"{major_minor}.{int(number) + 1}"
         patch_snapshot = self.base / "patch-pending.json"
         self.env["TEST_HEALTH_POINTER"] = str(patch_snapshot)
         upgrade(patch, prepare(patch))
@@ -521,7 +524,7 @@ class Fixture {
                 local = releases / "pet-v1.0.0/MemoBridge-pet.zip"
                 saved = {p: p.read_bytes() for p in data.rglob("*") if p.is_file()}
                 first = change("install_online", version="v1.0.0")
-                self.assertEqual((first["core_version"], first["component_version"]), ("v1.4.4", "v1.0.0"))
+                self.assertEqual((first["core_version"], first["component_version"]), (VERSION, "v1.0.0"))
                 self.assertEqual(first["verification"]["source"], "official_release")
                 self.assertTrue(first["enabled"] and not first["restart_required"])
                 self.assertEqual(get("/api/pet")["packs"]["mine"]["source"], "custom")
@@ -591,7 +594,7 @@ class Fixture {
                         pet(kind, "stop")
                 publish_pet_fixture(releases, "v1.0.2")
                 current = change("install_online", version="v1.0.2")
-                self.assertEqual((current["core_version"], current["component_version"]), ("v1.4.4", "v1.0.2"))
+                self.assertEqual((current["core_version"], current["component_version"]), (VERSION, "v1.0.2"))
                 pointer = (slot / "active.json").read_bytes()
                 bad = publish_pet_fixture(releases, "v1.0.3", extra={"addons/pet/cli.py": b"raise RuntimeError()"})
                 self.assertEqual(change("install_online", version="v1.0.3", expected=409)["code"], "PET_HEALTH")
@@ -840,9 +843,10 @@ print(json.dumps([sys.flags.isolated, str(base), str(Path(_common.__file__).pare
         sample(new, new.name, self.window)
         path = new / "MANIFEST.json"
         doc = json.loads(path.read_bytes())
-        for fields in (dict(data_schema_min=6, data_schema_max=6, requires_exclusive_upgrade=True),
-                       dict(schema_version=6), dict(archive_schema_version=2),
-                       dict(exclusive_migration=True), dict(requires_exclusive_upgrade=True)):
+        future = SCHEMA_VERSION + 1
+        for fields in (dict(data_schema_min=future, data_schema_max=future, requires_exclusive_upgrade=True),
+                       dict(schema_version=future), dict(archive_schema_version=2),
+                       dict(exclusive_migration=True), dict(requires_exclusive_upgrade=False)):
             path.write_text(json.dumps(dict(doc, **fields)), "utf-8")
             for pending in (False, True):
                 with self.subTest(fields=fields, pending=pending):
@@ -911,7 +915,7 @@ print(json.dumps([sys.flags.isolated, str(base), str(Path(_common.__file__).pare
         for parent in (self.user.parent, local):
             mark = parent / "MemHub-Control" / (key + ".json")
             mark.parent.mkdir(exist_ok=True)
-            mark.write_text('{"schema_version":6}', "utf-8")
+            mark.write_text(json.dumps(dict(schema_version=SCHEMA_VERSION + 1)), "utf-8")
             self.assertIn(b"EXCLUSIVE_MIGRATION", self.execute(mcp, *options, code=1).stderr)
             self.assertEqual(json.loads(self.active.read_bytes()), pending)
             mark.unlink()
@@ -932,7 +936,8 @@ print(json.dumps([sys.flags.isolated, str(base), str(Path(_common.__file__).pare
         stage = self.home / "staging" / ("b" * 32) / "versions" / "v1.1.0"
         sample(stage, "v1.1.0", self.window)
         path = stage / "MANIFEST.json"
-        raw = json.dumps(dict(json.loads(path.read_bytes()), data_schema_min=6, data_schema_max=6,
+        raw = json.dumps(dict(json.loads(path.read_bytes()), data_schema_min=SCHEMA_VERSION + 1,
+                              data_schema_max=SCHEMA_VERSION + 1,
                               requires_exclusive_upgrade=True)).encode()
         path.write_bytes(raw)
         with subprocess.Popen([self.temp / "Fixture.exe", "--hold"], env=self.env, cwd=self.base,
@@ -972,22 +977,44 @@ print(json.dumps([sys.flags.isolated, str(base), str(Path(_common.__file__).pare
         self.assertFalse(list(self.base.rglob("*.lnk")))
 
     def test_versioned_setup_and_missing_pointer_mcp_fallback(self):
-        old = self.versions / "v0.9.0"
-        sample(old, old.name, self.window)
-        self.active.write_text('{"active":"v0.9.0","previous":null}')
+        from tests.test_v145_batch8_rc import extract_old
+
+        # 用冻结旧源码写真实 v5 数据。安装目录用上一版清单夹具，升级由本轮 Setup 完成。
+        legacy = self.base / "legacy"
+        extract_old(legacy)
+        saved = json.loads(self.execute(PYTHON, *FLAGS, legacy / "hub.py", "--root", self.user, "--json",
+                                        "record", "--scope", "工程", "--kind", "fact", "--title", "旧版",
+                                        "--body", "切换前保留", "--actor", "用户").stdout)
+        old = self.versions / "v1.4.4"
+        sample(old, old.name, self.window, schema=5)
+        self.active.write_text(json.dumps(dict(active=old.name, previous=None)))
         self.execute(self.build / "MemoBridge-Setup.exe", "--extract", self.home)
         self.assertTrue(old.is_dir())
         self.assertEqual(json.loads(self.active.read_bytes()), {"active": VERSION, "previous": old.name})
-        # 用同一个包内运行时驱动二进制探针，缺失指针时仍须保留 stdin/stdout/stderr 与非零退出码。
         live = self.versions / VERSION
+        cli = [live / "runtime/python.exe", *FLAGS, live / "hub.py", "--root", self.user, "--json"]
+        self.assertEqual(json.loads(self.execute(*cli, "preflight").stdout)["database_version"], 5)
+        self.execute(*cli, "init")
+        self.assertEqual(json.loads(self.execute(*cli, "preflight").stdout)["database_version"], SCHEMA_VERSION)
+        item, = json.loads(self.execute(*cli, "timeline", "--mid", saved["mid"]).stdout)["items"]
+        self.assertEqual((item["body"], item["vuid"]), ("切换前保留", saved["vuid"]))
+        self.execute(*cli, "record", "--scope", "工程", "--kind", "fact", "--title", "新版",
+                     "--body", "切换后新增", "--actor", "用户")
+        # Setup 可识别上一代安装，实际数据切换后入口不得退回 v5。
+        previous = self.home / "previous.json"
+        previous.write_text(json.dumps(dict(previous=old.name)))
+        self.active.unlink()
+        blocked = self.execute(self.home / "MemoBridgeMcp.exe", "--root", self.user, code=1)
+        self.assertIn(b"EXCLUSIVE_MIGRATION", blocked.stderr)
+        # 用同一个包内运行时驱动二进制探针，缺失指针时仍须保留 stdin/stdout/stderr 与非零退出码。
+        self.assertEqual(len(json.loads(self.execute(*cli, "timeline", "--scope", "工程").stdout)["items"]), 2)
         (live / "hub.py").write_bytes(
             b"import sys;sys.stdout.buffer.write(sys.stdin.buffer.read());sys.stderr.buffer.write(b'ERR');sys.exit(42)")
         meta = live / "MANIFEST.json"
         doc = json.loads(meta.read_bytes())
         doc["files"]["hub.py"] = sha256((live / "hub.py").read_bytes()).hexdigest()
         meta.write_text(json.dumps(doc), encoding="utf8")
-        (self.home / "previous.json").write_text(json.dumps(dict(previous=VERSION)))
-        self.active.unlink()
+        previous.write_text(json.dumps(dict(previous=VERSION)))
         data = b"\xff\x00bytes\n"
         response = subprocess.run([self.home / "MemoBridgeMcp.exe"], cwd=self.base, env=self.env,
                                   input=data, capture_output=True, timeout=20)

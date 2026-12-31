@@ -15,7 +15,8 @@ from .config import overlaps
 from .local_state import LocalState
 from .models import HubError, expiration, invalid, is_uuid4, line, now
 from .scope import _plain, _strip_prefix, normalize_workspace_path, resolve_scope
-from .search import INDEPENDENT_SQL, LOCAL_SQL, OUTBOUND_SQL, PINNED_HEADING, tombstone_sql
+from .search import INDEPENDENT_SQL, LOCAL_SQL, OUTBOUND_SQL, PINNED_HEADING, project_override
+from .eligibility import Eligibility, checked_sources
 
 PRESETS = ("coding", "cold_review", "quick_handoff")
 INDEPENDENT_HEADING = "# 白纸冷审 / 独立探索"
@@ -106,19 +107,20 @@ def _params(scope, reference_time):
 
 
 @contextmanager
-def _read_valid(db):
+def _read_valid(db, reference_time=None):
     # 也支持圆桌在原主库事务内重验冻结选材。副库只读，缺失时不初始化。
     from .service import Service
-    stones = Service(db.runtime, initialize=False).archive.tombstone_filter()
-    with db.read_strict() as conn:
-        yield conn, tombstone_sql(conn, stones)
+    hub = Service(db.runtime, initialize=False)
+    from .db import Database
+    with db.read_strict() as conn, checked_sources(hub, conn if isinstance(db, Database) else None):
+        yield conn, Eligibility(hub, conn, clock=expiration(reference_time)).sql
 
 
 def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, workspace_path=None):
     """本机卡片可以展示私有记忆。出站包不从这里取材。"""
     state = local_state.project_snapshot()
     archived = state["archived_scopes"]
-    with _read_valid(db) as (conn, allowed):
+    with _read_valid(db, reference_time) as (conn, allowed):
         active = f"{_ACTIVE} AND {OUTBOUND_SQL} AND {allowed}"
         scope = resolve_scope(conn, state, explicit_scope=scope, workspace_path=workspace_path,
                               paths=db.runtime)["scope"]
@@ -146,8 +148,9 @@ def build_wakeup_card(db, local_state, *, scope=None, reference_time=None, works
         card = conn.execute(f"SELECT m.visibility {_CURRENT} WHERE {active} AND {_CARD} "
                             f"ORDER BY {_LATEST} LIMIT 1", params).fetchone()
         domains = {"domain:playbook"}
-        domains.update(r[0] for r in conn.execute("""
-            SELECT scope FROM memory WHERE scope GLOB 'domain:?*'
+        from .ideas import ordinary_sql
+        domains.update(r[0] for r in conn.execute(f"""
+            SELECT scope FROM memory m WHERE scope GLOB 'domain:?*' AND {ordinary_sql()}
             UNION SELECT scope FROM scope_meta WHERE scope GLOB 'domain:?*'"""))
         return dict(pinned_heading=PINNED_HEADING, pinned_redlines=pins, active_handoffs=handoffs,
                     scope_handoffs=[r for r in handoffs if r["scope"] == scope],
@@ -174,14 +177,14 @@ def _changed():
 def _outbound(conn, allowed, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
               group=None, group_by_scope=False, archived_scopes=()):
     # 计数与正文使用同一读快照、同一筛选范围。私有条目仅作计数，不读取其正文。
-    query = f"{_CURRENT} WHERE {_ACTIVE} AND {OUTBOUND_SQL} AND ({where})"
+    query = f"{_CURRENT} WHERE {_ACTIVE} AND {OUTBOUND_SQL} AND {allowed} AND ({where})"
     private = conn.execute(f"SELECT count(*) {query} AND m.visibility<>'shareable'", params).fetchone()[0]
     if max_chars is not None:
         # 即使只计字段名，每条也至少占用这些字符。多取一条判断截断，避免加载整个库的正文。
         limit = max_chars // sum(map(len, _TRACE)) + 1
     rows, rejected = filter_outbound_rows(conn.execute(f"""
         SELECT {_FIELDS},m.meta_updated_at,m.meta_device {query}
-        AND m.visibility='shareable' AND {allowed} ORDER BY {order} LIMIT :limit
+        AND m.visibility='shareable' ORDER BY {order} LIMIT :limit
     """, dict(params, limit=limit)))
     items, counts, sources = [], Counter(), []
     markdown, section, truncated = heading, None, False
@@ -239,7 +242,7 @@ def pet_topics(root, *, scope="global"):
 
 
 def build_user_card(db, *, reference_time=None, include_habits=False):
-    with _read_valid(db) as (conn, allowed):
+    with _read_valid(db, reference_time) as (conn, allowed):
         if include_habits:
             # 仅供快捷复制。迁移向导和其他调用仍只读取当前个人说明书。
             return _outbound(conn, allowed, _params("global", reference_time),
@@ -260,7 +263,7 @@ def _pack_scope(conn, state, scope, workspace_path, paths):
 
 def build_portfolio_pack(db, *, scope=None, reference_time=None, workspace_path=None):
     state = LocalState(db.directory.parent).project_snapshot()
-    with _read_valid(db) as (conn, allowed):
+    with _read_valid(db, reference_time) as (conn, allowed):
         scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
         params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(state["archived_scopes"])))
         return _outbound(conn, allowed, params,
@@ -287,7 +290,7 @@ def build_distill_pack(db, *, scope=None, limit=30, reference_time=None, workspa
     if type(limit) is not int or not 1 <= limit <= 100:
         invalid("limit 必须是 1..100 的整数")
     state = LocalState(db.directory.parent).project_snapshot()
-    with _read_valid(db) as (conn, allowed):
+    with _read_valid(db, reference_time) as (conn, allowed):
         scope = _pack_scope(conn, state, scope, workspace_path, db.runtime)
         params = dict(_params(scope, reference_time), archived_scopes=json.dumps(list(state["archived_scopes"])))
         return _outbound(conn, allowed, params,
@@ -355,8 +358,12 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
     state = LocalState(db.directory.parent).project_snapshot()
     archived = state["archived_scopes"]
     params["archived_scopes"] = json.dumps(list(archived))
-    with _read_valid(db) as (conn, allowed):
+    with _read_valid(db, reference_time) as (conn, allowed):
         params["scope"] = _pack_scope(conn, state, scope, workspace_path, db.runtime)
+        if include_global and params["scope"] not in (None, "global"):
+            policy = INDEPENDENT_SQL if independent else OUTBOUND_SQL
+            override = project_override(allowed, policy + " AND m.visibility='shareable'", ":scope", ":clock")
+            where = f"({where}) AND {override}"
         visible = _VISIBLE if _local_preview else _NOT_ARCHIVED
         pack = _outbound(conn, allowed, params, f"{visible} AND ({where})", heading=heading[:max_chars],
                          group=_section, order=order, max_chars=max_chars, archived_scopes=archived)

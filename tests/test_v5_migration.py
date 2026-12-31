@@ -9,32 +9,36 @@ import zipfile
 from memhub.cloud import Cloud
 from memhub.budget import estimated_tokens
 from memhub.config import ROOT
-from memhub.db import _transaction, file_lock
+from memhub.db import SCHEMA_VERSION, _transaction, file_lock
 from memhub.models import HubError, compact, now
 from memhub.search import index_version
 from memhub.service import Service
 from tests.common import HubCase
 
 
+def legacy_v4(root):
+    db = Service(root, initialize=False).db
+    db.directory.mkdir(parents=True)
+    schema = (ROOT / "memhub/schema.sql").read_text("utf-8").split("-- v6 changes")[0]
+    schema = schema.split("-- v5 indexes")[0] + schema.split("-- end v5 local")[1]
+    schema = "\n".join(s for s in schema.splitlines() if not s.strip().startswith(
+        ("constraint_level ", "state ", "review_after ", "evidence_json ")))
+    with file_lock(db.lock), db._writer() as conn, _transaction(conn):
+        conn.executescript(schema)
+        conn.execute("PRAGMA user_version=4")
+        for pinned in (0, 1):
+            stamp, mid = now(), uuid.uuid4().hex
+            conn.execute("INSERT INTO memory VALUES(?,'项目','fact',NULL,?,NULL,'private',?,?,'old')",
+                         (mid, stamp, pinned, stamp))
+            conn.execute("""INSERT INTO version VALUES(NULL,?,1,NULL,?,?,'[]',0.5,'我','',?,NULL,?,NULL,'old')""",
+                         (mid, "旧版标题" + str(pinned), "迁移指纹复核内容", stamp, str(uuid.uuid4())))
+            index_version(conn, conn.execute("SELECT * FROM current_version WHERE mid=?", (mid,)).fetchone())
+    return db
+
+
 class V5Tests(HubCase):
     def legacy(self, name="v4"):
-        db = Service(self.root / name, initialize=False).db
-        db.directory.mkdir(parents=True)
-        schema = (ROOT / "memhub/schema.sql").read_text("utf-8")
-        schema = schema.split("-- v5 indexes")[0] + schema.split("-- end v5 local")[1]
-        schema = "\n".join(s for s in schema.splitlines() if not s.strip().startswith(
-            ("constraint_level ", "state ", "review_after ", "evidence_json ")))
-        with file_lock(db.lock), db._writer() as conn, _transaction(conn):
-            conn.executescript(schema)
-            conn.execute("PRAGMA user_version=4")
-            for pinned in (0, 1):
-                stamp, mid = now(), uuid.uuid4().hex
-                conn.execute("INSERT INTO memory VALUES(?,'项目','fact',NULL,?,NULL,'private',?,?,'old')",
-                             (mid, stamp, pinned, stamp))
-                conn.execute("""INSERT INTO version VALUES(NULL,?,1,NULL,?,?,'[]',0.5,'我','',?,NULL,?,NULL,'old')""",
-                             (mid, "旧版标题" + str(pinned), "迁移指纹复核内容", stamp, str(uuid.uuid4())))
-                index_version(conn, conn.execute("SELECT * FROM current_version WHERE mid=?", (mid,)).fetchone())
-        return db
+        return legacy_v4(self.root / name)
 
     def installed_v4(self, name="v4"):
         from memhub.installation import create_layout
@@ -111,18 +115,18 @@ class V5Tests(HubCase):
 
     def test_v4_rollback_retry_and_reopen(self):
         db = self.legacy()
-        with db.read_strict() as conn:
+        with db.inspect_schema() as conn:
             original = list(map(tuple, conn.execute("SELECT mid,vuid,meta_updated_at FROM memory JOIN version USING(mid)")))
         with patch("memhub.db.fault", side_effect=RuntimeError), self.assertRaises(RuntimeError):
-            db.initialize()
-        with db.read_strict() as conn:
+            db.initialize(staged=True)
+        with db.inspect_schema() as conn:
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertFalse(conn.execute("PRAGMA table_info(dedup_index)").fetchall())
             self.assertNotIn("state", [r[1] for r in conn.execute("PRAGMA table_info(memory)")])
-        db.initialize()
+        db.initialize(staged=True)
         db.initialize()
         with db.read_strict() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
             self.assertCountEqual(original, map(tuple, conn.execute(
                 "SELECT mid,vuid,meta_updated_at FROM memory JOIN version USING(mid)")))
             self.assertEqual(list(map(tuple, conn.execute("""SELECT constraint_level,state,visibility,review_after,
@@ -157,7 +161,7 @@ class V5Tests(HubCase):
         before = inspect_databases(source)
         stage = runtime(self.root / "暂存")
         after = copy_databases(source, stage, before)
-        self.assertEqual(after["hub.sqlite3"]["version"], 5)
+        self.assertEqual(after["hub.sqlite3"]["version"], SCHEMA_VERSION)
         self.assertEqual(before, inspect_databases(source))
         self.assertFalse(list(stage.user_root.rglob("*.bak")))
 
@@ -247,7 +251,7 @@ class V5Tests(HubCase):
         self.assertEqual(sha256(package.read_bytes()).hexdigest(), m["zip_sha256"])
         self.assertCountEqual([i["constraint_level"] for i in self.hub.browse()["items"]], ["none", "core"])
         self.assertTrue(self.hub.verify()["ok"])
-        self.assertEqual(cloud.push()["schema_version"], 5)
+        self.assertEqual(cloud.push()["schema_version"], SCHEMA_VERSION)
 
     def test_cloud_slot_conflict_keeps_v5_fields_and_privacy(self):
         a, b = Cloud(self.hub), Cloud(Service(self.root / "B"))
@@ -290,8 +294,10 @@ class V5Tests(HubCase):
             self.assertEqual(verify_evidence(dict(file, ref=ref), self.root), "INVALID_REFERENCE")
         session = dict(kind="session", ref="test", revision="1")
         for revisions, expected in [(None, "UNVERIFIABLE"), ({}, "NOT_FOUND"),
-                                    ({"test": "2"}, "MISMATCH"), ({"test": "1"}, "MATCH")]:
+                                    ({"test": "2"}, "MISMATCH"), ({"test": "1"}, "UNVERIFIABLE")]:
             self.assertEqual(verify_evidence(session, session_revisions=revisions), expected)
+        self.assertEqual(verify_evidence(dict(session, kind="session_revision"),
+                                         session_revisions={"test": "1"}), "MATCH")
 
     def test_git_commit_and_freshness(self):
         import subprocess
