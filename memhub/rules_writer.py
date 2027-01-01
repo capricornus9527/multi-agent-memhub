@@ -240,30 +240,56 @@ def confirm(hub, op_id):
         return result
 
 
-_RISK = re.compile(r"redline|红线|禁止|必须|严禁|不得|授权|允许|权限|冲突|搬迁|路径失效|"
-                   r"绝不|一律|凭据|密钥|无需确认|always|never|must|allow|permission", re.I)
+_REDLINE = re.compile(r"红线|\bred[ -]?lines?\b", re.I)
+_READ_SCOPE = re.compile(r"(?:可读(?:取)?|允许读取|读取授权)(?:的)?(?:目录|范围|路径|项目|文件)")
+_READ_GRANT = re.compile(r"(?:可以?|允许|授权|准许|获准)读取|可读(?:目录|范围|路径|项目|文件)")
+_OUTBOUND = re.compile(r"上传|外发|对外(?:发送|分享|发布)|\b(?:upload|send|share)\b", re.I)
+_MUTATION = re.compile(r"写回|写入|提交|推送|发布|覆盖|删除|\b(?:write[ -]?back|commit|push|delete)\b", re.I)
+_PERMIT = re.compile(r"允许|放行|可以|自动|免核对|无需|直接|\bauto(?:matically)?\b|\bwithout\b", re.I)
+_RESTRICT = re.compile(r"禁止|严禁|不得|不允许|须(?:先)?(?:确认|核对)|\b(?:never|must not|do not)\b", re.I)
 
 
-def _risk(change, op):
+def _rule_boundaries(text):
+    """按整区提取红线、授权和约束，避免仅凭变更行或语气词判断。"""
+    redlines, grants, restrictions = [], set(), set()
+    level = 0
+    section = {}
+    for line in text.splitlines():
+        heading = re.match(r"^\s*(#{1,6})\s+", line)
+        if heading:
+            depth = len(heading[1])
+            section = {k: v for k, v in section.items() if k < depth}
+            section[depth] = line.strip()
+            if not level or depth <= level:
+                level = depth if _REDLINE.search(line) else 0
+        if level or re.match(r"^\s*[-*【\[]*\s*(?:全局|硬)?(?:红线|redline)", line, re.I):
+            redlines.append(line.strip())
+        context = tuple(section.values())
+        item = re.match(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)", line)
+        if item and any(_READ_SCOPE.search(title) for title in context):
+            grants.add((context, item[1].strip()))
+        for clause in re.split(r"[。；;，,]|\.(?=\s|$)", line):
+            restriction = _RESTRICT.search(clause)
+            permit = _PERMIT.search(clause)
+            if (_OUTBOUND.search(clause) or _READ_GRANT.search(clause)
+                    or (restriction and (_MUTATION.search(clause) or "读取" in clause))
+                    or (permit and _MUTATION.search(clause, permit.end()))):
+                target = restrictions if restriction else grants
+                target.add((context, clause.strip()))
+    return redlines, grants, restrictions
+
+
+def _risk(change, op, before, after):
     if op["zone"] == "l0":
-        return None
-    if change not in ("explicit", "mechanical", "routine"):
+        return None  # 本机生成的指针，已单独校验来源。
+    if change in ("redline", "authorization", "cross_layer", "conflict", "invalid_path"):
         return change
-    if change == "mechanical" and op["format_only"]:
-        return None
-    for h in op["hunks"]:
-        if any(_RISK.search(s) for s in h["old"] + h["new"]):
-            return "sensitive_rule"
-        if change == "mechanical":
-            return "semantic_change"
-        if change == "routine" and not h["old"] and any(
-                re.search("原则|应当|务必|始终", line) for line in h["new"]):
-            return "new_principle"
+    # 同一句写到另一个项目标题下也会扩大范围，不能凭全文件去重结果免审。
+    old, granted, restricted = _rule_boundaries(before)
+    new, grants, restrictions = _rule_boundaries(after)
+    if old != new or grants - granted or restricted - restrictions:
+        return "sensitive_rule"
     return None
-
-
-def _canonical(text):
-    return list(dict.fromkeys(s.strip().rstrip("。.") for s in text.splitlines() if s.strip()))
 
 
 def reject(hub, op_id):
@@ -320,6 +346,7 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
         if not hosts:
             invalid("没有已绑定宿主")
         ops = []
+        mode = policy(hub)
         scanned, unchanged = set(), set()
         for host in hosts:
             path = _target(hub, host, workspace_path)
@@ -355,9 +382,8 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
                     old_summary = text[i:j].partition("。活跃项目：")[0] or "全局红线摘要："
                     new_summary = content.partition("。活跃项目：")[0]
                     op["redline_changed"] = old_summary != new_summary
-                elif change == "mechanical":
-                    op["format_only"] = _canonical(text[i:j]) == _canonical(body)
-                ops.append(op)
+                risk = "strict" if mode != "moderate" else _risk(change, op, text, after.decode("utf-8-sig"))
+                ops.append((op, risk))
             else:
                 unchanged.add(path)
         previous_by_path = {}
@@ -370,10 +396,8 @@ def propose_or_apply(hub, *, host_id=None, workspace_path=None, zone="shared",
             _discard_proposals(previous_by_path.get(path, ()))
         if not ops:
             return dict(status="unchanged")
-        mode = policy(hub)
         results = []
-        for op in ops:
-            risk = "strict" if mode != "moderate" else _risk(change, op)
+        for op, risk in ops:
             previous = previous_by_path.get(Path(op["path"]), ())
             keep = None
             if risk:

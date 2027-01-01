@@ -2256,13 +2256,13 @@ function renderCatalogDetail() {
   if (!isApi) {
     actions.appendChild(btn('直接打开文件', async function () {
       try {
-        await api('/api/catalog/open', { id: it.id, mode: 'file', expected_source_id: it.source_id, expected_version: it.version });
+        await api('/api/catalog/open', { id: it.id, mode: 'file', expected_source_id: it.source_id, expected_path: it.path });
         showToast('✓ 已打开本机文件');
       } catch (err) { showToast(err.message); }
     }, 'btn primary sm', 'ic-file'));
     actions.appendChild(btn('打开所在文件夹', async function () {
       try {
-        await api('/api/catalog/open', { id: it.id, mode: 'folder', expected_source_id: it.source_id, expected_version: it.version });
+        await api('/api/catalog/open', { id: it.id, mode: 'folder', expected_source_id: it.source_id, expected_path: it.path });
         showToast('✓ 已打开所在文件夹');
       } catch (err) { showToast(err.message); }
     }, 'btn ghost sm', 'ic-folder'));
@@ -2737,7 +2737,7 @@ async function loadUpdates(action, version) {
   const result = $('upgradeResult');
   try {
     const body = {action: action};
-    if (['enable', 'mcp_enable', 'check', 'defer', 'install'].includes(action)) body.confirm = true;
+    if (['enable', 'mcp_enable', 'defer', 'install'].includes(action)) body.confirm = true;
     if (action === 'preflight' || action === 'install') {
       body.version = version;
       result.hidden = false;
@@ -3080,8 +3080,7 @@ $('updateLocalForm').onsubmit = event => {
   return installFromUpdateDialog('install_local', sha256 ? {path, sha256} : {path});
 };
 
-$('checkUpdates').onclick = () => confirmAction('检查稳定版',
-  '本次将连接 GitHub，仅读取忆桥官方发布信息。', () => loadUpdates('check'));
+$('checkUpdates').onclick = () => loadUpdates('check');
 $('toggleUpdates').onclick = () => updateReport && updateReport.enabled ? loadUpdates('disable') :
   confirmAction('开启每日检查', '管理台每 24 小时连接 GitHub 检查一次稳定版，失败后稍晚重试。可随时关闭。', () => loadUpdates('enable'));
 $('toggleMcpUpdates').onclick = () => updateReport && updateReport.mcp ? loadUpdates('mcp_disable') :
@@ -3371,21 +3370,23 @@ function renderRelayHosts(directions) {
   }
 }
 $('relayPath').oninput = $('relaySource').onchange = () => { $('relayResult').textContent = ''; };
-$('checkRelay').onclick = () => {
+$('checkRelay').onclick = async () => {
   const source = $('relaySource').value, workspace_path = $('relayPath').value.trim();
   if (!source) return showToast('请先加载接力方向');
   const reader = $('relaySource').selectedOptions[0].dataset.reader;
-  confirmAction('手动检查接力', workspace_path + ' · ' + source + ' → ' + reader +
-    '。仅按现有授权列举或读取匹配片段，页面只返回状态，不保存正文。', async () => {
-    const out = $('relayResult');
-    out.textContent = '未核实';
-    const data = await api('/api/relay-check', {source, reader, workspace_path, confirm:true});
+  const out = $('relayResult');
+  out.textContent = '正在检查…';
+  $('checkRelay').disabled = true;
+  try {
+    const data = await api('/api/relay-check', {source, reader, workspace_path});
     if (source !== $('relaySource').value || workspace_path !== $('relayPath').value.trim()) return;
     const messages = {matched:'手动读到匹配片段，不代表助手已调用', list_only:'仅列表授权',
       choose:'候选有歧义或来源缺失，请核对会话', project_conflict:'检查唯一项目绑定与归档状态',
       unavailable:'未读到片段，请核对来源、授权和样例，或使用交接'};
     out.textContent = fmtDate(data.checked, true) + ' · ' + (messages[data.status] || '未核实，请重新检查');
-  });
+  } catch (err) {
+    if (source === $('relaySource').value && workspace_path === $('relayPath').value.trim()) out.textContent = err.message;
+  } finally { $('checkRelay').disabled = false; }
 };
 
 const rootLabels = {
@@ -3432,7 +3433,7 @@ function externalPolicyControls(agent, scopes, web) {
     const category = el('div', 'row wrap gap-xs');
     category.append(el('strong', '', '灵感与想法'), v3Label('读取', read), v3Label('写入', write),
       v3Label('包括未归属项目的灵感', personal));
-    root.append(category, el('small', 'hint', '无项目灵感无需勾选通用习惯。只回读逐条授权的待验证版本，私有原件不共享。'));
+    root.append(category, el('small', 'hint', '无项目灵感无需勾选通用习惯。只回读授权范围内由个人网页提交的可分享待验证灵感。本机私有原件不共享。'));
   }
   root.append(el('strong', '', '普通记忆与逐项目授权'),
     el('small', 'hint', web ? '项目读写同时限制普通记忆和灵感。仅开放项目灵感时，保持「普通记忆」未勾选。'
@@ -3513,7 +3514,7 @@ function renderExternalAgent(agent, scopes) {
   form.append(v3Label('启用', enabled), v3Label('账号归属', account),
     el('small', 'hint', '仅限个人账号使用（勿绑共享或实验室账号），账号备注不能证明身份。'));
   if (policies) form.append(v3Label('所有类别的权限上限', permission), v3Label('入库策略', approval),
-    policies.root, el('small', 'hint', '权限变化后旧回读许可会失效。撤权只能停止后续投递。'), status, buttons, preview);
+    policies.root, el('small', 'hint', '撤权立即停止后续访问，已发送的内容无法收回。'), status, buttons, preview);
   else form.append(scopeGroup, v3Label('权限', permission), status, buttons, v3Label('入库策略', approval));
   const card = v3Card(agent.display_name);
   if (!web) card.append(form);
@@ -3610,7 +3611,7 @@ function renderExternalAgent(agent, scopes) {
   }
   if (web) {
     card.className += ' tunnel-guide';
-    const personal = v3Check(false);
+    const personal = v3Check(savedEnabled);
     const first = v3Card('① 核对账号', v3Label('仅限个人 Plus 账号（严禁用于实验室/团队 Pro）', personal));
     const second = el('fieldset', 'card stack-sm'), third = el('fieldset', 'card stack-sm');
     tunnelPanel = buildTunnelPanel();
@@ -3621,9 +3622,9 @@ function renderExternalAgent(agent, scopes) {
       control('查看完整脚本与配置', 'prompt'));
     const guide = '请一步一步帮我检查个人 Plus 账号的网页 ChatGPT 能否接入忆桥。先确认账号与个人隧道归属，' +
       '如果是团队、共享或实验室账号，请立即停止。请指导我选择自己的隧道并添加连接，' +
-      '不要索取密钥。没有独占账号与工作区绑定证明时，停止读写，请我在本机核对。';
+      '不要索取密钥。按我在忆桥中勾选的类别、项目和读写权限操作。';
     third.append(el('h3', '', '③ 授权并复制接入引导'),
-      el('p', 'hint', '隧道连通不代表身份已核验。没有独占账号与工作区绑定证明时，网页读写关闭，请在本机记灵感或核对待确认提案。'),
+      el('p', 'hint', '仅填到个人 Plus 的自定义 MCP 连接器，不要配置到实验室 Pro。忆桥无法通过隧道识别登录套餐。'),
       form, btn('一键复制白话接入引导', () => copyText(guide, '已复制，请发给个人网页 ChatGPT'), 'btn primary sm'), debug);
     personal.onchange = () => { second.disabled = third.disabled = !personal.checked; };
     personal.onchange();
@@ -3779,7 +3780,7 @@ function renderExternalAgents(data) {
     const preview = (data.external_previews || {})[agent.agent_id];
     let text = externalStatusText[report && report.last_status] || '待刷新';
     if (preview && preview.enabled) {
-      if (!preview.verified) text = '身份待核验，已关闭读写';
+      if (!preview.verified) text = '连接方式不匹配，已关闭读写';
       else if (report && report.last_status === 'unconfigured') text = '未授权普通记忆';
       else text = '普通记忆 · ' + text;
     }
@@ -6244,19 +6245,6 @@ async function openIdeaDetail(box, row) {
     await showIdeaText(text, item, false, item);
     tools.append(btn('回原话', () => showIdeaText(source, Object.assign({}, item), true)));
     if (state.overview.writable) {
-      if (Number.isInteger(item.grant_generation)) {
-        tools.append(btn('授权个人网页回读', () => openModal('核对本次回读范围', panel => {
-          if (item.truncated) throw new Error('请先继续读取完整内容');
-          panel.append(el('p', 'hint', '仅授权个人网页回读当前待验证版本。撤权只能阻止后续读取。'),
-            el('strong', '', item.title), el('pre', '', item.body));
-          $('modalSubmit').textContent = '确认授权';
-          return async () => {
-            await api('/api/platforms/external', Object.assign(ideaVersion(item),
-              {action:'grant_idea', confirm:true, expected_generation:item.grant_generation}));
-            await openIdeaDetail(box, row);
-          };
-        })));
-      }
       if (!item.archived) {
         tools.append(btn('补充修订', () => {
           if (item.truncated) return showToast('请先继续读取完整内容，再修订');
@@ -6638,10 +6626,17 @@ async function loadArchive(offset = 0, filters) {
 }
 
 $('archiveSearch').onsubmit = event => { event.preventDefault(); return loadArchive(); };
-$('archiveSync').onclick = () => confirmAction('同步档案', '读取已授权平台的近期对话。', async () => {
-  await v3Post('/api/archive', 'sync');
-  await loadArchive();
-});
+$('archiveSync').onclick = async () => {
+  $('archiveSync').disabled = true;
+  try {
+    const report = await api('/api/archive', {action:'sync'});
+    await loadArchive();
+    const failures = report.failures || [];
+    showToast(failures.length ? failures.length + ' 个来源同步未完成 · ' + failures[0].reason :
+      report.status === 'cancelled' ? '同步已取消' : report.results.length ? '档案同步完成' : '暂无已授权的自动采集来源');
+  } catch (err) { showToast(err.message); }
+  finally { $('archiveSync').disabled = false; }
+};
 $('archiveImport').onclick = () => confirmAction('导入 ChatGPT 导出包', '将所选导出包的对话保存在本机。', async () => {
   await v3Post('/api/archive', 'import', {path:$('archiveImportPath').value.trim()});
   await loadArchive();

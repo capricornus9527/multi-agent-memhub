@@ -417,14 +417,7 @@ class Catalog(Database):
                         if previous == stamp:
                             result["skipped"] += 1
                             continue
-                        with open_file(path) as stream:
-                            actual = verified_info(stream, info)
-                            if stamp != _file_stamp(actual):
-                                raise ValueError("扫描期间文件已变化")
-                            items = _extract(kind, path, stream, actual)
-                            current = plain_file(path)
-                            if stamp != _file_stamp(current):
-                                raise ValueError("扫描期间文件已变化")
+                        items = _extract_file(kind, path, info)
                     else:
                         stamp = (0, 0)
                         items = _api_items(path, self.http_opener, isolated=self.runtime.isolated)
@@ -436,16 +429,7 @@ class Catalog(Database):
                         old[name] = previous
                     warnings.append(f"{name}：{exc}")
                     continue
-                conn.execute("DELETE FROM catalog_meta WHERE source_id=? AND path=?", (sid, name))
-                conn.execute("INSERT INTO catalog_meta VALUES(?,?,?,?)", (sid, name, *stamp[:2]))
-                if isinstance(path, Path):
-                    conn.execute("INSERT INTO catalog_file VALUES(?,?,?,?)", (sid, name, *stamp[2:]))
-                last, = conn.execute("""UPDATE catalog_sequence SET last_id=last_id+?
-                                        WHERE singleton=1 RETURNING last_id""", (len(items),)).fetchone()
-                conn.executemany("""
-                    INSERT INTO catalog_item(id,source_id,source_type,path,title,summary,metadata_json)
-                    VALUES(?,?,?,?,?,?,?)""", ((i, sid, kind, name, *item)
-                                              for i, item in enumerate(items, last-len(items)+1)))
+                _replace_items(conn, source, path, stamp, items)
                 result["indexed"] += len(items)
         except (HubError, OSError) as exc:
             warnings.append(f"{source['label']}：{exc}")
@@ -506,26 +490,33 @@ class Catalog(Database):
             item["metadata"] = json.loads(item.pop("metadata_json"))
         return {"items": items}
 
-    def resolve_open_target(self, item_id, *, mode="file", expected_source_id=None, expected_version=None):
-        from .context_pack import attachment_revision
+    def resolve_open_target(self, item_id, *, mode="file", expected_source_id=None, expected_version=None,
+                            expected_path=None, on_stale=None):
+        """打开授权路径上的最新文件。兼容旧客户端的 expected_version，固定版本只在引用时核对。"""
         if type(item_id) is not int or item_id <= 0 or item_id >= 2**63:
             invalid("需要有效的正整数资料 ID")
         if mode not in ("file", "folder"):
             invalid("mode 必须为 file 或 folder")
+        if expected_path is not None and (not isinstance(expected_path, str) or not isinstance(expected_source_id, str)):
+            invalid("按旧路径打开须同时提供来源 ID 和路径")
         with self.read_strict() as conn:
             if conn is None:
                 raise HubError("NOT_FOUND", "尚未建立本地资料索引")
-            row = conn.execute("""SELECT i.*,m.mtime_ns,m.file_size FROM catalog_item i
-                                  JOIN catalog_meta m USING(source_id,path) WHERE i.id=?""", (item_id,)).fetchone()
-            identity = None
-            if row and conn.execute("SELECT 1 FROM sqlite_schema WHERE name='catalog_file'").fetchone():
-                identity = conn.execute("SELECT dev,ino FROM catalog_file WHERE source_id=? AND path=?",
-                                        (row["source_id"], row["path"])).fetchone()
+            row = conn.execute("SELECT id,source_id,path FROM catalog_item WHERE id=?", (item_id,)).fetchone()
+            if row is None and expected_path is not None:
+                # 重扫可能已分配新编号。只使用当前索引中的路径，不能直接打开请求提供的任意文件。
+                row = conn.execute("SELECT id,source_id,path FROM catalog_item WHERE source_id=? AND path=?",
+                                   (expected_source_id, expected_path)).fetchone()
+            stamp = None
+            if row and on_stale and conn.execute("SELECT 1 FROM sqlite_schema WHERE name='catalog_file'").fetchone():
+                stamp = conn.execute("""SELECT mtime_ns,file_size,dev,ino FROM catalog_meta
+                    JOIN catalog_file USING(source_id,path) WHERE source_id=? AND path=?""",
+                    (row["source_id"], row["path"])).fetchone()
         if row is None:
             raise HubError("NOT_FOUND", "资料条目不存在")
         if (expected_source_id is not None and expected_source_id != row["source_id"]
-                or expected_version is not None and expected_version != attachment_revision(row)):
-            raise HubError("VERSION_CONFLICT", "资料来源或版本已变化，请刷新后重新选择")
+                or expected_path is not None and expected_path != row["path"]):
+            raise HubError("VERSION_CONFLICT", "资料来源或路径已变化，请刷新后重新选择")
         state = self.state.read_readonly()
         sources = {s["id"]: s for s in state["catalog_sources"]}
         source = sources.get(row["source_id"])
@@ -539,19 +530,19 @@ class Catalog(Database):
         target = external_source(self.runtime, raw_path)
         if target.name.casefold() == "zotero.sqlite":
             raise HubError("FORBIDDEN", "禁止打开活跃 zotero.sqlite")
-        if row["source_type"] == "jupyter" and _checkpoint(target):
+        if _checkpoint(target):
             raise HubError("FORBIDDEN", "禁止打开检查点目录内的文件")
         try:
             if _directory_binding(self.runtime, state, source) is not source:
                 raise HubError("VERSION_CONFLICT", "旧来源需先更新索引以核对目录身份")
             src_root = _source_path(self.runtime, source["source_type"], source["path"])
             info = plain_file(target)
-            if not identity or _file_stamp(info) != (row["mtime_ns"], row["file_size"], *identity):
-                raise HubError("VERSION_CONFLICT", "文件已变化，请更新索引后重新选择")
             src_real = Path(_strip_prefix(os.path.realpath(src_root, strict=True)))
             target_real = Path(_strip_prefix(os.path.realpath(target, strict=True)))
             if target_real != src_real and not target_real.is_relative_to(src_real):
                 raise HubError("FORBIDDEN", "目标文件不在授权白名单目录内")
+            if on_stale and (not stamp or not info.st_ino or tuple(stamp) != _file_stamp(info)):
+                on_stale(lambda: self._refresh_file(source, target, row["id"]))
             return target_real if mode == "file" else target_real.parent
         except FileNotFoundError as exc:
             raise HubError("NOT_FOUND", "文件已移动或删除，请先刷新索引") from exc
@@ -559,6 +550,48 @@ class Catalog(Database):
             raise
         except (OSError, ValueError) as exc:
             raise HubError("FORBIDDEN", "仅允许打开白名单内未重定向的普通文件") from exc
+
+
+    def _refresh_file(self, source, path, item_id):
+        """后台只提取刚打开的本地文件。重扫或移除来源后不覆盖新索引。"""
+        sid = source["id"]
+        if self._require_source(sid) != source:
+            return
+        _directory_binding(self.runtime, self.state.read_readonly(), source)
+        info = plain_file(path)
+        items = _extract_file(source["source_type"], path, info)
+        with self.write() as conn:
+            if not conn.execute("SELECT 1 FROM catalog_item WHERE id=? AND source_id=? AND path=?",
+                                (item_id, sid, str(path))).fetchone():
+                return
+            _directory_binding(self.runtime, self.state.read_readonly(), source)
+            if _file_stamp(info) == _file_stamp(plain_file(path)):
+                _replace_items(conn, source, path, _file_stamp(info), items)
+
+
+def _extract_file(kind, path, info):
+    with open_file(path) as stream:
+        actual = verified_info(stream, info)
+        if _file_stamp(info) != _file_stamp(actual):
+            raise ValueError("扫描期间文件已变化")
+        items = _extract(kind, path, stream, actual)
+        if _file_stamp(info) != _file_stamp(plain_file(path)):
+            raise ValueError("扫描期间文件已变化")
+        return items
+
+
+def _replace_items(conn, source, path, stamp, items):
+    sid, kind, name = source["id"], source["source_type"], str(path)
+    conn.execute("DELETE FROM catalog_meta WHERE source_id=? AND path=?", (sid, name))
+    conn.execute("INSERT INTO catalog_meta VALUES(?,?,?,?)", (sid, name, *stamp[:2]))
+    if isinstance(path, Path):
+        conn.execute("INSERT INTO catalog_file VALUES(?,?,?,?)", (sid, name, *stamp[2:]))
+    last, = conn.execute("""UPDATE catalog_sequence SET last_id=last_id+?
+                            WHERE singleton=1 RETURNING last_id""", (len(items),)).fetchone()
+    conn.executemany("""
+        INSERT INTO catalog_item(id,source_id,source_type,path,title,summary,metadata_json)
+        VALUES(?,?,?,?,?,?,?)""", ((i, sid, kind, name, *item)
+                                  for i, item in enumerate(items, last-len(items)+1)))
 
 
 _SKIP = {".git", ".venv", ".memhub", ".ipynb_checkpoints", "node_modules", "__pycache__"}

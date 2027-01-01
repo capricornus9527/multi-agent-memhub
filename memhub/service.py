@@ -1,12 +1,14 @@
 """所有人工和自动写入共用的事务边界。"""
 from contextlib import ExitStack, contextmanager, nullcontext
 from collections import OrderedDict
+from functools import wraps
 import hashlib
 import json
 import logging
 import re
 import sqlite3
 import threading
+import time
 import unicodedata
 import uuid
 
@@ -18,6 +20,26 @@ from .local_state import LocalState, project_binding, project_stamp
 from .models import (KINDS, LEVELS, REQUIRED_SLOT, STATES, HubError, compact, diagnostic_error, evidence_json, expiration, fault, flag,
                      invalid, is_uuid4, line, meta_revision, now, validate_body, validate_tags, visibility_value, weight)
 from .scope import is_reserved_scope, project_path_key, resolve_scope, validate_project_path
+
+
+def _read_attempts(query):
+    """丢弃冲突的整轮结果，退出所有快照和下发锁后再取最新授权。仅用于只读入口。"""
+    delays = (0, 0.01, 0.03, 0.09)
+    for attempt, delay in enumerate(delays):
+        if delay:
+            time.sleep(delay)
+        try:
+            return query(attempt > 0)
+        except HubError as exc:
+            if exc.code not in ("VERSION_CONFLICT", "DB_BUSY") or attempt == len(delays) - 1:
+                raise
+
+
+def retry_read(query):
+    @wraps(query)
+    def read(*args, **kwargs):
+        return _read_attempts(lambda _: query(*args, **kwargs))
+    return read
 
 
 def _alignment(resolution):
@@ -411,10 +433,12 @@ class Service:
         return self._write("idea", request_id=line(request_id, "request_id"), sync=False, mid=mid,
                            action=action, kind=kind, tool=_tool, expected_vuid=expected_vuid, expected_meta=expected_meta)
 
+    @retry_read
     def idea_search(self, query="", **options):
         with self.db.read_strict() as conn, checked_sources(self, conn):
             return ideas.search(self, conn, query, **options)
 
+    @retry_read
     def idea_detail(self, mid, **options):
         with self.db.read_strict() as conn, checked_sources(self, conn):
             return ideas.detail(self, conn, mid, **options)
@@ -664,12 +688,11 @@ class Service:
                     retractions.extend(self._retractions(conn, operation, result["mid"], old))
                 if request_id is not None:
                     if sources is not None:
+                        effects = []
                         for mid, vuid in sources:
                             lineage.link(conn, result["mid"], mid, vuid)
-                        if any(mid == result["mid"] for mid, _ in sources):
-                            # 计划自身续写背景后，仅允许同一组来源按本次确切的新版本继续。
-                            effects = [dict(mid=mid, vuid=result["vuid"] if mid == result["mid"] else vuid)
-                                       for mid, vuid in sources]
+                            # 背景按实际使用的快照记账。计划自身续写时保留新版本回执。
+                            effects.append(dict(mid=mid, vuid=result["vuid"] if mid == result["mid"] else vuid))
                         conn.execute("DELETE FROM request_log WHERE request_id=? AND payload_hash='reserved'", (request_id,))
                     saved = result | {"_retractions": retractions} if retractions else result
                     receipts.save(conn, request_id, digest, saved, effects=effects)
@@ -1082,6 +1105,7 @@ class Service:
                 report["sync"] = dict(pending=len(mids), errors=[str(exc)])
         return report
 
+    @retry_read
     def wakeup_card(self, **options):
         from .context_pack import build_wakeup_card
         return build_wakeup_card(self.db, self.local_state, **options)
@@ -1106,6 +1130,7 @@ class Service:
         from .context_pack import airdrop_active_brief
         return airdrop_active_brief(self.db, target_dir, **options)
 
+    @retry_read
     def recall(self, scope=None, query="", *, workspace_path=None, mode="normal", detail="full",
                vuids=None, alternatives=None,
                session_id=None, actor_instance=None, track_usage=True, _agent=None, **options):
@@ -1135,23 +1160,25 @@ class Service:
                     partial = dict(receipt.get("partial_full", {}))
                     seen = sorted(set(seen).difference(receipt.get("summary_only", ()), partial))
                 gate = Eligibility(self, conn, resolution["scope"], clock=expiration(options.get("reference_time")))
+                archived = resolution["scope"] in state["archived_scopes"]
                 extra = _alignment(resolution)
-                if mode != "independent":
+                if mode != "independent" and not archived:
                     extra.update(gate.notice)
                 if vuids is not None and detail == "full":
                     seen = [v for v in seen if v not in receipt.get("brief_only", ())]
                 budget = options.get("token_budget", 4096)
-                if vuids is None and isinstance(query, str) and type(budget) is int and budget >= 1024:
+                if not archived and vuids is None and isinstance(query, str) and type(budget) is int and budget >= 1024:
                     hint = suggestion(self, resolution["scope"], query, mode, receipt)
                     if hint and len(compact(hint).encode()) <= budget // 3:
                         extra["dormant"] = hint
                 # 有活跃交接时仅空结果需要接力提示，其余提示一并参与正文预算分配。
                 empty_hint = None
-                if vuids is None and _agent and mode != "independent":
+                if not archived and vuids is None and _agent and mode != "independent":
                     empty_hint = self._relay_hint(conn, resolution, extra, _agent)
                 result = recall(conn, resolution["scope"], query, extra_meta=extra,
                                 archived_scopes=state["archived_scopes"], mode=mode, detail=detail,
-                                exclude_vuids=seen, allowed=gate.sql, partial_full=partial, **options)
+                                exclude_vuids=seen, allowed=gate.sql + (" AND m.scope='global'" if archived else ""),
+                                partial_full=partial, **options)
                 if empty_hint and not result["items"]:
                     from .budget import account
                     candidate = account(dict(result, relay_hint=empty_hint))
@@ -1176,6 +1203,7 @@ class Service:
                 logging.warning("已跳过本次召回热度统计")
         return result
 
+    @retry_read
     def browse(self, *, scope=None, workspace_path=None, query="", kinds=None, actor=None, status=None, limit=50,
                include_expired=False, include_archived=False, include_archived_scopes: bool | None = None,
                reference_time=None, strict=True):
@@ -1198,6 +1226,9 @@ class Service:
             invalid("指定 mid 或 scope 二者之一，kind 仅可配合 scope")
         if type(limit) is not int or not 1 <= limit <= 1000:
             invalid("limit 范围为 1..1000")
+        return _read_attempts(lambda retrying: self._timeline(mid, scope, kind, limit, workspace_path, retrying))
+
+    def _timeline(self, mid, scope, kind, limit, workspace_path, retrying):
         with self.db.read_strict() as conn, checked_sources(self, conn):
             if mid is not None:
                 where, args = "m.mid=?", [_check_mid(mid)]
@@ -1213,6 +1244,11 @@ class Service:
                     args.append(kind)
             from .search import OUTBOUND_SQL
             gate = Eligibility(self, conn, resolution["scope"])
+            # 主动回看可核查历史。自动重查不能借历史权限投递刚被撤回或归档的内容。
+            if retrying:
+                if resolution["scope"] in self.local_state.project_snapshot()["archived_scopes"]:
+                    return {"items": [], **_alignment(resolution)}
+                where += f" AND m.archived_at IS NULL AND {gate.visible}"
             items = []
             histories = {}
             for row in conn.execute(f"""
@@ -1464,7 +1500,7 @@ class Service:
         result = dict(schema_version=SCHEMA_VERSION, resolved_scope=name, scope_resolution=resolution,
                       active_handoffs=[], constraints=[], pending_changes=[],
                       relay_hint=dict(available=False, sources=[]), **_alignment(resolution))
-        if not name:
+        if not name or name in state["archived_scopes"]:
             return result
         from .search import LOCAL_SQL
         gate = Eligibility(self, conn, name)
@@ -1577,6 +1613,7 @@ class Service:
             report["custom_patrols"] = manage(self, "tick", cancel_event=cancel_event)
         return report
 
+    @retry_read
     def brief(self, scope=None, **options):
         from .briefing import build_brief
         if options.get("_agent") and "tier" not in options:
@@ -1605,15 +1642,11 @@ class Service:
              mode="normal", tier="compact", session_id=None, query="", actor_instance=None):
         if detail not in ("compact", "full"):
             invalid("未知的 meta detail")
-        state = self.local_state.project_snapshot()
-        clock = now()
         if detail == "compact":
             from .briefing import pending_once
             from .budget import account
 
-            with self.db.read_strict() as conn, checked_sources(self, conn):
-                overview = self._compact_meta(conn, state, scope, workspace_path,
-                                              _agent if mode != "independent" else None, clock)
+            overview = self._meta_snapshot(scope, workspace_path, _agent if mode != "independent" else None, detail)
             if self._writable or mode != "normal" or session_id is not None:
                 brief = self.brief(scope, workspace_path=workspace_path, mode=mode, tier=tier,
                                    session_id=session_id, query=query, actor_instance=actor_instance, _agent=_agent)
@@ -1629,9 +1662,17 @@ class Service:
             overview["pending_changes"] = pending_once(self, f"local-meta/{_agent or 'local'}", session_id, pending,
                                                        persist=self._writable)
             return account(overview)
+        if mode != "normal" or session_id is not None or query:
+            invalid("唤醒参数须配合 detail=compact")
+        return self._meta_snapshot(scope, workspace_path, _agent, detail)
+
+    @retry_read
+    def _meta_snapshot(self, scope, workspace_path, _agent, detail):
         with self.db.read_strict() as conn, checked_sources(self, conn):
-            if mode != "normal" or session_id is not None or query:
-                invalid("唤醒参数须配合 detail=compact")
+            state = self.local_state.project_snapshot()
+            clock = now()
+            if detail == "compact":
+                return self._compact_meta(conn, state, scope, workspace_path, _agent, clock)
             from .search import active_sql
             gate = Eligibility(self, conn)
             active = active_sql(gate.sql)
@@ -1664,7 +1705,7 @@ class Service:
                 SELECT m.mid,m.kind,m.slot,v.vid,v.vuid,v.title,v.expires_at,({active}) AS active
                 FROM memory m JOIN current_version v USING(mid)
                 WHERE m.scope=? AND m.archived_at IS NULL AND {gate.sql} ORDER BY m.kind,m.slot
-            """, (clock, name)):
+            """, (clock, None if name in state["archived_scopes"] else name)):
                 row = dict(record)
                 valid = row.pop("active")
                 if row["slot"] is not None:

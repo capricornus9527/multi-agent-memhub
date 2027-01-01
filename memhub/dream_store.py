@@ -1,7 +1,27 @@
 """档案 v1 的本机回顾缓存。所有写入均复用 Archive 的写事务。"""
+import json
+
 from .models import compact, now
 
 POLICY = 4
+UNKNOWN_RESULTS = ("TIMEOUT", "SENT_UNKNOWN")
+
+
+def retryable(batch):
+    """只重试已明确失败的调用，响应未知或输入超限不能原样重发。"""
+    return batch["stage"] == "failed" and batch["error_code"] in ("CLI_ERROR", "INVALID_ARGUMENT", "TIMEOUT")
+
+
+def received(batch):
+    """本地完整结果才是回执。L3 发出前暂存的 L2 提取不能代替它。"""
+    from .archive import _hash
+    if batch["stage"] != "sent_unknown" or not batch["result_ref"] or not batch["raw_extract"]:
+        return False
+    try:
+        raw, = json.loads(batch["raw_extract"])
+    except (TypeError, ValueError):
+        return False
+    return isinstance(raw, dict) and not raw.get("pending_review") and _hash(raw) == batch["result_ref"]
 
 
 def initialize(db):

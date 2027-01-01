@@ -357,7 +357,7 @@ def apply(hub, db, *, action, mid, expected_vuid, expected_meta, tool, scope=Non
 def _summary(r, ref):
     return dict(mid=r["mid"], vuid=r["vuid"], meta_revision=meta_revision(r), title=r["title"],
                 tags=json.loads(r["tags_json"]), state=r["state"], archived=bool(r["archived_at"]),
-                scope=r["scope"], visible_to=("网页回读须有当前版本许可" if r["visibility"] == "shareable"
+                scope=r["scope"], visible_to=("个人网页按当前类别和项目权限回读" if r["visibility"] == "shareable"
                                               else _audience(r["scope"])), visibility=r["visibility"],
                 created_at=r["created_at"], updated_at=r["updated_at"],
                 **{k: v for k, v in ref.items() if k != "proof"})

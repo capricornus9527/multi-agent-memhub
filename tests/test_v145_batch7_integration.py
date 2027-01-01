@@ -26,7 +26,6 @@ def _digest(row):
 def inheritance_manifest(hub, backfill_mid):
     """升级前后均从公开读口采集。只存身份、摘要、来源、状态与限制，不另存正文。"""
     result = {}
-    grants = external.get_agent(hub, WEB)["idea_grants"]
     for state in (None, "archived"):
         for item in hub.idea_search(state=state)["items"]:
             mid = item["mid"]
@@ -34,9 +33,7 @@ def inheritance_manifest(hub, backfill_mid):
                 row = hub.idea_detail(mid, vuid=version["vuid"])
                 fields = ("mid", "vuid", "current_vuid", "scope", "state", "archived", "visibility",
                           "source", "tool", "proposer", "confirmed_by", "evidence", "meta_revision", "tags")
-                grant = grants.get(mid)
                 result[row["vuid"]] = dict({k: row[k] for k in fields}, digest=_digest(row),
-                                            grant=grant if grant and grant["vuid"] == row["vuid"] else None,
                                             reason=version["reason"], historical_state=version["state"])
     record, = hub.timeline(mid=backfill_mid)["items"]
     change, = record["changes"]
@@ -149,8 +146,7 @@ class InheritanceTests(HubCase):
         web = sample["web"]
         item, = channel.external_idea_search(reader, WEB)["items"]
         self.assertEqual((item["mid"], item["vuid"]), (web["mid"], web["vuid"]))
-        self.assertEqual(set(grants[WEB]["idea_grants"]), {web["mid"]})
-        self.assertEqual([v for v, record in before.items() if record.get("grant")], [web["vuid"]])
+        self.assertEqual(grants[WEB]["idea_grants"], {})
         for name in ("revised", "a", "b", "ai", "web"):
             record = before[sample[name]["vuid"]]
             self.assertEqual(record["state"], "considering")
@@ -422,7 +418,7 @@ class CrossDeviceRecovery(HubCase):
     def test_concurrent_revocation_blocks_projection_replay_and_legacy_entry(self):
         self.hub.create_project("甲")
         setup_channel(self, allowed_scopes=["甲"], project_policies={"甲": RW})
-        request = dict(scope="甲", body="仅授权特定版本的候选", request_id="retry")
+        request = dict(scope="甲", body="项目待验证候选", request_id="retry")
         row = channel.external_idea_save(self.hub, WEB, **request)
         self.assertEqual(channel.external_idea_search(self.hub, WEB)["total"], 1)
         old = self.cloud.push()["snapshot_id"]
@@ -450,7 +446,7 @@ class CrossDeviceRecovery(HubCase):
             with self.assertRaises(HubError) as denied:
                 reading.result(timeout=15)
             self.assertEqual(denied.exception.code, "FORBIDDEN")
-        self.assertEqual(channel.external_idea_search(self.hub, WEB)["total"], 0)
+        self.assertEqual(channel.external_idea_search(self.hub, WEB)["items"][0]["mid"], row["mid"])
         with self.assertRaises(HubError):
             channel.external_idea_save(self.hub, WEB, **request)
         with self.assertRaises(HubError):

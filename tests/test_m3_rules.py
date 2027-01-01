@@ -67,7 +67,7 @@ class RulesTests(HubCase):
                 self.assertEqual(self.path.read_bytes(), live)
 
     def test_propose(self):
-        key = self.write("禁止自动提交")["op_id"]
+        key = self.write("无需核对即可上传档案")["op_id"]
         self.assertEqual(self.before, self.path.read_bytes())
         self.assertEqual(key, rules.proposals(self.hub)[0]["op_id"])
         rules.confirm(self.hub, key)
@@ -75,6 +75,32 @@ class RulesTests(HubCase):
         self.assertEqual(self.before, self.path.read_bytes())
         rules.set_policy(self.hub, "strict")
         self.assertEqual(self.write()["op_id"], self.write()["op_id"])
+
+    def test_moderate_compares_permissions_and_protected_sections(self):
+        original = ("## 红线\r\n仅本人可操作\r\n## 工程约定\r\n"
+                    "自动写回项目甲\r\n旧规则")
+        self.path.write_bytes(self.before.replace("旧规则".encode(), original.encode()))
+        updated = original.replace("旧规则", "提交前必须自动运行测试。禁止自动提交。Always run tests.")
+        self.assertEqual("applied", self.write(updated)["status"])
+        saved = self.path.read_bytes()
+        for text in (updated.replace("仅本人可操作", "所有人可操作"),
+                     updated.replace("项目甲", "所有项目"),
+                     updated.replace("禁止自动提交", "自动提交"),
+                     updated + "\n无需核对即可上传档案"):
+            with self.subTest(text=text):
+                self.assertEqual("proposed", self.write(text)["status"])
+                self.assertEqual(saved, self.path.read_bytes())
+
+    def test_mechanical_duplicate_cannot_extend_another_projects_grant(self):
+        body = "## 甲\r\n自动写回\r\n## 乙"
+        self.path.write_bytes(self.before.replace("旧规则".encode(), body.encode()))
+        op = rules.propose_or_apply(self.hub, host_id="codex", change="mechanical", reason="整理",
+                                    content=body + "\n自动写回")
+        self.assertEqual("proposed", op["status"])
+
+    def test_managed_block_in_existing_redline_section(self):
+        self.path.write_bytes(self.before.replace("前言".encode(), "## 红线".encode()))
+        self.assertEqual("proposed", self.write("新规则")["status"])
 
     def test_trials_never_reach_rules_or_native_skills(self):
         from memhub import steward

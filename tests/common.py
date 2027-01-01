@@ -28,8 +28,10 @@ def environment(root):
 
 
 @contextmanager
-def isolated():
-    prefix = ".test-" + HOST.name.removeprefix(".test-host-") + "-中文 #%"
+def isolated(*, compact=False):
+    prefix = ".test-" + HOST.name.removeprefix(".test-host-") + "-"
+    if not compact:
+        prefix += "中文 #%"
     with tempfile.TemporaryDirectory(prefix=prefix, dir=ROOT) as folder:
         boundary = Path(folder) / "repo"
         (boundary / ".git").mkdir(parents=True)

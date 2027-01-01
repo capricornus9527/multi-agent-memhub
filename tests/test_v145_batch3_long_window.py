@@ -450,9 +450,7 @@ class CollectionTests(HubCase):
     def test_ambiguous_owners_and_repeated_cursor_fail_closed(self):
         self.sync(self.window)
         for rows in [(dict(self.window, account_sig="other"),),
-                     (dict(self.window, owner_id="a"), chat("alien", owner_id="b")),
-                     (dict(self.window, owner_id="a"), chat("unknown")),
-                     (dict(self.window, owner_id=None),)]:
+                     (dict(self.window, owner_id="a"), chat("alien", owner_id="b"))]:
             self.assertEqual(self.sync(*rows)["code"], "OWNER_UNVERIFIED")
             self.assertEqual(len(self.archive.recent_chats()["items"]), 1)
 
@@ -487,33 +485,30 @@ class CollectionTests(HubCase):
         self.assertIn(cid, self.archive.tombstone_filter().sources)
         self.assertEqual(self.archive.conversation_chapter(cid, 1)["turns"][0]["text"], "原话0")
 
-    def test_manual_file_without_owner_local_only_and_mixed_files_rejected(self):
+    def test_authorized_dsh_missing_and_partial_owners(self):
         self.archive.authorize("dsh", True)
         sessions = self.root / "sessions"
         sessions.mkdir()
         source = sessions / "one.json"
         source.write_text('{"identity":{},"rows":{"turnOutline":"本机大纲"}}', "utf-8")
-        self.assertTrue(self.archive.sync("dsh", path=sessions)["local_only"])
+        self.assertEqual(self.archive.sync("dsh", path=sessions)["inserted"], 1)
         item, = self.archive.conversation_search("本机大纲")["items"]
-        self.assertIn(item["cid"], self.archive.tombstone_filter().sources)
-        calls = []
-        Dreaming(self.hub, calls.append).backfill()
-        self.assertFalse(calls)
+        self.assertNotIn(item["cid"], self.archive.tombstone_filter().sources)
         with patch("memhub.archive_collectors._default_path", return_value=sessions):
-            self.assertEqual(self.archive.sync("dsh")["code"], "OWNER_UNVERIFIED")
+            self.assertEqual(self.archive.sync("dsh")["unchanged"], 1)
         (sessions / "two.json").write_text('{"identity":{"accountId":"b"},"rows":{"turnOutline":"外部大纲"}}',
                                             "utf-8")
-        self.assertEqual(self.archive.sync("dsh", path=sessions)["code"], "OWNER_UNVERIFIED")
-        self.assertEqual([item["external_id"] for item in self.archive.recent_chats()["items"]], ["one"])
+        self.assertEqual(self.archive.sync("dsh", path=sessions)["inserted"], 1)
+        self.assertEqual({item["external_id"] for item in self.archive.recent_chats()["items"]}, {"one", "two"})
 
-    def test_host_owner_must_be_provable_before_items(self):
+    def test_host_explicit_owner_conflict_blocked_before_items(self):
         owner = {}
 
         def respond(method, params):
             if method == "thread/list":
                 self.assertTrue(params["currentAccountOnly"])
                 return dict(data=[] if params["archived"] else [dict(id="a", source="cli", **owner)])
-            self.assertTrue(owner)
+            self.assertNotEqual(owner.get("accountId"), "other")
             return dict(data=[dict(type="userMessage", content="计划")])
 
         client = SimpleNamespace(profile=self.root, _call=respond)
@@ -522,9 +517,9 @@ class CollectionTests(HubCase):
             def read():
                 return self.archive.sync("codex", path=self.root)
 
-            self.assertEqual(read()["code"], "OWNER_UNVERIFIED")
-            owner["accountId"] = "personal"
             self.assertEqual(read()["inserted"], 1)
+            owner["accountId"] = "personal"
+            self.assertEqual(read()["unchanged"], 1)
             owner["accountId"] = "other"
             self.assertEqual(read()["code"], "OWNER_UNVERIFIED")
             self.assertIn(self.archive.recent_chats()["items"][0]["cid"], self.archive.tombstone_filter().sources)

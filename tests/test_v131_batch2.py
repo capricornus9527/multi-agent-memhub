@@ -273,7 +273,6 @@ class TunnelTests(HubCase):
         self.assertIsNone(manager.status()["client_path"])
         self.assertFalse(list(manager.managed.parent.glob(".download-*")))
 
-    @patch.object(external_agent, "_verified_binding", lambda *_: True)
     def test_immediate_stop_exponential_backoff_and_restart_from_configuration(self):
         calls, children = [], []
         tick = 10.0
@@ -373,7 +372,7 @@ class TunnelTests(HubCase):
         paths = runtime(self.root, isolated=True, local_app_data=local)
         registry = _Registry()
         # 模拟入口只参与命令行编码，不访问磁盘。避免深工作树路径在同一命令中重复三次。
-        entry = ROOT / ".test-忆桥 A.exe"
+        entry = Path(r"X:\忆桥 A.exe")
         startup = tunnel.TrayStartup(paths, registry=registry, resolve_entry=lambda: entry)
         self.assertEqual(startup.status(), dict(enabled=False, available=True, current_profile=False))
         self.assertTrue(startup.set(True)["current_profile"])
@@ -390,7 +389,6 @@ class TunnelTests(HubCase):
 
 
 class BatchTwoWebTests(WebCase):
-    @patch.object(external_agent, "_verified_binding", lambda *_: True)
     def test_authenticated_routes_reload_and_shutdown(self):
         registry, jobs = _Registry(), []
         client = self.root.parent / _CLIENT

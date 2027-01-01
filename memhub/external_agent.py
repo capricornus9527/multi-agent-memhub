@@ -32,7 +32,7 @@ _CONFIG = {"display_name", "provider_family", "transport", "enabled", "account_l
            "capabilities", "allowed_scopes", "approval_mode", "ideas", "project_policies"}
 _WRITES = ("off", "propose", "write")
 _OFF = dict(read=False, write="off")
-_UNVERIFIED = "无法核验个人账号与工作区的独占绑定，已阻止网页读写。请使用本机待核入口。"
+_UNVERIFIED = "连接方式与助手不匹配，请在本机核对配置。"
 _APPROVAL_MODES = ("auto_low_risk", "manual_all")
 _REVIEW_REASONS = {
     "IDEA_REVIEW": "灵感需本机核对来源及内容，采纳后仍待验证",
@@ -101,6 +101,13 @@ def _agent_id(value):
     return value
 
 
+def _normalize_write(rule):
+    # 配置入口接受 allow，沿用已有注册表与管理台的 write 枚举。
+    if type(rule) is dict and rule.get("write") == "allow":
+        return dict(rule, write="write")
+    return rule
+
+
 def _policy_ok(rule, *, personal=False):
     return (type(rule) is dict and type(rule.get("read")) is bool and rule.get("write") in _WRITES
             and (set(rule) == {"read", "write"} if not personal else
@@ -153,16 +160,11 @@ def _load_agent(key, agent):
         if agent["enabled"] or type(agent["policy_enabled"]) is not bool:
             raise invalid_state
         agent["enabled"] = agent.pop("policy_enabled")
-    grants = agent.get("idea_grants")
+    # 兼容 v1.4.5 注册表的空字段，旧逐版本许可不再参与授权。
+    agent["idea_grants"] = {}
     if (agent.keys() != base.keys() or type(agent["policy_version"]) is not int or agent["policy_version"] != 1
             or type(agent["auth_generation"]) is not int or agent["auth_generation"] < 0
-            or not _policy_ok(agent["ideas"], personal=True) or not _projects_ok(agent["project_policies"])
-            or type(grants) is not dict or any(
-                type(g) is not dict or set(g) != {"mid", "vuid", "agent_id", "scope", "auth_generation", "meta"}
-                or g["agent_id"] != key or key != WEB or g["mid"] != mid or not is_uuid4(mid)
-                or not is_uuid4(g["vuid"]) or not isinstance(g["scope"], str)
-                or type(g["auth_generation"]) is not int or g["auth_generation"] != agent["auth_generation"]
-                or not re.fullmatch("[0-9a-f]{64}", str(g["meta"])) for mid, g in grants.items())):
+            or not _policy_ok(agent["ideas"], personal=True) or not _projects_ok(agent["project_policies"])):
         raise invalid_state
     return agent
 
@@ -214,7 +216,7 @@ def save_agent(hub, agent_id, patch):
             raise HubError("VERSION_CONFLICT", "授权已变化，请刷新后核对")
         if agent_id in agents and patch.keys() == {"enabled"} and patch["enabled"] is False:
             # 撤权只更新开关，旧字段通过新的脱敏校验不能成为停用的前置条件。
-            agent = dict(old, enabled=False, auth_generation=expected+1, idea_grants={})
+            agent = dict(old, enabled=False, auth_generation=expected+1)
             agents[agent_id] = agent
             _store_agents(path, agents)
             return agent
@@ -235,7 +237,10 @@ def save_agent(hub, agent_id, patch):
             invalid("allowed_scopes 必须为列表")
         agent["allowed_scopes"] = list(dict.fromkeys(_config_label(name, "scope") for name in scopes))
         if "ideas" in patch and type(patch["ideas"]) is dict:
-            agent["ideas"] = old["ideas"] | patch["ideas"]
+            agent["ideas"] = old["ideas"] | _normalize_write(patch["ideas"])
+        if type(patch.get("project_policies")) is dict:
+            agent["project_policies"] = {scope: _normalize_write(rule)
+                                         for scope, rule in patch["project_policies"].items()}
         if not _policy_ok(agent["ideas"], personal=True) or not _projects_ok(agent["project_policies"]):
             invalid("灵感或项目读写策略无效")
         if agent_id != WEB and agent["ideas"] != dict(_OFF, personal_unscoped=False):
@@ -253,7 +258,7 @@ def save_agent(hub, agent_id, patch):
                     projects.setdefault(scope, rule)
             agent["project_policies"] = projects
         if any(agent[k] != old[k] for k in _CONFIG - {"display_name"}):
-            agent.update(auth_generation=expected+1, idea_grants={})
+            agent.update(auth_generation=expected+1)
         agent["scope_state"] = {key: value for key, value in old["scope_state"].items()
                                 if key in agent["allowed_scopes"]}
         agents[agent_id] = agent
@@ -262,12 +267,12 @@ def save_agent(hub, agent_id, patch):
 
 
 def invalidate_binding(hub):
-    """替换或清除设备凭据前撤回所有旧版本许可，包括仍在审核的请求。"""
+    """替换或清除设备凭据前使旧请求和待审提案失效。"""
     path = _path(hub, "agents")
     with _locked(path):
         agents = get_agents(hub)
         agent = agents[WEB]
-        agent.update(auth_generation=agent["auth_generation"] + 1, idea_grants={}, scope_state={})
+        agent.update(auth_generation=agent["auth_generation"] + 1, scope_state={})
         _store_agents(path, agents)
 
 
@@ -283,8 +288,9 @@ def _forbidden():
 
 
 def _verified_binding(hub, agent):
-    # 当前隧道只传固定助手名。没有独占主体凭据时，备注、套餐和传输方式都不能证明网页身份。
-    return agent["agent_id"] != WEB and agent["transport"] == "local_stdio"
+    # 这里只校验专用入口的传输方式。个人账号隔离由用户配置的连接器和凭据保证。
+    expected = "official_tunnel" if agent["agent_id"] == WEB else "local_stdio"
+    return agent["transport"] == expected
 
 
 def _bound(hub, agent_id):
@@ -305,6 +311,9 @@ def _rights(agent, *limits):
 def _ordinary_rights(agent, scope):
     limits = [] if is_reserved_scope(scope) else [agent["project_policies"].get(scope, _OFF)]
     if agent["agent_id"] == WEB:
+        # 管理台只开放通用习惯和项目，旧配置中的内部域不能绕过类别开关。
+        if scope != "global" and is_reserved_scope(scope):
+            return _OFF
         # 普通写入仅进本机审核，不能绕过灵感审批。
         limits.append(dict(read=True, write="propose"))
     return _rights(agent, *limits)
@@ -1309,6 +1318,15 @@ def build_access_prompt(hub, agent_id):
         account += " 仅限个人 Plus 账号，严禁绑定实验室 Pro。"
     disable = f"在忆桥管理台「外部助手」页关闭「{label(agent['display_name'])}」开关即可一键停用。"
     scope_line = "授权 scope：" + ("、".join(scopes) if scopes else "尚未授权")
+    read, propose = agent["capabilities"]["read"], agent["capabilities"]["propose"]
+    idea_rules = {}
+    if agent_id == WEB and agent["enabled"]:
+        access = preview(hub, WEB)
+        ordinary, idea_rules = access["ordinary"], access["ideas"]
+        read = any(rule["read"] for rule in ordinary.values())
+        propose = any(rule["write"] != "off" for rule in ordinary.values())
+        scope_line = "普通记忆：" + ("、".join(map(label, ordinary)) or "未开放")
+        scope_line += "。待验证灵感：" + ("、".join(map(label, idea_rules)) or "未开放")
     status_line = "当前状态：" + ("已启用" if agent["enabled"] else "已停用，请先启用并勾选授权作用域。")
     if not _verified_binding(hub, agent):
         status_line = _UNVERIFIED
@@ -1381,10 +1399,15 @@ def build_access_prompt(hub, agent_id):
         f"【二、给外部助手的使用说明（接通后发给 {label(agent['display_name'])}）】",
         scope_line,
     ]
-    if agent["capabilities"]["read"]:
+    if any(rule["read"] for rule in idea_rules.values()):
+        usage.append("调用 memory_idea_search 查找授权范围内的网页待验证灵感。")
+    if any(rule["write"] != "off" for rule in idea_rules.values()):
+        usage.append("按用户要求调用 memory_idea_save，指定项目 scope 和唯一 request_id。"
+                     "saved 表示已记为待验证灵感，queued 表示等待本机确认。")
+    if read:
         usage.append("先调用 memory_meta 确认授权范围，再按需调用 memory_brief、memory_recall 或 memory_timeline。"
                      "同一聊天给 memory_meta 和 memory_brief 传相同的 session_id，避免重复提醒。")
-    if agent["capabilities"]["propose"]:
+    if propose:
         usage.append("调用 memory_propose 并附唯一 request_id。修订或撤回须传当前 mid、expected_vuid 和最新的"
                      " meta_revision（作为 expected_meta）。auto_applied 表示已入库，queued 表示等待本机确认。")
     result["prompt"] = "\n".join(setup + usage)

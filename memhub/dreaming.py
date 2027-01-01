@@ -1,7 +1,7 @@
 ﻿"""本机两阶段回顾。executor(payload) 返回结构化字典，调用期间不持数据库锁。
 
-模型协议 v2 的各类条目须标明 seq 和原话 text，角色和时间取自原始证据。
-本地旧回调仅允许从唯一匹配的原话恢复引用。action=fade 表示停止沿用这个槽。
+模型协议 v2 优先按回合号定位，兼容唯一匹配的旧式原话。正文、角色和时间取自原始证据。
+action=fade 表示停止沿用这个槽。
 普通回顾仅派生本机线索。灵感经原话核验后走独立私有保存路径。
 """
 import json
@@ -113,21 +113,21 @@ def _extract(response, turns, *, strict=False):
             continue
         for obj in values if isinstance(values, list) else [values]:
             obj = {"text": obj} if isinstance(obj, str) else obj
-            if (not isinstance(obj, dict) or not isinstance(obj.get("text"), str)
+            if (not isinstance(obj, dict)
                     or any(obj.get(key) is not None and not isinstance(obj[key], str)
                            for key in ("action", "condition", "slot", "target_scope"))):
                 invalid("回顾条目字段无效")
-            text = obj["text"].strip()
-            if not text or (obj.get("review") is not None and type(obj["review"]) is not bool):
+            if obj.get("review") is not None and type(obj["review"]) is not bool:
                 invalid("回顾条目内容或复核标记无效")
             turn = bind(obj, turns, kind, strict=strict)
             if not turn:
                 continue
+            text = turn["text"]
             action = (obj.get("action") or "merge").strip().lower()
             if action not in ("merge", "fade"):
                 invalid("回顾操作无效")
             slot = obj.get("slot") or _hash(text)
-            review = (bool(obj.get("review")) or kind in ("experience", "dormant_candidates")
+            review = (bool(obj.get("review")) or kind == "dormant_candidates"
                       or action == "fade" or kind not in ("tentative_idea", "ai_suggestion")
                       and (novelty(turn) == "REVIEW" or superseded(turn, turns)))
             source = {k: turn[k] for k in ("cid", "seq", "role", "revision", "snippet_hash")}
@@ -163,10 +163,10 @@ def _extract(response, turns, *, strict=False):
 
 
 def _chapter_failure(exc):
-    return (not getattr(exc, "runtime_state", None)
+    return (not getattr(exc, "runtime_state", None) and not getattr(exc, "before_dispatch", False)
             and (isinstance(exc, TimeoutError)
                  or isinstance(exc, HubError)
-                 and exc.code in ("CLI_ERROR", "INVALID_ARGUMENT", "TIMEOUT", "INPUT_TOO_LARGE")))
+                 and exc.code in ("CLI_ERROR", "INVALID_ARGUMENT", "INPUT_TOO_LARGE", *dream_store.UNKNOWN_RESULTS)))
 
 
 def _index_keywords(db, cid, chapter, words):
@@ -269,11 +269,11 @@ class Dreaming:
                     db.execute("""DELETE FROM dream_progress WHERE cid IN (
                                SELECT cid FROM dream_batch WHERE error_code='RESTORED')""")
                 db.execute("""UPDATE dream_batch SET stage='pending',error_code=NULL
-                           WHERE stage IN ('failed','sent_unknown') OR (? AND error_code='RESTORED')""",
+                           WHERE stage='failed' OR (? AND error_code='RESTORED')""",
                            (include_restored,))
             return self._queue(retry_failed=True)[1]
 
-    def _queue(self, *, retry_failed=False):
+    def _queue(self, *, retry_failed=False, resume=False):
         from .steward import _settings
         strong = _settings(self.hub)[1]["L3"]
         where, args = self._eligible()
@@ -281,10 +281,16 @@ class Dreaming:
             active = {r[0] for r in db.execute("""SELECT cid FROM dream_batch
                       WHERE stage IN ('archived','pending') OR (? AND error_code='REVIEW_DISABLED')""",
                       (strong["enabled"],))}
-            gaps = {r["cid"]: dict(r) for r in db.execute("""SELECT b.cid,b.chapter,b.stage,b.error_code,
-                       b.binding,b.attempted_at FROM dream_batch b JOIN conversations c USING(cid)
+            failures = db.execute("""SELECT b.cid,b.chapter,b.stage,b.error_code,
+                       b.binding,b.attempted_at,b.result_ref,x.raw_extract
+                       FROM dream_batch b JOIN conversations c USING(cid)
+                       LEFT JOIN dream_extract x ON b.stage='sent_unknown' AND b.cid=x.cid
+                       AND b.start_seq=x.seq AND b.fingerprint=x.content_hash
                        WHERE b.stage IN ('failed','sent_unknown') AND b.input_revision=c.content_hash
-                       ORDER BY b.start_seq DESC""")}
+                       ORDER BY b.start_seq DESC""").fetchall()
+            gaps = {r["cid"]: r for r in failures}
+            retry = {r["cid"] for r in failures if resume and dream_store.retryable(r)}
+            active.update(r["cid"] for r in failures if dream_store.received(r))
             holds = {r[0] for r in db.execute("""SELECT cid FROM dream_batch b JOIN conversations c USING(cid)
                      WHERE stage='needs_review' AND b.input_revision=c.content_hash""")}
             restored = {r[0] for r in db.execute("""SELECT cid FROM dream_batch b JOIN conversations c USING(cid)
@@ -316,19 +322,21 @@ class Dreaming:
         # 旧单文件只能表示最后一次复核，不能证明新版区间覆盖。
         if (legacy := self.path.with_name("review_pending.json")).exists():
             legacy.unlink()
-        skipped = {r["cid"]: f for r in uncovered if (f := failed.get(r["cid"]))
+        skipped = {r["cid"]: f for r in uncovered if r["cid"] not in retry and (f := failed.get(r["cid"]))
                    and f.get("revision") == self._revision(r)
                    and (f.get("stage") != "review" or f.get("review_policy") == _hash(strong))}
         self._retry_review = {r["cid"] for r in uncovered if r["cid"] not in skipped
                               and failed.get(r["cid"], {}).get("stage") == "review"}
         pending = [r for r in uncovered if r["cid"] not in skipped or r["cid"] in active]
+        # 先处理尚未尝试的会话，避免反复失败的来源独占本轮名额。
+        pending.sort(key=lambda r: r["cid"] in retry)
         unresolved = {r["cid"] for r in uncovered}
         uncovered_ids = restored | unresolved | missing_pages
         incomplete = waiting | unresolved
         fully_covered = sum(r["cid"] not in incomplete for r in rows)
         return pending, self._state(fully_covered=fully_covered,
                                     covered=sum(r["cid"] not in uncovered_ids for r in rows),
-                                    pending=len(pending),
+                                    pending=len(pending), backlog=len(waiting | {r["cid"] for r in pending}),
                                     failed_sessions=skipped, failed=len(skipped), pending_review=len(waiting),
                                     cursor=pending[0]["cid"] if pending else None,
                                     **(dict(error=None, current_error=None) if retry_failed else {}))
@@ -355,7 +363,7 @@ class Dreaming:
                 self.archive.initialize()
                 dream_writeback.reconcile(self)
                 dream_ideas.reconcile(self)
-                pending, state = self._queue()
+                pending, state = self._queue(resume=True)
                 failed = state["failed_sessions"]
                 if not pending and not state["paused"] and not state["failed"]:
                     return self._state(error=None, current_error=None, last_success=now())
@@ -369,6 +377,7 @@ class Dreaming:
                         stage = "integrate"
                         if self._stage_two(row):
                             completed.add(row["cid"])
+                            failed.pop(row["cid"], None)
                             self._state(last_success=now(), **({} if failed else dict(error=None, current_error=None)))
                     except (HubError, TimeoutError) as exc:
                         if isinstance(exc, HubError) and (exc.code in ("CANCELLED", "LOCK_TIMEOUT")
@@ -452,7 +461,7 @@ class Dreaming:
                ON x.cid=b.cid AND x.seq=b.start_seq AND x.content_hash=b.fingerprint
                WHERE b.cid=? AND (b.policy=? OR b.stage='sent_unknown' OR b.error_code='RESTORED')""",
                (cid, dream_store.POLICY))}
-        # 重分章可能切开已发送或恢复的区间。各片段都须等待显式重试，预扣次数只算一次。
+        # 重分章不能解除未知发送状态，预扣次数只算一次。
         starts = {chapter["start_seq"] for chapter in chapters}
         for prev in list(old.values()):
             i, j = prev["start_seq"], prev["end_seq"]
@@ -531,7 +540,8 @@ class Dreaming:
                              attempted_at=prev["attempted_at"], sent_turns=prev["sent_turns"])
                     saved[i] = b
                     # 失效的复核结果不能沿用，但也不能把请求当成从未发送。
-                    if prev["input_revision"] != row["content_hash"] or b["fingerprint"] != prev["fingerprint"]:
+                    if (prev["input_revision"] != row["content_hash"] or b["fingerprint"] != prev["fingerprint"]
+                            or not dream_store.received(prev)):
                         continue
                 if prev["end_seq"] > end:
                     continue
@@ -553,7 +563,11 @@ class Dreaming:
                         continue
                     b.update({k: prev[k] for k in ("stage", "error_code", "attempted_at", "result_ref",
                                                     "sent_turns", "pending_write", "request_key", "write_ref")})
-                    if b["stage"] == "failed" and raw and raw.get("pending_review") and cid in self._retry_review:
+                    if b["stage"] == "sent_unknown":
+                        reason = next(iter(b["issues"].values()), None) or ("UNCONFIRMED" if needs_review(raw) else None)
+                        b.update(stage="needs_review" if reason else "committed", error_code=reason)
+                    elif dream_store.retryable(b) or (b["stage"] == "failed" and raw
+                            and raw.get("pending_review") and cid in self._retry_review):
                         b["stage"] = "pending"
                     if raw:
                         b["raw"] = raw
@@ -655,6 +669,8 @@ class Dreaming:
                 raw = response if isinstance(response, Extraction) else _extract(response, payload["turns"])
             except (HubError, TimeoutError) as exc:
                 if not _chapter_failure(exc):
+                    if batch["stage"] == "sent_unknown":
+                        raise
                     if (getattr(exc, "runtime_state", None) in ("cooldown", "paused_quota")
                             or getattr(exc, "code", "") == "CANCELLED"):
                         with self.archive._write() as db:
@@ -665,7 +681,8 @@ class Dreaming:
                 exc.chapter = batch["chapter"]
                 failure = failure or exc
                 with self.archive._write() as db:
-                    dream_store.mark(db, batch, "sent_unknown" if code == "TIMEOUT" else "failed", code)
+                    unknown = code in dream_store.UNKNOWN_RESULTS and batch["stage"] == "sent_unknown"
+                    dream_store.mark(db, batch, "sent_unknown" if unknown else "failed", code)
                 if code != "INPUT_TOO_LARGE":
                     self._remaining_batches -= 1
                 continue

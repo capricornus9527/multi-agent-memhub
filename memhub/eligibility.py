@@ -27,7 +27,8 @@ def checked_sources(hub, primary=None):
             binding = info.st_ino, info.st_mtime_ns, info.st_size
         except FileNotFoundError:
             binding = None
-        return seq, binding, archive.grants(), archive.path.exists()
+        exists = archive.path.exists()
+        return seq, binding, archive.grants() if exists else None, exists
 
     before = revision()
     with archive._read() if before[-1] else nullcontext() as watcher:

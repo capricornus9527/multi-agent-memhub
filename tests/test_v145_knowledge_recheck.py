@@ -273,7 +273,7 @@ class KnowledgeCatalog(WebCase):
         with self.cat.read_strict() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
 
-    def test_numeric_open_checks_file_identity_and_stamp(self):
+    def test_numeric_open_follows_latest_file_without_reindex(self):
         opened = []
         self.start(md_opener=opened.append)
         for change in ("size", "mtime", "replacement", "same_stamp_replacement"):
@@ -297,29 +297,28 @@ class KnowledgeCatalog(WebCase):
                         self.assertEqual(target.stat().st_mtime_ns, original.st_mtime_ns)
                         self.assertEqual(target.stat().st_size, original.st_size)
                 self.cat = Catalog(self.root)
-                with self.subTest("仅编号"):
-                    reply = self.api("/api/catalog/open", dict(id=row["id"]), status=409)
-                    self.assertEqual(reply["code"], "VERSION_CONFLICT")
                 with self.subTest("带版本"):
-                    with self.assertRaises(HubError) as error:
-                        self.cat.resolve_open_target(row["id"], expected_version=row["version"])
-                    self.assertEqual(error.exception.code, "VERSION_CONFLICT")
+                    self.assertEqual(self.cat.resolve_open_target(row["id"], expected_version=row["version"]), target)
+                with self.subTest("仅编号"):
+                    self.api("/api/catalog/open", dict(id=row["id"]))
+                    self.assertEqual(opened.pop(), target)
                 with self.subTest("重扫"):
                     sid = row["source_id"]
-                    self.assertEqual(self.cat.scan(source_id=sid)["indexed"], 1)
+                    # 点击打开已启动单文件刷新。若它先提交，手动重扫应跳过已更新的条目。
+                    scan = self.cat.scan(source_id=sid)
+                    self.assertEqual(scan["indexed"] + scan["skipped"], 1)
                     updated, = self.cat.search(source_id=sid)["items"]
                     self.assertGreater(updated["id"], row["id"])
+                    self.assertEqual(updated["summary"], target.read_text("utf-8"))
                     self.assertEqual(self.cat.resolve_open_target(updated["id"]), target)
         self.assertFalse(opened)
 
-    def test_v1_missing_file_identity_requires_reindex(self):
+    def test_v1_missing_file_identity_allows_open_before_reindex(self):
         folder = self.folder("旧索引", "初版资料")
         row = self.register(folder)
         with self.cat.write() as db:
             db.execute("DROP TABLE catalog_file")
-        with self.assertRaises(HubError) as error:
-            self.cat.resolve_open_target(row["id"])
-        self.assertEqual(error.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(self.cat.resolve_open_target(row["id"]), folder / "README.md")
         self.assertEqual(self.cat.scan()["indexed"], 1)
         updated, = self.cat.search()["items"]
         self.assertGreater(updated["id"], row["id"])
@@ -337,20 +336,17 @@ class KnowledgeCatalog(WebCase):
         target = folder / "README.md"
         self.assertEqual(self.cat.resolve_open_target(row["id"]), target)
         self.assertEqual(self.cat.resolve_open_target(row["id"], **proof), target)
-        for key in proof:
-            wrong = dict(proof, **{key: "stale"})
-            with self.assertRaises(HubError) as error:
-                self.cat.resolve_open_target(row["id"], **wrong)
-            self.assertEqual(error.exception.code, "VERSION_CONFLICT")
-            response = self.api("/api/catalog/open", dict(id=row["id"], **wrong), status=409)
-            self.assertEqual(response["code"], "VERSION_CONFLICT")
+        wrong = dict(proof, expected_source_id="stale")
+        with self.assertRaises(HubError) as error:
+            self.cat.resolve_open_target(row["id"], **wrong)
+        self.assertEqual(error.exception.code, "VERSION_CONFLICT")
+        response = self.api("/api/catalog/open", dict(id=row["id"], **wrong), status=409)
+        self.assertEqual(response["code"], "VERSION_CONFLICT")
         self.assertFalse(opened)
-        self.api("/api/catalog/open", dict(id=row["id"], **proof))
+        self.api("/api/catalog/open", dict(proof, id=row["id"], expected_version="stale"))
         self.assertEqual(opened, [target])
         target.write_text("变更后的资料", "utf-8")
-        with self.assertRaises(HubError) as error:
-            self.cat.resolve_open_target(row["id"], **proof)
-        self.assertEqual(error.exception.code, "VERSION_CONFLICT")
+        self.assertEqual(self.cat.resolve_open_target(row["id"], **proof), target)
         self.api("/api/catalog/sources/" + source["id"], {}, method="DELETE")
         self.api("/api/catalog/sources", dict(source_type="project_docs", path=str(folder), mode="path_only"))
         self.api("/api/catalog/scan", {})

@@ -13,6 +13,8 @@ from .models import HubError, compact, invalid, line
 from .scope import find_memhub_config, project_path_key, validate_project_path
 
 _DIRECTIONS = (("codex", "antigravity"), ("antigravity", "codex"))
+_AUTO_SUSPEND = "来源、实例或绑定已变化，请重新核验"
+_SESSION_ERRORS = ("VERSION_CONFLICT", "OWNER_UNVERIFIED", "PARTIAL_SNAPSHOT")
 
 
 def _allowed(state, scope, automatic):
@@ -151,7 +153,7 @@ class History:
             save_state(self.file, state)
             return True
 
-    def _suspend(self, grant, reason="来源、实例或绑定已变化，请重新核验"):
+    def _suspend(self, grant, reason=_AUTO_SUSPEND):
         key = _fingerprint([grant["source"], grant["reader"], grant["workspace"]])
         self._replace(key, grant, dict(grant, revision=uuid.uuid4().hex, status="suspended", reason=reason))
 
@@ -162,7 +164,7 @@ class History:
                 key = _fingerprint([source, reader, old_path])
                 old = self._load().get(key)
                 if old and old.get("scope") == scope:
-                    self._suspend(old)
+                    self._suspend(old, "主目录已更换，请重新核验")
                 if primary and primary != old_path:
                     # 主目录迁移不得沿用旧权限，也不能当作首次绑定。
                     self._replace(_fingerprint([source, reader, primary]), None,
@@ -172,7 +174,7 @@ class History:
             self.refresh(scope=scope)
 
     def refresh(self, *, scope, force=False):
-        """只由绑定、首次接入、管理台或显式核验事件驱动。暂停后须主动重新核验。"""
+        """核对已授权目录和 CLI，保留用户关闭、撤销及目录迁移的限制。"""
         scope = line(scope, "scope")
         if type(force) is not bool:
             invalid("重新核验必须明确指定布尔值")
@@ -188,38 +190,50 @@ class History:
         key = _fingerprint([source, reader, workspace])
         state = self._load()
         previous = state.get(key)
+        old = previous or {}
+        status = old.get("status", "enabled" if old.get("agent") else "pending")
+        if (old.get("binary") and old.get("agent") and status in ("enabled", "suspended")
+                and not (force and old.get("auto") and status == "suspended")):
+            self._renew(key, old, state)
+            return
         if not _allowed(state, scope, True) or previous and not previous.get("auto"):
             return  # 不覆盖人工授权、仅列表或撤销墓碑
-        old = previous or {}
-        status = old.get("status", "pending")
         if status == "enabled":
             try:
                 self._check_binding(old)
-                # 正式来源只需核对文件身份，管理台刷新不反复启动宿主。
-                if "binary" not in old:
-                    with self._open(old) as client:
-                        self._verify(old, client)
+                with self._open(old) as client:
+                    self._verify(old, client)
             except (HubError, OSError, TimeoutError):
                 self._suspend(old)
             return
-        if status == "suspended" and not force:
+        # 旧版首次验证失败只有验证记录，没有完整授权。重新走列举和样例核验。
+        retry = status == "suspended" and ("重新核验 CLI" in old.get("reason", "")
+                or not old.get("directory_identity") and old.get("reason") == "来源实例已变化，请重新核对")
+        if status == "suspended" and not force and not retry:
             return
         now = time.time()
-        if old.get("retry_at", 0) > now and (not force or status == "verifying"):
+        if not retry and old.get("retry_at", 0) > now and (not force or status == "verifying"):
             return
         claim = dict(source=source, reader=reader, workspace=workspace, scope=scope, auto=True,
                      status="verifying", revision=uuid.uuid4().hex, retry_at=now + 180)
-        for field in ("binding", "instance"):
-            if field in old and status != "suspended":
-                claim[field] = old[field]
+        if status != "suspended" or not force:
+            if "binding" in old:
+                claim["binding"] = old["binding"]
+            if "instance" in old and (self.opener is not None or old.get("directory_identity")):
+                claim["instance"] = old["instance"]
+                if old.get("directory_identity"):
+                    claim["directory_identity"] = True
         if not self._replace(key, previous, claim):
             return
         grant = dict(claim, status="enabled", fragments=True, desktop=False)
         grant.pop("retry_at")
         try:
-            grant.update(self._binding(source, reader, workspace, scope))
-            if status != "suspended":
-                _require(old.get("scope", scope) == scope and old.get("binding", grant["binding"]) == grant["binding"])
+            args = source, reader, workspace, scope
+            if status != "suspended" or not force:
+                _require(old.get("scope", scope) == scope)
+                grant.update(self._verified_binding(old, *args))
+            else:
+                grant.update(self._binding(*args))
             profile = self.profiles.get(source)
             if profile is None:
                 from .history_sources import default_profile
@@ -227,12 +241,13 @@ class History:
             grant["profile"] = str(profile)
             self._authorize(key, claim, grant)
         except (HubError, OSError, TimeoutError) as exc:
-            pending = isinstance(exc, HubError) and exc.code in ("NO_SESSION", "NOT_CONFIGURED", "VERSION_CONFLICT")
+            local = isinstance(exc, HubError) and exc.code in _SESSION_ERRORS
+            pending = local or isinstance(exc, HubError) and exc.code in ("NO_SESSION", "NOT_CONFIGURED")
             attempts = min(old.get("attempts", 0) + 1, 8)
             failed = dict(claim, status="pending" if pending else "suspended", attempts=attempts,
-                          retry_at=time.time() + min(900, 10 * 2 ** (attempts - 1)),
+                          retry_at=0 if local else time.time() + min(900, 10 * 2 ** (attempts - 1)),
                           reason=exc.message if isinstance(exc, HubError) else "来源不可用，请核验本机配置")
-            for field in ("binding", "instance"):
+            for field in ("binding", "instance", "directory_identity"):
                 if field in grant:
                     failed[field] = grant[field]
             self._replace(key, claim, failed)
@@ -268,13 +283,13 @@ class History:
         _require(declared in (None, name), "项目声明和本机绑定不一致")
         return key, name, snapshot["binding_revisions"].get(key)
 
-    def _binding(self, source, reader, workspace_path, scope=None):
+    def _binding(self, source, reader, workspace_path, scope=None, *, legacy=False):
         key, scope, revision = self._project(workspace_path, scope)
         items = platforms._read(self.paths.user_root)
         _require(source in items and reader in items and source != reader, "请先登记不同的来源和接手平台")
         agent = items[reader]["agent"].lower()
         _require(sum(p["agent"].lower() == agent for p in items.values()) == 1, "接手助手身份有歧义")
-        stamp = platforms.registration_revision(self.paths.user_root)
+        stamp = platforms.registration_revision(self.paths.user_root) if legacy else None
         with self.hub.db.read_strict() as conn:
             project = conn.execute("SELECT updated_at,updated_device FROM scope_meta WHERE scope=?",
                                    (scope,)).fetchone()
@@ -285,13 +300,49 @@ class History:
                     binding=_fingerprint([device, revision, directory.st_dev, directory.st_ino, stamp,
                                           tuple(project) if project else None, items[source], items[reader]]))
 
+    def _verified_binding(self, old, *args):
+        """旧版未读到首条会话时也会保存含平台注册版本的指纹。"""
+        bound = self._binding(*args)
+        if "binding" in old and old["binding"] != bound["binding"]:
+            _require(not old.get("directory_identity")
+                     and old["binding"] == self._binding(*args, legacy=True)["binding"])
+        return bound
+
+    def _binary(self, grant):
+        from .history_sources import executable
+        source = grant["source"]
+        return executable(self.paths, source, injected=self.executables.get(source), authorized=grant.get("binary"))
+
+    def _renew(self, key, old, state):
+        """只续认完整授权。通过旧绑定后一次性迁移 V1.4.5 的混合指纹。"""
+        status = old.get("status", "enabled")
+        if not _allowed(state, old["scope"], old.get("auto")):
+            return
+        if status != "enabled" and not (status == "suspended" and old.get("reason") == _AUTO_SUSPEND):
+            return
+        try:
+            grant = dict(old)
+            if not old.get("directory_identity"):
+                args = old["source"], old["reader"], old["workspace"], old["scope"]
+                _require("binding" in old)
+                bound = self._verified_binding(old, *args)
+                grant.update(bound, directory_identity=True, instance=self._instance(grant))
+            self._check_binding(grant)
+            grant["binary"] = str(self._binary(grant))
+            if status == "suspended":
+                grant["status"] = "enabled"
+                grant.pop("reason", None)
+            if grant != old:
+                self._replace(key, old, dict(grant, revision=uuid.uuid4().hex))
+        except (HubError, OSError):
+            if status == "enabled":
+                self._suspend(old)
+
     def _open(self, grant):
         source = grant["source"]
         binary = self.executables.get(source)
         if self.opener is None:
-            from .history_sources import executable
-            binary = executable(self.paths, source, injected=binary)
-            _require(Path(grant.get("binary", binary)) == binary, "CLI 路径已变化，请重新核验")
+            binary = self._binary(grant)
         elif binary is not None:
             binary = self.paths.external(binary)
         _require(binary, "该平台没有可用的本机历史读取接口")
@@ -334,6 +385,14 @@ class History:
             verify()
             return client.read(fresh[0], limit=limit, before_read=verify), fresh[0]
 
+    def _instance(self, grant):
+        from .history_sources import default_profile, source_identity
+        profile = self.paths.external(grant["profile"])
+        if grant.get("auto") and not self.paths.isolated and grant["source"] not in self.profiles:
+            _require(default_profile(self.paths, grant["source"]) == profile, "来源配置根已变化")
+        identity = source_identity(grant["source"] == "codex", profile, None, grant.get("desktop", False))
+        return _fingerprint(identity)
+
     def _check_binding(self, grant):
         workspace, scope = grant["workspace"], grant["scope"]
         if grant.get("auto"):
@@ -341,13 +400,7 @@ class History:
         bound = self._binding(grant["source"], grant["reader"], workspace, scope)
         _require(bound["binding"] == grant["binding"])
         if "binary" in grant:
-            from .history_sources import default_profile, source_identity
-            profile = self.paths.external(grant["profile"])
-            if grant.get("auto") and not self.paths.isolated and grant["source"] not in self.profiles:
-                _require(default_profile(self.paths, grant["source"]) == profile, "来源配置根已变化")
-            binary = self.paths.external(grant["binary"])
-            instance = source_identity(grant["source"] == "codex", profile, binary, grant.get("desktop", False))
-            _require(_fingerprint(instance) == grant["instance"], "来源实例已变化，请重新核验")
+            _require(self._instance(grant) == grant["instance"], "来源实例已变化，请重新核验")
 
     def grant(self, *, source, reader, workspace_path, profile, confirm=False, list_only=False, desktop=False):
         if type(desktop) is not bool or desktop and source != "antigravity":
@@ -371,17 +424,26 @@ class History:
             grant["instance"] = instance
             if self.opener is None:
                 grant["binary"] = str(client.binary)
+                grant["directory_identity"] = True
             self._verify(grant, client, expected=previous)
             rows = self._listed(client, grant)
             if grant["fragments"]:
                 if not rows and grant.get("auto"):
                     raise HubError("NO_SESSION", "等待该主目录的首条有效会话")
                 _require(rows, "该项目没有可验证的会话，允许仅开通列表")
-                sample, _ = self._read_sample(client, grant, rows[0], 256,
-                    lambda: self._verify(grant, client, expected=previous), reselect=True, grant_rows=rows)
-                if not sample["messages"] and grant.get("auto"):
-                    raise HubError("NO_SESSION", "等待可核验的会话片段")
-                _require(sample["messages"], "未读到可核验的样例片段")
+                for row in rows:
+                    try:
+                        sample, _ = self._read_sample(client, grant, row, 256,
+                            lambda: self._verify(grant, client, expected=previous), reselect=True, grant_rows=rows)
+                    except HubError as exc:
+                        if not grant.get("auto") or exc.code not in _SESSION_ERRORS:
+                            raise
+                        continue
+                    if sample["messages"]:
+                        break
+                    _require(grant.get("auto"), "未读到可核验的样例片段")
+                else:
+                    raise HubError("PARTIAL_SNAPSHOT", "等待可核验的会话片段")
             _require(identity == client.identity())
         self._check_binding(grant)
         with file_lock(self.lock):
@@ -488,7 +550,10 @@ class History:
         cached = []
         for item in archive.relay_candidates(project, source, conversation, hint):
             route = state.get(_fingerprint([item["source"], reader, key]))
-            if route is not None and not route.get("auto"):
+            if route is None or route.get("auto"):
+                if not _allowed(state, scope, True) or route and route.get("status") == "suspended":
+                    continue
+            else:
                 if route not in _active(state) or route.get("scope") != scope:
                     continue
                 item["fragments"] &= route["fragments"]
@@ -529,6 +594,13 @@ class History:
         hint = line(hint, "hint").casefold() if hint else ""
         choices, selected, missing = [], [], []
         authorized = False
+        state = self._load()
+        for grant_key, grant in state.items():
+            if (grant.get("binary") and grant.get("agent") and grant.get("workspace") == key
+                    and grant.get("scope") == scope and (not reader or reader == grant["reader"])
+                    and (not agent or agent == grant["agent"]) and (not source or source == grant["source"])
+                    and (not grant.get("directory_identity") or grant.get("status") == "suspended")):
+                self._renew(grant_key, grant, state)
         for grant in _active(self._load()):
             if (grant.get("workspace") != key or grant["scope"] != scope or reader and grant["reader"] != reader
                     or agent and grant["agent"] != agent or source and grant["source"] != source):
@@ -594,6 +666,6 @@ class History:
             _require(not self.hub.archive.blocked_live(grant["source"], surface, row["id"], project))
             return result
         except (HubError, OSError, TimeoutError) as exc:
-            if not isinstance(exc, HubError) or exc.code != "VERSION_CONFLICT":
+            if not isinstance(exc, HubError) or exc.code not in _SESSION_ERRORS:
                 self._suspend(grant)
             return fallback

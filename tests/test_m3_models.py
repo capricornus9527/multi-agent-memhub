@@ -196,7 +196,7 @@ class ModelGroups(HubCase):
         self.assertEqual(result, "done")
         self.assertEqual(model_catalog.discover(self.hub, "dsh")["verified"], ["default"])
 
-    def test_bad_activity_sources_defer_both_headless_runners(self):
+    def test_bad_activity_sources_use_local_limits_for_both_headless_runners(self):
         projects = self.root / "projects"
         project = projects / "demo"
         project.mkdir(parents=True)
@@ -210,7 +210,7 @@ class ModelGroups(HubCase):
                     self.assertIsNone(runner.idle_minutes())
                     with patch.object(runner.adapter, "check_execution"):
                         state = steward._health(self.hub, route, runner, steward._DEFAULTS, False)
-                    self.assertEqual(state[:2], ("quota_unexposed", "cooldown"))
+                    self.assertEqual(state[:2], ("quota_unexposed", "ok"))
                     bad_file = project / "bad.jsonl" if platform == "workbuddy" else self.root / "bad.json"
                     bad_file.unlink()
                     self.assertEqual(runner.idle_minutes(), 1440)
@@ -306,12 +306,13 @@ class ModelGroups(HubCase):
         reply = '{"format_version":2,"keywords":["数据结构","模型回顾","预训练"]}'
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", return_value=self.root), \
-                patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"), \
-                patch("memhub.roundtable.adapters.DshCliAdapter.run_turn") as send:
-            send.return_value.raw_text = reply
+                patch("memhub.roundtable.adapters.DshCliAdapter.discover_binary", return_value="mock"), \
+                patch("memhub.roundtable.adapters.DshCliAdapter._probe", return_value=dict(ok=True)), \
+                patch("memhub.roundtable.adapters._execute", return_value=(0, reply, "")) as send:
             self.assertTrue(steward.is_idle(self.hub))
             status = self.hub.steward_tick()["dreaming"]
             self.assertEqual((status["covered"], status["pending"], send.call_count), (2, 2, 2))
+            self.assertEqual(status["sent_turns"], 2)
             self.assertEqual(steward.groups(self.hub)["models"]["L2"]["runtime_state"], "paused_quota")
 
     def test_workbuddy_live_route_checks_activity_quota_and_local_fallback(self):
@@ -358,7 +359,7 @@ class ModelGroups(HubCase):
         with patch("memhub.steward._external", return_value=True), \
                 patch("memhub.steward._default_path", side_effect=PermissionError), \
                 patch("memhub.roundtable.adapters.DshCliAdapter.check_execution"):
-            self.assertFalse(steward.is_idle(self.hub))
+            self.assertTrue(steward.is_idle(self.hub))
             self.assertEqual(steward.probe_model(self.hub, "L2")["quota_state"], "quota_unexposed")
 
     def test_observed_and_live_evidence_separate(self):

@@ -1,5 +1,5 @@
 """本机 CLI 适配器。各 CLI 的串行锁与 SQLite 写锁互不嵌套。"""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import logging
@@ -81,34 +81,45 @@ def _slot(path, event, deadline):
 def _execute(argv, cwd, event, deadline, prompt=None, *, temp_dir=None, env=None, read_stdout=None,
              allow_timeout=False):
     """Windows 的 communicate 可能阻塞在 stdin 写入，独立监视线程负责终止整棵树。"""
-    _check(event, deadline)
-    if temp_dir is None:
-        temp_dir = cwd  # 能力探测和程序发现本身就在独立临时目录运行。
-    else:
-        env = dict(os.environ if env is None else env, TMP=str(temp_dir), TEMP=str(temp_dir), TMPDIR=str(temp_dir))
-    with (tempfile.TemporaryFile(dir=temp_dir) as stdout,
-          tempfile.TemporaryFile(dir=temp_dir) as stderr, WinJobObject() as job):
-        proc = job.spawn(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, env=env)
-        done = threading.Event()
-        timed_out = False
+    done = threading.Event()
+    timed_out = False
 
-        def watch():
-            nonlocal timed_out
-            while not done.wait(.05):
-                if event.is_set() or monotonic() >= deadline:
-                    if not event.is_set() and monotonic() >= deadline:
-                        timed_out = True
-                    try:
-                        job.terminate()
-                    finally:
-                        if proc.poll() is None:
-                            proc.kill()
-                    return
+    def watch():
+        nonlocal timed_out
+        while not done.wait(.05):
+            if event.is_set() or monotonic() >= deadline:
+                if not event.is_set() and monotonic() >= deadline:
+                    timed_out = True
+                try:
+                    job.terminate()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                return
 
-        watcher = threading.Thread(target=watch, daemon=True, name="Roundtable-cancel")
-        watcher.start()
+    with ExitStack() as resources:
+        try:
+            _check(event, deadline)
+            if temp_dir is None:
+                temp_dir = cwd  # 能力探测和程序发现本身就在独立临时目录运行。
+            else:
+                env = dict(os.environ if env is None else env, TMP=str(temp_dir), TEMP=str(temp_dir), TMPDIR=str(temp_dir))
+            stdout = resources.enter_context(tempfile.TemporaryFile(dir=temp_dir))
+            stderr = resources.enter_context(tempfile.TemporaryFile(dir=temp_dir))
+            job = resources.enter_context(WinJobObject())
+            proc = job.spawn(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr, env=env)
+            watcher = threading.Thread(target=watch, daemon=True, name="Roundtable-cancel")
+            watcher.start()
+        except Exception as exc:
+            # 输入只走 stdin。进入 communicate 后，即使是同类系统错误也不能证明未投递。
+            exc.before_dispatch = True
+            raise
         try:
             proc.communicate(input=prompt)
+        except OSError as exc:
+            if prompt is None:
+                raise
+            raise HubError("SENT_UNKNOWN", "CLI 投递中断，请先核对执行回执") from exc
         finally:
             done.set()
             watcher.join()
@@ -341,11 +352,14 @@ class CodexCliAdapter(_CliAdapter):
         if self.before_send:
             self.before_send()
         code, _, tail = _execute(args, cwd, cancel_event, deadline, prompt.encode("utf-8"), temp_dir=temp_dir)
-        if code or not output.is_file():
-            raise HubError("CLI_ERROR", f"Codex 未生成回复，退出码 {code}")
-        text = output.read_text("utf-8-sig")
+        if code:
+            raise HubError("SENT_UNKNOWN", f"Codex 退出码 {code}，请先核对执行回执")
+        try:
+            text = output.read_text("utf-8-sig")
+        except (OSError, UnicodeError) as exc:
+            raise HubError("SENT_UNKNOWN", "未读到 Codex 回复，请先核对执行回执") from exc
         if not text.strip():
-            raise HubError("CLI_ERROR", "Codex 回复为空")
+            raise HubError("SENT_UNKNOWN", "Codex 回复为空，请先核对执行回执")
         return AdapterResult(text, tail)
 
 
@@ -409,12 +423,14 @@ class AgyCliAdapter(_CliAdapter):
             self.before_send()
         code, result, tail = _execute(args, cwd, cancel_event, deadline, data.encode("utf-8"),
                                       temp_dir=temp_dir, env=self.env, read_stdout=_last_result)
-        if code or result.get("status") != "SUCCESS":
+        if result.get("status") in ("ERROR", "FAILED") or result.get("error"):
             reason = result.get("error") or f"退出码 {code} {tail.strip()}"
             raise HubError("CLI_ERROR", f"agy 执行失败，{reason}")
+        if code or result.get("status") != "SUCCESS":
+            raise HubError("SENT_UNKNOWN", f"agy 未确认结果，退出码 {code} {tail.strip()}")
         text = result.get("response")
         if not isinstance(text, str) or not text.strip():
-            raise HubError("CLI_ERROR", "agy 回复为空")
+            raise HubError("SENT_UNKNOWN", "agy 回复为空，请先核对执行回执")
         return AdapterResult(text, tail)
 
 
@@ -465,10 +481,10 @@ class _StdinCliAdapter(_CliAdapter):
                 r"\b(?:authentication (?:required|failed)|not (?:logged in|authenticated)|login required|unauthorized)\b",
                 tail, re.IGNORECASE) or (code or not output.strip()) and re.search(r"(?<![\w/])/login\b", tail, re.I)):
             raise HubError("CLI_ERROR", "WorkBuddy CLI 登录鉴权失败，请打开 CodeBuddy CLI 执行 /login 后重试")
+        if not output.strip():
+            raise HubError("SENT_UNKNOWN", f"{self.command} 回复为空，退出码 {code}，请先核对执行回执")
         if code:
             raise HubError("CLI_ERROR", f"{self.command} 执行失败，退出码 {code}")
-        if not output.strip():
-            raise HubError("CLI_ERROR", f"{self.command} 回复为空")
         return AdapterResult(output.strip(), tail)
 
 

@@ -1,39 +1,26 @@
 """平台授权后的只读枚举。调用方只在完整消费且正常退出后确认缺失。"""
+from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 import hashlib
+from itertools import batched
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import sqlite3
+import tempfile
 
 from . import history_sources
 from .config import checked_path, test_host
+from .history_sources import _CONFLICT, _owner, partial
 from .models import HubError, compact, invalid, line
 
 
 def _unavailable():
     raise HubError("NOT_CONFIGURED", "档案来源不可达、身份变化或枚举不完整")
-
-
-def _owner_error():
-    raise HubError("OWNER_UNVERIFIED", "来源所有者不明、混杂或发生变化，已暂停采集")
-
-
-def _owner(*rows):
-    """只接受宿主的稳定标识，不使用当前显示名、目录或登录凭证。"""
-    owners = []
-    for row in rows:
-        for name in ("owner_id", "ownerId", "account_id", "accountId"):
-            if name in row:
-                value = row[name]
-                if not isinstance(value, str) or not value.strip():
-                    _owner_error()
-                owners.append(value)
-    if len(set(owners)) > 1:
-        _owner_error()
-    return owners[0] if owners else None
 
 
 def _id(value):
@@ -61,6 +48,8 @@ def _message(turns, role, content, timestamp):
 
 def _record(key, turns, *, title=None, cwd=None, created=None, updated=None, model=None,
             origin="user", archived=False, owner=None, **meta):
+    if owner is _CONFLICT:
+        return dict(external_id=_id(key), owner_conflict=True)
     if any(v is not None and not isinstance(v, str) for v in (title, cwd, model)):
         _unavailable()
     return dict(external_id=_id(key), cwd=cwd or None, origin_kind=origin, title_raw=title or "",
@@ -78,6 +67,8 @@ def _pages(client, method, *, check=lambda: None, **params):
         if (not isinstance(result, dict) or not isinstance(result.get("data"), list)
                 or result.get("threadId", params.get("threadId")) != params.get("threadId")):
             _unavailable()
+        if partial(result):
+            raise HubError("PARTIAL_SNAPSHOT", "宿主返回了截断的页面")
         for row in result["data"]:
             check()
             if not isinstance(row, dict):
@@ -128,25 +119,39 @@ def collect_codex(client, *, check=lambda: None, require_owner=False, expected_o
                 _unavailable()
             seen.add(key)
             owner = _owner(row)
-            if require_owner and not owner and _codex_origin(row) in ("machine", "subagent"):
-                continue
-            owners.add(owner)
-            if (require_owner and not owner or len(owners) > 1
-                    or expected_owner and hashlib.sha256(compact(owner).encode()).hexdigest() != expected_owner):
-                _owner_error()
+            if owner and owner is not _CONFLICT:
+                owners.add(owner)
             listing.append((key, archived, row, owner))
-    # 先确认整个目录归属，不能遇到另一账号前先读取一部分正文。
+    # 首次枚举没有可信基准时，不按列表顺序猜测哪一个非空 ID 才是本人。
     for key, archived, row, owner in listing:
+        if owner is _CONFLICT or owner and (
+                hashlib.sha256(compact(owner).encode()).hexdigest() != expected_owner
+                if expected_owner else len(owners) > 1):
+            yield dict(external_id=key, owner_conflict=True)
+            continue
         turns = []
-        for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
-            item = entry.get("item", entry)
-            if not isinstance(item, dict):
-                _unavailable()
-            if _owner(entry, item) not in (None, owner):
-                _owner_error()
-            role = {"userMessage": "user", "agentMessage": "assistant"}.get(item.get("type"))
-            timestamp = item.get("createdAt") or entry.get("createdAt") or entry.get("timestamp")
-            _message(turns, role, item.get("text") if role == "assistant" else item.get("content"), timestamp)
+        try:
+            if partial(row):
+                raise HubError("PARTIAL_SNAPSHOT", "宿主返回了截断的会话")
+            for entry in _pages(client, "thread/items/list", threadId=key, sortDirection="desc", limit=16, check=check):
+                item = entry.get("item", entry)
+                if not isinstance(item, dict):
+                    _unavailable()
+                owner = _owner(entry, item, previous=owner)
+                if owner is _CONFLICT:
+                    break
+                role = {"userMessage": "user", "agentMessage": "assistant"}.get(item.get("type"))
+                content = item.get("text") if role == "assistant" else item.get("content")
+                parts = content if isinstance(content, list) else (content,)
+                if partial(entry) or partial(item) or any(partial(c) for c in parts if isinstance(c, dict)):
+                    raise HubError("PARTIAL_SNAPSHOT", "宿主返回了截断的消息")
+                timestamp = item.get("createdAt") or entry.get("createdAt") or entry.get("timestamp")
+                _message(turns, role, content, timestamp)
+        except HubError as exc:
+            if exc.code not in ("PARTIAL_SNAPSHOT", "REPEATED_CURSOR", "NOT_CONFIGURED"):
+                raise
+            yield dict(external_id=key, snapshot_error=exc.code)
+            continue
         turns.reverse()
         yield _record(key, turns, title=row.get("name") or (row.get("preview") or "")[:256], owner=owner,
                       cwd=row.get("cwd"), created=row.get("createdAt"), updated=row.get("updatedAt"),
@@ -171,10 +176,106 @@ def _conversation_id(row):
     return _id(row.get("conversation_id") or row.get("id") or row.get("trajectory_id"))
 
 
-def collect_antigravity(db_path, *, check=lambda: None):
+def _stage_db(src, dest):
+    # 仅复制数据库和未并入的 WAL。由临时副本自行重建共享内存。
+    main = checked_path(src)
+    wal = checked_path(str(src) + "-wal")
+    shutil.copyfile(main, dest)
+    if wal.exists():
+        shutil.copyfile(wal, str(dest) + "-wal")
+
+
+def _read_agy_batch(client, workspace, batch, sessions, check):
+    for candidate in client.recent():
+        key = candidate["id"]
+        if key not in batch or Path(candidate["cwd"]) != workspace:
+            continue
+        check()
+        row = sessions[key]
+        owner = _owner(row, candidate)
+        if owner is _CONFLICT:
+            row["owner_conflict"] = True
+            continue
+        try:
+            sample = client.read(dict(candidate, owner_id=owner), limit=None)
+        except HubError as exc:
+            if exc.code == "CANCELLED":
+                raise
+            row["snapshot_error"] = exc.code
+            continue
+        except OSError:
+            continue
+        if partial(sample) or not sample["messages"]:
+            continue
+        row.update(turns=sample["messages"], owner_id=sample.get("owner_id") or owner,
+                   updated_at=row["updated_at"] or candidate.get("updated"))
+        del row["snapshot_error"]
+
+
+def _replay_agy(hub, db, sessions, binary, check, cancel_event):
+    grant = hub.archive.grants().get("antigravity")
+    if not grant:
+        return
+
+    def authorized():
+        check()
+        if hub.archive.grants().get("antigravity") != grant:
+            raise HubError("FORBIDDEN", "补采期间档案授权已改变")
+
+    groups = defaultdict(list)
+    for key, row in sessions.items():
+        if row.get("owner_conflict"):
+            continue
+        if row["cwd"] and re.fullmatch("[a-zA-Z0-9_-]{1,128}", key):
+            groups[Path(row["cwd"])].append(key)
+    if not groups:
+        return
+    runtime = hub.runtime
+    try:
+        exe = history_sources.archive_agy_executable(runtime, binary)
+    except (HubError, OSError):
+        return
+    for workspace, keys in groups.items():
+        # ACP 的 session/load 会写宿主 WAL。每批只给它同一目录内最多五条会话的副本，
+        # 与 recent 的上限一致，不复制凭据、配置或其他项目。
+        for batch in batched(keys, 5):
+            authorized()
+            try:
+                workspace = checked_path(runtime.external(workspace))
+                with tempfile.TemporaryDirectory(dir=hub.db.directory, prefix=".acp-") as folder:
+                    profile = Path(folder)
+                    target = profile / ".gemini/antigravity-cli/conversations"
+                    target.mkdir(parents=True)
+                    staged = set()
+                    for key in batch:
+                        src = db.parent / "conversations" / (key + ".db")
+                        try:
+                            if checked_path(src).is_file():
+                                _stage_db(src, target / src.name)
+                            staged.add(key)
+                        except (HubError, OSError):
+                            continue
+                    authorized()
+                    with history_sources.open_source("antigravity", profile, workspace, binary=exe,
+                            isolated=runtime.isolated, scratch_root=hub.db.directory, cancel_event=cancel_event) as client:
+                        _read_agy_batch(client, workspace, staged, sessions, authorized)
+            except (HubError, OSError) as exc:
+                if isinstance(exc, HubError) and exc.code in ("CANCELLED", "FORBIDDEN"):
+                    raise
+
+
+def collect_antigravity(db_path, *, check=lambda: None, fallback=None, scratch_root=None):
     db = checked_path(db_path)
     uri = db.as_uri() + "?mode=ro&immutable=1"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with ExitStack() as stack:
+        conn = stack.enter_context(closing(sqlite3.connect(uri, uri=True)))
+        has_fts = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversations_fts'").fetchone()
+        if not has_fts and scratch_root and not _checkpointed(db):
+            # 新库的最新工作区和归属也可能只在 WAL，不能用旧摘要匹配新正文。
+            folder = stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_root, prefix=".summaries-"))
+            copy = Path(folder) / db.name
+            _stage_db(db, copy)
+            conn = stack.enter_context(closing(sqlite3.connect(copy.as_uri() + "?mode=ro", uri=True)))
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA trusted_schema=OFF")
         conn.execute("PRAGMA query_only=ON")
@@ -201,6 +302,13 @@ def collect_antigravity(db_path, *, check=lambda: None):
                 updated=row.get("last_user_input_time") or row.get("updated_at") or row.get("last_modified_time"),
                 origin="subagent" if child else "user", model=row.get("model"),
                 archived=row.get("archived") in (True, "1"), not_fully_idle=bool(row.get("not_fully_idle")))
+        if not has_fts:
+            for row in sessions.values():
+                row["snapshot_error"] = "PARTIAL_SNAPSHOT"
+            if fallback:
+                fallback(sessions)
+            yield from sessions.values()
+            return
         for raw in conn.execute("SELECT * FROM conversations_fts ORDER BY CAST(chunk_index AS INTEGER)"):
             check()
             chunk = dict(raw)
@@ -208,8 +316,14 @@ def collect_antigravity(db_path, *, check=lambda: None):
             if key not in sessions:
                 sessions[key] = _record(key, [], origin="unknown", title=chunk.get("title"))
             row = sessions[key]
-            if _owner(chunk) not in (None, _owner(row)):
-                _owner_error()
+            if row.get("owner_conflict"):
+                continue
+            owner = _owner(row, chunk)
+            if owner is _CONFLICT:
+                sessions[key] = dict(external_id=key, owner_conflict=True)
+                continue
+            if owner:
+                row["owner_id"] = owner
             if chunk["archived"] in (True, "1", "true"):
                 row["status"] = "archived"
             for role, field in (("user", "user_body"), ("assistant", "agent_body")):
@@ -241,10 +355,7 @@ def _workbuddy(file, *, check=lambda: None):
             data = row.get("data") or row.get("meta") or {}
             if not isinstance(data, dict):
                 data = {}
-            claimed = _owner(row, data)
-            if owner and claimed and owner != claimed:
-                _owner_error()
-            owner = claimed or owner
+            owner = _owner(row, data, previous=owner)
             if key := row.get("sessionId") or data.get("sessionId"):
                 if session and session != key:
                     _unavailable()
@@ -263,8 +374,7 @@ def _workbuddy(file, *, check=lambda: None):
                 message = row.get("message") or data.get("message") or (data if "role" in data else row)
                 if not isinstance(message, dict):
                     _unavailable()
-                if _owner(message) not in (None, owner):
-                    _owner_error()
+                owner = _owner(message, previous=owner)
                 provider = message.get("providerData") or row.get("providerData") or data.get("providerData") or {}
                 if isinstance(provider, dict):
                     model = provider.get("model") or model
@@ -358,11 +468,7 @@ def _dsh_file(file):
         if record is not None:
             compact(record).encode("utf-8")
         return record
-    except HubError as exc:
-        if exc.code == "OWNER_UNVERIFIED":
-            raise
-        return None
-    except (OSError, ValueError, RecursionError):
+    except (HubError, OSError, ValueError, RecursionError):
         return None
 
 
@@ -439,18 +545,27 @@ def open_collector(hub, platform, surface, *, path=None, binary=None, on_skip=la
             if _codex_identity(client) != (signature, complete):
                 _unavailable()
         return
-    collectors = {"antigravity": collect_antigravity, "workbuddy": collect_workbuddy, "dsh": collect_dsh}
-    if platform not in collectors:
+    if platform not in ("antigravity", "workbuddy", "dsh"):
         invalid("未知档案来源")
     signature = _identity(path)
     # immutable 不回放 WAL。任一端有待合并写入时，只采信已读出的对话。
     complete = platform != "antigravity" or _checkpointed(path)
-    stream = (collect_dsh(path, on_skip=on_skip, check=check) if platform == "dsh"
-              else collectors[platform](path, check=check))
+    if platform == "antigravity":
+        def fallback(sessions):
+            # ACP 只能证明已回放的正文，不能证明未见的会话已删除。
+            snapshot.complete = False
+            if surface == "cli":
+                _replay_agy(hub, path, sessions, binary, check, cancel_event)
+
+        stream = collect_antigravity(path, check=check, fallback=fallback, scratch_root=hub.db.directory)
+    elif platform == "dsh":
+        stream = collect_dsh(path, on_skip=on_skip, check=check)
+    else:
+        stream = collect_workbuddy(path, check=check)
     snapshot = _Snapshot(signature, stream, complete)
     yield snapshot
     check()
     if signature != _identity(path):
         _unavailable()
-    if platform == "antigravity" and complete:
+    if platform == "antigravity" and snapshot.complete:
         snapshot.complete = _checkpointed(path)

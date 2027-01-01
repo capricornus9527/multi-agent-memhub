@@ -366,15 +366,14 @@ class PatrolTests(HubCase):
                 self.op(action, entry_id=card["id"], proposal_rev=card["proposal_rev"])
             self.assertEqual(caught.exception.code, "VERSION_CONFLICT")
 
-    def test_missing_idle_signal_backs_off_but_l1_still_runs(self):
+    def test_missing_idle_signal_allows_l1_and_model_patrol(self):
         old = self.hub.record("项目", "fact", "到期", "本地处理", expires_at="2020-01-01T00:00:00Z")
-        self.hub.record("项目", "fact", "本次模型候选", "暂缓发送")
+        self.hub.record("项目", "fact", "本次模型候选", "按策略发送")
         with patch.object(self.fake, "health", return_value=dict(remaining=90)):
             report = self.op("idle")
         self.assertEqual(report["recent"][0]["mid"], old["mid"])
-        self.assertEqual(report["status"], "backoff")
-        self.assertFalse(self.fake.calls)
-        self.assertEqual(self.op()["status"], "processed")
+        self.assertEqual(report["status"], "processed")
+        self.assertEqual([level for level, _ in self.fake.calls], ["L2"])
 
     def test_codex_health_reads_only_verified_host_turn_times(self):
         from memhub.steward import _Codex

@@ -202,7 +202,8 @@ def _normalize(row, projects=None, *, owner=None):
             raise HubError("PARTIAL_SNAPSHOT", "完整消息总数与实际读取数不符")
     meta = dict(row.get("meta_json") or {})
     meta.pop("coverage_gap", None)
-    meta.pop("owner_hash", None)
+    for name in ("owner_hash", "observed_owner_hash", "owner_id", "ownerId", "account_id", "accountId"):
+        meta.pop(name, None)
     if owner:
         meta["owner_hash"] = _hash(owner)
     # 只有本机项目快照能证明采集归属。宿主元数据不得指定绑定代次。
@@ -472,32 +473,48 @@ class Archive:
         old = db.execute("SELECT * FROM conversations WHERE cid=?", (cid,)).fetchone()
         if old and old["account_sig"] != sig:
             return "unavailable"
+        observed = None
         if old:
             captured = json.loads(old["meta_json"])
             meta = json.loads(row["meta_json"])
-            if captured.get("owner_hash") and captured["owner_hash"] != meta.get("owner_hash"):
+            prior = captured.get("owner_hash") or captured.get("observed_owner_hash")
+            claimed = meta.pop("owner_hash", None)
+            if prior and claimed and prior != claimed:
                 self._restrict(db, cid, "owner_unverified")
                 return "owner_unverified"
+            # owner_hash 已参与旧版内容及管家回执指纹。沿用首次采集时的值与字段顺序，
+            # 后补的 ID 单独保留用于冲突检查，避免同一段原话再次送模。
+            if captured.get("owner_hash"):
+                suffix = {k: meta.pop(k) for k in ("binding_revision", "created_unknown") if k in meta}
+                meta.update(owner_hash=prior, **suffix)
+            else:
+                observed = claimed or prior
+            row["meta_json"] = compact(meta)
         if row["status"] == "deleted":
             self._stone(db, "hidden_session", cid, reason="来源明确删除")
             return "deleted"
         if old:
             # cid 跨解绑和同名重建保持不变。不能将旧原话转给新项目，也不能
-            # 把新代次的追加内容并回旧项目。旧 v1 未记录的代次仍为未知。
+            # 把新代次的追加内容并回旧项目。旧库同项目、同目录可补齐缺失的代次。
             revision = captured.get("binding_revision")
             if ((old["scope"], old["cwd"]) != (row["scope"], row["cwd"])
-                    or revision is not None and revision != meta.get("binding_revision")
-                    or revision is None and old["scope"]):
+                    or revision is not None and revision != meta.get("binding_revision")):
                 self._restrict(db, cid, "binding_conflict")
                 return "binding_conflict"
             if row["updated_at"] < old["updated_at"]:
                 self._restrict(db, cid, "stale_snapshot")
                 return "stale_snapshot"
         digest = _hash(row)
+        if observed:
+            row["meta_json"] = compact(dict(meta, observed_owner_hash=observed))
         if old and old["content_hash"] == digest:
-            if old["status"] == "source_unavailable":
+            if old["status"] == "source_unavailable" or old["meta_json"] != row["meta_json"]:
                 db.execute("UPDATE conversations SET status=?,meta_json=?,miss_count=0 WHERE cid=?",
                            (row["status"], row["meta_json"], cid))
+            # 摘要证明来源快照未变，不能证明本地回合仍然齐全。
+            if db.execute("SELECT count(*) FROM turns WHERE cid=?", (cid,)).fetchone()[0] < len(row["turns"]):
+                _index(db, cid, old["title_display"], row["turns"])
+                return "updated"
             return "unchanged"
         turns = row.pop("turns")
         if old and not verified_size and _short_snapshot(db, cid, turns):
@@ -528,7 +545,8 @@ class Archive:
 
     def sync(self, platform, surface="desktop", *, path=None, binary=None, rows=None, account_sig=None,
              cancel_event=None):
-        from .archive_collectors import _owner, _owner_error, open_collector
+        from .archive_collectors import open_collector
+        from .history_sources import _CONFLICT, _owner, partial
 
         grant = self.grants().get(platform)
         if not grant or platform == "chatgpt" or surface not in _SURFACES[platform]:
@@ -539,16 +557,14 @@ class Archive:
             key = f"source:{platform}:{surface}"
             local_key = f"local:{platform}:{surface}"
             previous = None
-            was_local = False
             owner_key = f"owner:{platform}:{surface}"
             previous_owner = None
             if self.path.exists():
                 with self._read() as db:
-                    found = db.execute("SELECT value,key FROM archive_meta WHERE key IN (?,?)",
+                    found = db.execute("SELECT value FROM archive_meta WHERE key IN (?,?)",
                                        (key, local_key)).fetchone()
                     if found:
                         previous = json.loads(found[0])
-                        was_local = found[1] == local_key
                     owner = db.execute("SELECT value FROM archive_meta WHERE key=?", (owner_key,)).fetchone()
                     if owner and previous and previous[0] == grant:
                         previous_owner = owner[0]
@@ -562,27 +578,41 @@ class Archive:
                     raise HubError("CANCELLED", "档案采集已取消")
 
             counts = defaultdict(int, read_turns=0, reindexed_turns=0, written_turns=0)
-            normalized = []
+            normalized, gaps, seen = [], {}, set()
             owners = set()
-            host = rows is None
 
             def consume(stream):
                 for row in stream:
                     check()
+                    external_id = line(row["external_id"], "external_id", 1024)
+                    if external_id in seen:
+                        invalid("来源返回重复会话")
+                    seen.add(external_id)
                     counts["read_turns"] += len(row.get("turns", ()))
                     meta = row.get("meta_json") or {}
-                    owner = _owner(row, meta)
-                    if host and path is None and not owner and row.get("turns"):
-                        _owner_error()
-                    if (any(obj.get("account_sig", account_sig) != account_sig for obj in (row, meta))
-                            or any(_owner(turn) not in (None, owner) or turn.get("account_sig", account_sig) != account_sig
-                                   for turn in row.get("turns", ()))):
-                        _owner_error()
-                    if row.get("origin_kind") == "user" or owner:
-                        owners.add(_hash(owner) if owner else None)
-                        if len(owners) > 1 or previous_owner and previous_owner not in owners:
-                            _owner_error()
-                    normalized.append((_normalize(row, projects, owner=owner), "full_turn_count" in row))
+                    parts = (row, meta, *row.get("turns", ()))
+                    owner = _owner(*parts)
+                    if (row.get("owner_conflict") or owner is _CONFLICT
+                            or any(o.get("account_sig") and o["account_sig"] != account_sig for o in parts)):
+                        gaps[external_id] = "OWNER_UNVERIFIED"
+                        continue
+                    if row.get("snapshot_error"):
+                        gaps[external_id] = row["snapshot_error"]
+                        continue
+                    if any(partial(part) for part in parts):
+                        gaps[external_id] = "PARTIAL_SNAPSHOT"
+                        continue
+                    try:
+                        item = _normalize(row, projects, owner=owner)
+                    except HubError as exc:
+                        if exc.code != "PARTIAL_SNAPSHOT":
+                            raise
+                        gaps[external_id] = exc.code
+                        continue
+                    digest = _hash(owner) if owner else None
+                    if digest:
+                        owners.add(digest)
+                    normalized.append((item, "full_turn_count" in row, digest))
 
             try:
                 check()
@@ -604,21 +634,17 @@ class Archive:
                 else:
                     verify_identity(account_sig)
                     consume(rows)
-                if previous_owner and not owners:
-                    _owner_error()
-                owner_digest = next(iter(owners), None)
-                seen = {r["external_id"] for r, _ in normalized}
-                if len(seen) != len(normalized):
-                    invalid("来源返回重复会话")
+                owner_digest = previous_owner or (next(iter(owners)) if len(owners) == 1 else None)
             except (HubError, OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as exc:
                 if (cancel_event is not None and cancel_event.is_set()
                         or isinstance(exc, HubError) and exc.code == "CANCELLED"):
                     return dict(status="cancelled")
                 error = diagnostic_error(exc)
                 with self._write() as db:
-                    if self.grants().get(platform) == grant:
+                    if self.grants().get(platform) == grant and (
+                            isinstance(exc, OSError) or error["code"] in ("FORBIDDEN", "REPEATED_CURSOR", "PARTIAL_SNAPSHOT")):
                         self._missing(db, platform, surface, None, (), False)
-                        if error["code"] in ("REPEATED_CURSOR", "OWNER_UNVERIFIED", "FORBIDDEN", "PARTIAL_SNAPSHOT"):
+                        if isinstance(exc, HubError):
                             db.execute("""UPDATE conversations SET meta_json=json_set(meta_json,'$.coverage_gap',?)
                                 WHERE platform=? AND surface=? AND status='source_unavailable'""",
                                 (error["code"].lower(), platform, surface))
@@ -633,22 +659,20 @@ class Archive:
                         self._rebuild_indexes(db)
                         counts["reindexed_turns"] += db.execute("SELECT count(*) FROM turns").fetchone()[0]
                         check()
-                    # 显式选择的旧文件可供本机回看。仅凭路径不能给模型签发来源授权。
-                    local_only = host and not owner_digest
-                    if previous and (previous[0] != grant or previous_owner != owner_digest or was_local != local_only):
+                    if previous and previous[0] != grant:
                         db.execute("""UPDATE conversations SET status='source_unavailable',miss_count=0,
                             meta_json=json_set(meta_json,'$.coverage_gap','authorization_changed')
                             WHERE platform=? AND surface=? AND status!='hidden_deleted'""", (platform, surface))
                     db.execute("DELETE FROM archive_meta WHERE key IN (?,?,?)", (key, local_key, owner_key))
-                    if local_only:
-                        counts["local_only"] = True
-                    db.execute("INSERT INTO archive_meta VALUES(?,?)",
-                               (local_key if local_only else key, compact([grant, account_sig])))
+                    db.execute("INSERT INTO archive_meta VALUES(?,?)", (key, compact([grant, account_sig])))
                     if owner_digest:
                         db.execute("INSERT INTO archive_meta VALUES(?,?)", (owner_key, owner_digest))
                     current = self.hub.local_state.project_snapshot()
-                    for row, verified_size in normalized:
+                    for row, verified_size, digest in normalized:
                         check()
+                        if digest and digest != owner_digest:
+                            gaps[row["external_id"]] = "OWNER_UNVERIFIED"
+                            continue
                         cwd = row["cwd"]
                         cutoff = projects["binding_cutoffs"].get(cwd)
                         if (cwd and any(projects[k].get(cwd) != current[k].get(cwd)
@@ -667,15 +691,21 @@ class Archive:
                             counts["reindexed_turns"] += size
                         elif action in ("empty_snapshot", "partial_snapshot", "stale_snapshot", "owner_unverified"):
                             counts["coverage_gap"] += 1
+                    for external_id, code in gaps.items():
+                        self._restrict(db, _hash([platform, surface, external_id]), code.lower())
+                        counts[code.lower()] += 1
                     # 损坏的缓存仍可能对应已入库的会话，跳过后不能将其判定为删除。
                     check()
                     self._missing(db, platform, surface, account_sig, seen, success=True,
-                                  confirm_missing=complete and not skipped, check=check)
+                                  confirm_missing=complete and not skipped and not gaps, check=check)
                     check()
             except HubError as exc:
                 if exc.code == "CANCELLED":
                     return dict(status="cancelled")
                 raise
+            if gaps:
+                code = "OWNER_UNVERIFIED" if counts.get("owner_unverified") else next(iter(gaps.values()))
+                return dict(status="partial_failure", code=code, reason="部分会话归属冲突或快照不全，已跳过相关条目", **counts)
             if counts.get("coverage_gap"):
                 return dict(status="partial_failure", code="COVERAGE_GAP",
                             reason="快照覆盖不全，已保留旧文并暂停使用，等待完整复读", **counts)

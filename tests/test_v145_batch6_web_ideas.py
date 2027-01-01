@@ -1,14 +1,12 @@
-"""R09。只在测试进程替换隧道的身份核验，生产代码没有测试开关。"""
-from pathlib import Path
+"""个人网页沿用真实传输策略和 stdio 入口，所有项目与内容均为合成样例。"""
 import json
-import sys
 from unittest.mock import patch
 
 from memhub import external_agent as external
 from memhub import external_ideas as channel, ideas, changes, mcp_server
 from memhub.models import HubError
-from tests.common import FLAGS, HubCase
-from tests.test_mcp import PipePeer, arguments, frame
+from tests.common import HubCase
+from tests.test_mcp import PipePeer, frame
 from tests.test_web_and_platforms import WebCase
 
 WEB = "web_chatgpt_memory"
@@ -19,31 +17,13 @@ PROPOSE = dict(read=True, write="propose")
 OFF = dict(read=False, write="off")
 
 
-def binding(hub, agent):
-    # 唯一合成主体。测试启动器替换传输层验证器，不向产品传入可自报的身份参数。
-    return agent["agent_id"] == "dot" or agent["agent_id"] == WEB and agent["account_label"] == "合成甲"
-
-
-def trusted(hub, agent):
-    return binding(hub, agent)
-
-
 def setup_channel(case, **patches):
-    case.enterContext(patch.object(external, "_verified_binding", binding))
-    case.enterContext(patch.object(channel, "_trusted_submission", trusted))
     return external.save_agent(case.hub, WEB, dict(enabled=True, account_label="合成甲",
                                                   ideas=dict(RW, personal_unscoped=True)) | patches)
 
 
 def client(case, name, agent=WEB):
-    args = arguments(case.root)
-    if agent == WEB:
-        args[len(FLAGS):len(FLAGS)] = ["-c", (
-            "import runpy,sys; from tests.test_v145_batch6_web_ideas import binding,trusted,external,channel; "
-            "external._verified_binding=binding; channel._trusted_submission=trusted; "
-            "sys.argv.pop(0); runpy.run_path(sys.argv[0],run_name='__main__')")]
-    with patch("tests.test_mcp.arguments", return_value=args), patch("tests.test_mcp.PYTHON", Path(sys.executable)):
-        peer = PipePeer(case, name, agent=agent, extra_args=["--propose-only"])
+    peer = PipePeer(case, name, agent=agent, extra_args=["--propose-only"])
     return peer, {t["name"] for t in peer.list_on_start()}
 
 
@@ -62,11 +42,9 @@ class WebIdeaHTTPTests(WebCase):
                     project_policies={"甲": READ, "乙": RW}, allowed_scopes=["甲"], enabled=True,
                     approval_mode="manual_all", expected_generation=0, account_label="合成甲")
         response = self.api(url, body)
-        self.assertEqual(response["preview"]["ideas"], {})
-        self.assertIn("本机待核", response["preview"]["diagnostic"])
+        self.assertEqual(response["preview"]["diagnostic"], "")
         self.assertNotIn("idea_grants", response["agent"])
         self.assertEqual(self.api(url, body, status=409)["code"], "VERSION_CONFLICT")
-        self.enterContext(patch.object(external, "_verified_binding", binding))
         preview = self.api(url, dict(params, action="preview"))
         self.assertEqual(preview["ordinary"], {"甲": READ})
         self.assertEqual(preview["ideas"], {"甲": READ, "乙": PROPOSE, "domain:ideas": PROPOSE})
@@ -89,12 +67,9 @@ class WebIdeaHTTPTests(WebCase):
         self.assertNotIn(item["mid"], json.dumps(self.api("/api/platforms/overview")))
         path = "/api/ideas/" + item["mid"]
         self.assertIn("个人网页可回读", self.api(path)["visible_to"])
-        changed = self.api(url, dict(params, action="configure", ideas=READ))
-        generation = changed["agent"]["auth_generation"]
-        self.assertEqual(self.api(path)["grant_generation"], generation)
-        self.assertEqual(peer.call(7, "memory_idea_search")["total"], 0)
-        self.api(url, dict(target(item), action="grant_idea", confirm=True, expected_generation=generation))
-        self.assertEqual(peer.call(8, "memory_idea_search")["total"], 1)
+        self.api(url, dict(params, action="configure", ideas=READ))
+        self.assertNotIn("grant_generation", self.api(path))
+        self.assertEqual(peer.call(7, "memory_idea_search")["total"], 1)
 
 
 class WebIdeaTests(HubCase):
@@ -111,7 +86,7 @@ class WebIdeaTests(HubCase):
         for i, category in enumerate((OFF, READ, WRITE, PROPOSE, RW)):
             for j, project in enumerate((None, READ, RW, PROPOSE)):
                 with self.subTest(category=category, project=project):
-                    policy = external.save_agent(self.hub, WEB, dict(
+                    external.save_agent(self.hub, WEB, dict(
                         ideas=dict(category, personal_unscoped=False),
                         project_policies={"甲": project} if project else {}))
                     allowed_read = bool(project and project["read"] and category["read"])
@@ -120,7 +95,6 @@ class WebIdeaTests(HubCase):
                     self.assertEqual("memory_idea_search" in tools, allowed_read)
                     self.assertEqual("memory_idea_save" in tools, allowed_write)
                     if allowed_read:
-                        channel.grant_readback(self.hub, expected_generation=policy["auth_generation"], **target(sample))
                         self.assertEqual(search(self.hub, WEB, tags=["设计"])["items"][0]["mid"], sample["mid"])
                     else:
                         self.denied(search, mid=sample["mid"])
@@ -137,7 +111,7 @@ class WebIdeaTests(HubCase):
                         self.denied(save, body="盲写", request_id="blind", **target(sample))
                     self.denied(save, body="不能改归属", request_id="unscoped")
 
-    def test_project_search_and_revision_with_local_regrant(self):
+    def test_project_search_and_revision_follow_current_policy(self):
         for name in ("甲", "乙", "丙"):
             self.hub.create_project(name)
         setup_channel(self, project_policies={s: RW for s in "甲乙丙"})
@@ -145,14 +119,10 @@ class WebIdeaTests(HubCase):
         rows = {s: save(self.hub, WEB, scope=s, request_id=s, body="各自的想法" + s, tags=["共同", s])
                 for s in "甲乙丙"}
         private = self.hub.idea_save("本机原件", scope="乙")
-        policy = external.save_agent(self.hub, WEB, dict(project_policies={"甲": READ, "乙": RW}))
-        generation = policy["auth_generation"]
+        external.save_agent(self.hub, WEB, dict(project_policies={"甲": READ, "乙": RW}))
         for row in (private, rows["丙"]):
-            with self.assertRaises(HubError):
-                channel.grant_readback(self.hub, expected_generation=generation, **target(row))
             self.denied(search, mid=row["mid"])
-        for name in "甲乙":
-            channel.grant_readback(self.hub, expected_generation=generation, **target(rows[name]))
+            self.denied(save, body="越权修改", request_id=row["mid"], **target(row))
         self.assertEqual(search(self.hub, WEB, tags=["共同"], limit=1)["total"], 2)
         self.assertEqual(search(self.hub, WEB, tags=["丙"])["total"], 0)
         self.assertEqual(search(self.hub, WEB, query="丙")["total"], 0)
@@ -176,8 +146,7 @@ class WebIdeaTests(HubCase):
         peer, names = client(self, "only")
         self.assertEqual(names, {"memory_idea_save", "memory_idea_search"})
         first = peer.call(3, "memory_idea_save", body="核对分组方式", request_id="original")
-        policy = external.save_agent(self.hub, WEB, dict(ideas=READ))
-        channel.grant_readback(self.hub, expected_generation=policy["auth_generation"], **target(first))
+        external.save_agent(self.hub, WEB, dict(ideas=READ))
         peer.send(frame("tools/list", 4))
         self.assertEqual([t["name"] for t in peer.receive(4)["tools"]], ["memory_idea_search"])
         self.assertEqual(peer.call(5, "memory_idea_search", mid=first["mid"])["total"], 1)
@@ -226,10 +195,10 @@ class WebIdeaTests(HubCase):
 
     def test_pending_cannot_escape_review(self):
         self.hub.create_project("乙")
-        setup_channel(self, project_policies={"乙": RW}, allowed_scopes=["乙"])
+        setup_channel(self, ideas=dict(PROPOSE, personal_unscoped=True),
+                      project_policies={"乙": RW}, allowed_scopes=["乙"])
         args = dict(body="归属不明", request_id="unknown")
-        with patch.object(channel, "_trusted_submission", return_value=False):
-            queued = channel.external_idea_save(self.hub, WEB, **args)
+        queued = channel.external_idea_save(self.hub, WEB, **args)
         self.assertEqual(queued["status"], "queued")
         self.assertEqual(channel.external_idea_save(self.hub, WEB, **args), queued)
         with self.assertRaises(HubError):
@@ -259,7 +228,7 @@ class WebIdeaTests(HubCase):
 
         with patch.object(channel, "_project", side_effect=revoke):
             self.denied(channel.external_idea_search)
-        self.assertFalse(channel.external_idea_search(self.hub, WEB)["items"])
+        self.assertEqual(channel.external_idea_search(self.hub, WEB)["total"], 1)
 
     def test_two_stdio_peers_and_live_changes(self):
         self.hub.create_project("乙")
@@ -302,13 +271,12 @@ class WebIdeaTests(HubCase):
         again, tools = client(self, "reconnected")
         self.assertFalse(tools)
         external.save_agent(self.hub, WEB, dict(ideas=RW, project_policies={"乙": RW}))
-        again.rejected(19, "memory_idea_search", dict(mid=mid), "FORBIDDEN")
+        self.assertEqual(again.call(19, "memory_idea_search", mid=mid)["total"], 1)
         external.save_agent(self.hub, WEB, dict(account_label="合成乙"))
-        wrong, tools = client(self, "wrong")
-        self.assertFalse(tools)
-        for peer in (web, again, wrong):
+        # 备注不能证明或改变连接身份。旧代次的写入不能重放。
+        for peer in (web, again):
             peer.rejected(20, "memory_idea_save", args, "FORBIDDEN")
-            peer.rejected(21, "memory_meta", {}, "FORBIDDEN")
+            self.assertEqual(peer.call(21, "memory_idea_search", mid=mid)["total"], 1)
         external.save_agent(self.hub, WEB, dict(enabled=False))
         web.rejected(22, "memory_idea_search", {}, "NOT_ENABLED")
 
@@ -356,16 +324,23 @@ class WebIdeaTests(HubCase):
         self.hub.archive.record_tombstone("retracted_belief", source["vuid"])
         self.assertFalse(self.hub.recall("甲")["items"])
 
-    def _interrupted_grant(self):
+    def _interrupted_receipt(self, **args):
         setup_channel(self)
-        with patch.object(external, "_store_agents", side_effect=OSError("断电")), self.assertRaises(OSError):
-            channel.external_idea_save(self.hub, WEB, request_id="cut", body="原始内容")
+        save = external.save_state
+
+        def interrupt(path, box):
+            if not box["proposals"]:
+                raise OSError("主库已提交，回执尚未落盘")
+            save(path, box)
+
+        with patch.object(external, "save_state", interrupt), self.assertRaises(OSError):
+            channel.external_idea_save(self.hub, WEB, **(args or dict(request_id="cut", body="原始内容")))
         card, = external.list_proposals(self.hub)
         row, = self.hub.idea_search()["items"]
         return card, row
 
     def test_committed_idea_closes_after_generation_changed(self):
-        card, row = self._interrupted_grant()
+        card, row = self._interrupted_receipt()
         external.save_agent(self.hub, WEB, dict(ideas=WRITE))
         result = external.accept_proposal(self.hub, card["id"], proposal_rev=1)
         self.assertEqual((result["mid"], result["applied_vuid"]), (row["mid"], row["vuid"]))
@@ -376,7 +351,7 @@ class WebIdeaTests(HubCase):
         self.denied(channel.external_idea_save, request_id="cut", body="原始内容")
 
     def test_committed_idea_closes_after_manual_revision(self):
-        card, row = self._interrupted_grant()
+        card, row = self._interrupted_receipt()
         revised = self.hub.idea_save("手工修改", **target(row))
         result = external.accept_proposal(self.hub, card["id"], proposal_rev=1)
         self.assertEqual((result["mid"], result["applied_vuid"]), (row["mid"], row["vuid"]))
@@ -386,20 +361,17 @@ class WebIdeaTests(HubCase):
         self.assertEqual(self.hub.idea_detail(row["mid"])["vuid"], revised["vuid"])
 
     def test_ignore_after_primary_commit_only_confirms_saved_version(self):
-        card, row = self._interrupted_grant()
+        card, row = self._interrupted_receipt()
         result = external.ignore_proposal(self.hub, card["id"], proposal_rev=1)
         self.assertEqual((result["mid"], result["applied_vuid"]), (row["mid"], row["vuid"]))
         self.assertEqual(result["readback"], "declined")
         self.assertFalse(external.list_proposals(self.hub))
-        self.assertFalse(channel.external_idea_search(self.hub, WEB)["items"])
+        self.assertEqual(channel.external_idea_search(self.hub, WEB)["items"][0]["mid"], row["mid"])
 
-    def test_primary_commit_then_grant_failure(self):
-        setup_channel(self)
+    def test_primary_commit_then_receipt_failure(self):
         args = dict(request_id="retry", body="换个角度")
-        with patch.object(external, "_store_agents", side_effect=OSError("断电")), self.assertRaises(OSError):
-            channel.external_idea_save(self.hub, WEB, **args)
-        row, = self.hub.idea_search()["items"]
-        self.assertEqual(channel.external_idea_search(self.hub, WEB)["total"], 0)
+        _, row = self._interrupted_receipt(**args)
+        self.assertEqual(channel.external_idea_search(self.hub, WEB)["total"], 1)
         with patch.object(channel.ext, "_writable_hub", side_effect=AssertionError("重复写库")):
             saved = channel.external_idea_save(self.hub, WEB, **args)
             self.assertEqual(channel.external_idea_save(self.hub, WEB, **args), saved)
@@ -455,12 +427,10 @@ class WebIdeaTests(HubCase):
         self.assertFalse(external.preview(restored, WEB)["ideas"])
         self.assertFalse(external.list_proposals(restored))
 
-    def test_real_entry_without_exclusive_binding(self):
-        external.save_agent(self.hub, WEB, dict(enabled=True, allowed_scopes=["global"],
-                                                account_label="个人 Plus"))
-        with patch("tests.test_mcp.PYTHON", Path(sys.executable)):
-            peer = PipePeer(self, "unverified", agent=WEB, extra_args=["--propose-only"])
-        self.assertEqual([t["name"] for t in peer.list_on_start()], [])
+    def test_real_entry_rejects_wrong_transport_despite_label(self):
+        setup_channel(self, allowed_scopes=["global"], account_label="个人 Plus", transport="local_stdio")
+        peer, tools = client(self, "mismatch")
+        self.assertFalse(tools)
         for i, tool in enumerate(("memory_recall", "memory_propose", "memory_idea_save"), 3):
             error = peer.rejected(i, tool, {}, "FORBIDDEN")
-            self.assertIn("本机待核", error["error"]["message"])
+            self.assertIn("连接方式", error["error"]["message"])

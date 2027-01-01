@@ -43,6 +43,8 @@ SOURCE_ONLY = frozenset({
     "tests/test_v145_batch6_web_ideas.py", "tests/test_v145_batch7_integration.py",
     "tests/worktree/sitecustomize.py", "tools/bench_v145_rc.py", "tests/test_v145_batch8_rc.py",
     "tests/test_v145_knowledge_recheck.py", "tests/test_v145_rc_review.py",
+    "tests/test_v146_batch1_recovery.py", "tests/test_v146_batch2_steward.py",
+    "tests/test_v146_batch3a_usability.py", "tests/test_v146_batch3b_web_and_misc.py",
     "tools/bench_dreaming_v14.py",
     "tests/test_cloud.py", "tests/test_cloud_web.py", "tests/test_v4_migration.py",
     "desktop/app.manifest", "desktop/DpiForm.cs", "tools/probe_dpi.ps1",

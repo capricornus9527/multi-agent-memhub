@@ -216,9 +216,12 @@
     ui.tasks = group('rt-tasks');
     ui.health = group('rt-health');
     ui.health.setAttribute('role', 'status');
+    ui.contextNotice = group('rt-notice');
+    ui.contextNotice.setAttribute('role', 'status');
+    ui.contextNotice.hidden = true;
     ui.clipboard = group('rt-clip');
     ui.clipboard.setAttribute('aria-label', '剪贴板接力');
-    ui.flow = group('rt-flow', ui.messages, ui.tasks, ui.health);
+    ui.flow = group('rt-flow', ui.messages, ui.tasks, ui.health, ui.contextNotice);
     ui.flow.tabIndex = 0;
     ui.more = button('↓ 有新消息', () => bottom(true), 'btn sm primary rt-more');
     ui.more.hidden = true;
@@ -254,6 +257,7 @@
     ui.messages.replaceChildren();
     ui.tasks.replaceChildren();
     ui.health.replaceChildren();
+    ui.contextNotice.hidden = true;
     ui.clipboard.replaceChildren();
     ui.clipboard.hidden = true;
     ui.header.replaceChildren(el('small', '', '正在同步发言…'));
@@ -453,6 +457,9 @@
     const first = current.version === -1;
     const connectionChanged = data.leader_online !== current.online;
     current.more = data.messages.length === 100;
+    const notice = data.delivery_blocked ? '背景材料失效或已撤权，已停止投递。' : data.context_notice;
+    ui.contextNotice.hidden = !notice;
+    if (notice && ui.contextNotice.textContent !== notice) ui.contextNotice.textContent = notice;
     renderHealth(current, data.mcp_health);
     renderClipboard(current, data.clipboard_relay, changed ? data : current.m);
     if (!changed && !data.messages.length && !connectionChanged) return;

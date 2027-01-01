@@ -94,8 +94,7 @@ class DreamingTests(HubCase):
         with patch("memhub.steward.dream_executor", return_value=lambda _: good), \
                 patch("memhub.steward.is_idle", return_value=True):
             state = self.hub.steward_tick()["dreaming"]
-            self.assertEqual((state["covered"], state["pending"], state["failed"]), (1, 0, 3))
-            self.dream.retry_failed()
+            self.assertEqual((state["covered"], state["pending"], state["failed"]), (3, 0, 1))
             state = self.hub.steward_tick()["dreaming"]
         self.assertEqual((state["covered"], state["pending"], state["failed"]), (4, 0, 0))
         self.assertIsNone(state["current_error"])
@@ -300,7 +299,7 @@ class DreamingTests(HubCase):
         Dreaming(self.hub, lambda payload: reviewed(payload,
             decision=[dict(slot="gpu", text="不再执行", action="fade")])).backfill()
         self.assertFalse(self.dream.current(None))
-    def test_resume_after_executor_interruption(self):
+    def test_interrupted_chapter_waits_for_receipt_even_on_retry(self):
         self.sync(chat("long", turns=[dict(role="user", text=f"决定{i}", created_at=1700000000+i)
                                       for i in range(13)]))
         extract = self.dream.executor
@@ -313,6 +312,6 @@ class DreamingTests(HubCase):
         state = Dreaming(self.hub, unstable).backfill()
         self.assertEqual((state["failed"], state["last_failure"]["chapter"]), (1, 2))
         self.assertEqual(self.dream.current(None), [])
-        self.assertEqual(self.dream.retry_failed()["pending"], 1)
-        self.assertEqual(self.dream.backfill()["pending"], 0)
-        self.assertEqual([p["chapter"] for p in self.calls], [1, 2])
+        self.assertEqual(self.dream.retry_failed()["pending"], 0)
+        self.assertEqual(self.dream.backfill()["earliest_gap"]["stage"], "sent_unknown")
+        self.assertEqual([p["chapter"] for p in self.calls], [1])

@@ -28,8 +28,10 @@ _PRIVATE = re.compile(r"(?P<私钥>-----BEGIN (?:[A-Z0-9 -]+ )?PRIVATE KEY-----"
 _CREDENTIAL = r"(?i:Bearer|Basic)[ \t]+[a-zA-Z0-9._~+/\-=]+"
 _PHONE = (r"(?<![a-zA-Z0-9_])(?:\+?86[ .-]?)?(?:[(（]1[3-9]\d[)）]|1[3-9]\d)"
           r"[ .-]?\d{4}[ .-]?\d{4}(?![a-zA-Z0-9_])")
+# 单斜杠也用于接口和命令。只把带文件系统根目录特征的 POSIX 绝对路径当成本机路径。
+_POSIX_ROOT = r"(?:[a-zA-Z]|home|Users|root|tmp|var|etc|opt|usr|mnt|media|Volumes|srv|private|workspace|run|dev|proc|sys|bin|sbin|lib|boot)"
 _PATH = (r"(?:(?i:file):/{2,}|(?<![a-zA-Z0-9_])[a-zA-Z]:[\\/]+|\\{2,}|"
-         r"(?<![:/])//(?=\w)|(?<![a-zA-Z0-9_./])/(?=[\w.~+-]))")
+         rf"(?<![:/])//(?=\w)|(?<![a-zA-Z0-9_./])(?:~[\\/]|/(?={_POSIX_ROOT}/|\.)))")
 _COMPONENT = r"""[^\s"'`<>|，。；、,;{}\\/]+"""
 # 遇到下一项命令参数、结构化字段或需单独脱敏的值时结束路径。
 _PATH_BOUNDARY = rf"--\w|-[A-Za-z](?=[ \t=]|$)|[\w-]+=|{_PATH}|{_PHONE}"
@@ -40,7 +42,7 @@ _KEY = (r"(?i:(?:[a-z][a-z0-9]*[_-])*(?:api[_-]?key|secret|token|password|passwd
 _TASK_SECRET = re.compile(r"task:" + _KEY + r"-.+")
 _SECRET_VALUE = (r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|''' + _CREDENTIAL + "|" + _BARE_PATH
                  + r'''|[^\s,;，；"'<>]+)''')
-_SENSITIVE = re.compile(
+_SENSITIVE_LOCAL = re.compile(
     # 仅跳过比较式右侧的标识符。前一凭证的 Base64 填充也可能以 == 结尾。
     r"(?P<比较>[!=]=[ \t]*" + _KEY + r"[ \t]*:)"
     r"|(?P<密钥>(?<![\w-])--" + _KEY + r"[ \t]+(?![ \t]|--[\w-])" + _SECRET_VALUE +
@@ -53,11 +55,12 @@ _SENSITIVE = re.compile(
     r"|(?:sk-|AIza|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|glpat-)[a-zA-Z0-9_-]{8,}))"
     r"|(?P<邮箱>(?<![a-zA-Z0-9._%+-])[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})"
     r"|(?P<手机号>" + _PHONE + ")"
-    r"""|(?P<本机路径>["']""" + _PATH + r"""[^"'\r\n]*["']|""" + _BARE_PATH + ")"
 )
+_SENSITIVE = re.compile(_SENSITIVE_LOCAL.pattern +
+                        r"""|(?P<本机路径>["']""" + _PATH + r"""[^"'\r\n]*["']|""" + _BARE_PATH + ")")
 
 
-def redact_outbound_text(text, *, slot=False):
+def redact_outbound_text(text, *, slot=False, keep_paths=False):
     # handoff 的 task 在落库时已将赋值符规范化为连字符，仅在槽位中按此语义识别。
     if slot and _TASK_SECRET.fullmatch(text):
         return "[已脱敏:密钥]", {"密钥": 1}
@@ -69,7 +72,9 @@ def redact_outbound_text(text, *, slot=False):
         counts[match.lastgroup] += 1
         return f"[已脱敏:{match.lastgroup}]"
 
-    return _SENSITIVE.sub(replace, _PRIVATE.sub(replace, text)), dict(counts)
+    # 保留路径时不让整段路径吞掉其中或紧随其后的密钥。
+    pattern = _SENSITIVE_LOCAL if keep_paths else _SENSITIVE
+    return pattern.sub(replace, _PRIVATE.sub(replace, text)), dict(counts)
 
 
 def filter_outbound_rows(rows):
@@ -96,6 +101,7 @@ _LATEST = "v.created_at DESC, v.vid DESC"
 _CURRENT_CARD = f"m.mid=(SELECT m.mid {_CURRENT} WHERE {_ACTIVE} AND {_CARD} ORDER BY {_LATEST} LIMIT 1)"
 _EVIDENCE = "仅引用已有成果证据，严禁编造量化数字。"
 _TRACE = ("mid", "vuid", "created_at", "actor", "scope", "kind", "slot", "rev")
+SOURCE_LINE = re.compile(r"(?m)^mid=([0-9a-f]{32}) · vuid=([0-9a-f-]{36}) · created_at=")
 
 
 def _params(scope, reference_time):
@@ -175,7 +181,7 @@ def _changed():
 
 
 def _outbound(conn, allowed, params, where, *, heading="", order=_LATEST, limit=-1, max_chars=None,
-              group=None, group_by_scope=False, archived_scopes=()):
+              group=None, group_by_scope=False, archived_scopes=(), keep_paths=False):
     # 计数与正文使用同一读快照、同一筛选范围。私有条目仅作计数，不读取其正文。
     query = f"{_CURRENT} WHERE {_ACTIVE} AND {OUTBOUND_SQL} AND {allowed} AND ({where})"
     private = conn.execute(f"SELECT count(*) {query} AND m.visibility<>'shareable'", params).fetchone()[0]
@@ -196,8 +202,11 @@ def _outbound(conn, allowed, params, where, *, heading="", order=_LATEST, limit=
             row["scope_key"] = hashlib.sha256(row["scope"].encode()).hexdigest()
         for field in ("title", "body", "scope", "slot", "actor"):
             if row[field] is not None:
-                row[field], found = redact_outbound_text(row[field], slot=field == "slot")
+                row[field], found = redact_outbound_text(row[field], slot=field == "slot", keep_paths=keep_paths)
                 hits.update(found)
+        if keep_paths:
+            # 圆桌在会中重核追溯行。正文粘贴旧材料时，明确标为引用，不能覆盖真实来源。
+            row["body"] = SOURCE_LINE.sub(r"> \g<0>", row["body"])
         if row["scope"] == "global" and row["slot"] == "user_card" and len(row["body"]) > 300:
             row["body"] = _clip(row["body"], 300)
             truncated = True
@@ -241,7 +250,7 @@ def pet_topics(root, *, scope="global"):
     return [dict(title=_clip(item["title"], 96), summary=_clip(item["body"], 160)) for item in pack["items"]]
 
 
-def build_user_card(db, *, reference_time=None, include_habits=False):
+def build_user_card(db, *, reference_time=None, include_habits=False, _keep_paths=False):
     with _read_valid(db, reference_time) as (conn, allowed):
         if include_habits:
             # 仅供快捷复制。迁移向导和其他调用仍只读取当前个人说明书。
@@ -249,7 +258,8 @@ def build_user_card(db, *, reference_time=None, include_habits=False):
                              f"{_CURRENT_CARD} OR (m.scope=:scope AND m.kind='preference' AND NOT {_CARD} "
                              "AND coalesce(m.slot,'') NOT GLOB 'prompt.*')",
                              order=f"{_CARD} DESC, m.pinned DESC, {_LATEST}", max_chars=4096)
-        pack = _outbound(conn, allowed, _params("global", reference_time), _CURRENT_CARD, limit=1)
+        pack = _outbound(conn, allowed, _params("global", reference_time), _CURRENT_CARD, limit=1,
+                         keep_paths=_keep_paths)
     if pack["items"]:
         pack.update(pack["items"][0])
     return dict(pack, excluded_private=bool(pack["excluded_private_count"]))
@@ -310,7 +320,7 @@ def _section(row):
 
 def build_context_pack(db, *, scope=None, preset="coding", include_global=None, include_user_card=None,
                        playbooks=None, include_portfolio=False, max_chars=24000, reference_time=None,
-                       workspace_path=None, independent=None, _source_ids=None, _local_preview=False):
+                       workspace_path=None, independent=None, _source_ids=None, _local_preview=False, _keep_paths=False):
     if preset not in PRESETS:
         invalid("未知的场景预设")
     if type(max_chars) is not int or not 1 <= max_chars < 2**63:
@@ -366,7 +376,13 @@ def build_context_pack(db, *, scope=None, preset="coding", include_global=None, 
             where = f"({where}) AND {override}"
         visible = _VISIBLE if _local_preview else _NOT_ARCHIVED
         pack = _outbound(conn, allowed, params, f"{visible} AND ({where})", heading=heading[:max_chars],
-                         group=_section, order=order, max_chars=max_chars, archived_scopes=archived)
+                         group=_section, order=order, max_chars=max_chars, archived_scopes=archived,
+                         keep_paths=_keep_paths)
+        if _source_ids is not None and pack["truncated"]:
+            # 冻结后某条材料变长，不应把被挤出展示预算的其他条目误判成撤权。
+            pack["source_refs"] = list(map(tuple, conn.execute(f"""
+                SELECT m.mid,v.vuid {_CURRENT} WHERE {_ACTIVE} AND {OUTBOUND_SQL} AND {allowed}
+                AND {visible} AND ({where}) AND m.visibility='shareable'""", params)))
     return dict(pack, preset=preset, independent=independent)
 
 

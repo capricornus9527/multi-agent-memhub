@@ -383,7 +383,7 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
         self.assertTrue(self.api(path)["enabled"])
         self.api(path, {"action": "disable"})
         self.assertFalse(self.api(path, {"action": "auto"})["enabled"])
-        for body in (dict(action="enable"), dict(action="check"), dict(action="install", confirm=True),
+        for body in (dict(action="enable"), dict(action="install", confirm=True),
                      dict(action="check", confirm=True, url="https://example.invalid")):
             self.assertEqual(self.api(path, body, status=400)["code"], "INVALID_ARGUMENT")
         self.assertIsNone(run(self.paths)["last_attempt"])
@@ -432,7 +432,7 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
         self.assertIn("v1.2.3", result["title"])
         self.assertEqual(result["calls"], [dict(action="shown", version="v1.2.3")])
 
-    def test_settings_confirm_network_and_only_auto_check_once(self):
+    def test_settings_confirm_schedule_and_only_auto_check_once(self):
         from tests.test_wave6_cockpit import cockpit_script
 
         result = cockpit_script("""
@@ -453,8 +453,7 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
             };
             (async function () {
               await loadUpdates('status');
-              $('checkUpdates').onclick();
-              $('modalCancel').onclick();
+              await $('checkUpdates').onclick();
               $('toggleUpdates').onclick();
               result.before = result.calls.length;
               await $('modalForm').onsubmit({preventDefault() {}});
@@ -466,11 +465,11 @@ print(run(sys.argv[1], sys.argv[2], opener=opener)["status"])
               await $('toggleUpdates').onclick();
             })();
         """)
-        self.assertEqual(result["before"], 1)
+        self.assertEqual(result["before"], 2)
         self.assertTrue(result["opened"] and result["hidden"])
         self.assertIn("<b>纯文本</b>", result["text"])
         self.assertIn("复制 GitHub", result["text"])
-        self.assertEqual(result["calls"], ["status", dict(action="enable", confirm=True), dict(action="auto"),
+        self.assertEqual(result["calls"], ["status", dict(action="check"), dict(action="enable", confirm=True), dict(action="auto"),
                                            "status", dict(action="defer", version="v1.2.0", confirm=True),
                                            dict(action="disable")])
 

@@ -16,10 +16,10 @@ from ..db import Database, _setup, check_database, file_lock
 from ..models import (KINDS, REQUIRED_SLOT, HubError, compact, expiration, flag, invalid,
                       is_uuid4, line, now, validate_body, validate_tags, visibility_value, weight)
 from ..receipts import confirmed_mid, lookup, request_digest, reservation as reserved_request
-from ..service import Service
+from ..service import Service, retry_read
 from .adapters import validate_adapter_config, validate_workspace_path
 from .protocol import (WORK_WARNING, context_sources, build_gate_prompt, build_turn_prompt, parse_reply, reject_prompt,
-                       delivery_prompt, local_workspace, redact_discussion, resolve_web_attribution)
+                       delivery_prompt, local_cli, redact_discussion, resolve_web_attribution)
 
 ROUNDTABLE_SCHEMA_VERSION = 6
 
@@ -406,7 +406,7 @@ def _turn_prompt(db, m, t):
             AND round_no=? AND msg_type='speech' ORDER BY msg_id""", (m["meeting_id"], t["round_no"]))
         note = db.execute("""SELECT full_text FROM rt_message WHERE meeting_id=? AND msg_id=?
             AND msg_type='host_interject'""", (m["meeting_id"], m["last_interject_msg_id"])).fetchone()
-        return build_gate_prompt(meeting=m, messages=rows, last_interject=note[0] if note else None)
+        return build_gate_prompt(meeting=m, messages=rows, last_interject=note[0] if note else None, local=True)
     hidden = t["round_no"] == 1 or t["kind"] != "claude_review"
     visibility, params = _visibility(t["round_no"] if hidden else None)
     rows = db.execute(f"""SELECT round_no,seat_id,sender_name,summary,full_text,msg_type FROM rt_message
@@ -953,21 +953,27 @@ class RoundtableStore:
         with self.read() as db:
             return _meeting(db, meeting_id)
 
-    def _deliverable(self, meeting):
+    @retry_read
+    def _context_changed(self, meeting):
+        hub = Service(self.runtime, initialize=False)
+        with hub.db.read_strict() as db:
+            _, changed = context_sources(hub, db, meeting)
+            return changed
+
+    def _delivery_status(self, meeting):
         frozen = meeting["context_snapshot"]
         if not frozen:
-            return True
+            return {}
         try:
-            hub = Service(self.runtime, initialize=False)
-            with hub.db.read_strict() as db:
-                context_sources(hub, db, meeting)
-            return True
+            if self._context_changed(meeting):
+                return {"context_notice": "背景已更新，本场继续沿用快照。如需最新内容，可刷新背景后重新建会。"}
+            return {}
         except (HubError, OSError, sqlite3.Error):
-            return False
+            return {"delivery_blocked": True}
 
     def check_delivery(self, meeting):
         """旧提示还会引用先前讨论，不能从缓存里单独删除已撤回的条目。"""
-        _check(self._deliverable(meeting), "圆桌材料已变化或失去共享授权，请重新选材建会")
+        _check(not self._delivery_status(meeting).get("delivery_blocked"), "圆桌材料失效或失去共享授权，请重新选材建会")
 
     def touch_mcp_heartbeat(self, meeting_id, *, for_task_id=None, for_seat_id=None, claim=False):
         """长轮询续租。只读核验归属，不在等待循环内开始计时认领。"""
@@ -1030,11 +1036,11 @@ class RoundtableStore:
                 result.update(_state(m), active_tasks=tasks,
                               running_seat_ids=[t["seat_id"] for t in tasks if t["status"] == "running"])
         # 本机管理台仍可暂停、终止和接替收尾，不再提供失效的转发正文。
-        if not self._deliverable(m):
+        result.update(self._delivery_status(m))
+        if result.get("delivery_blocked"):
             for task in result.get("active_tasks", ()):
                 if "prompt_text" in task:
                     task["prompt_text"] = ""
-            result["delivery_blocked"] = True
         return result
 
     def read_detail(self, meeting_id, *, after_msg_id=0, limit=100, include_full=False, max_chars=24000,
@@ -1093,8 +1099,9 @@ class RoundtableStore:
                 messages.append(msg)
             result = dict(meeting=m, active_tasks=tasks, messages=messages, has_more=more,
                           next_after_msg_id=messages[-1]["msg_id"] if messages else after_msg_id, **extra)
+        result.update(self._delivery_status(m))
         if readonly or for_task_id is not None or for_seat_id is not None:
-            self.check_delivery(m)
+            _check(not result.get("delivery_blocked"), "圆桌材料失效或失去共享授权，请重新选材建会")
             result["messages"] = redact_discussion(messages)
             result["active_tasks"] = redact_discussion(tasks)
             # 席位不需要本机通道配置、导出位置、收尾计划和被忽略问题的原文。
@@ -1102,10 +1109,9 @@ class RoundtableStore:
                 "meeting_id", "title", "topic", "scope", "effort", "max_rounds", "current_round", "status",
                 "pause_reason", "state_version", "generation_epoch", "coordinator", "gate_seat",
                 "enable_round_gate", "created_at", "updated_at")})
-        elif not self._deliverable(m):
+        elif result.get("delivery_blocked"):
             # 仅授权主聊与本机管理台可查看原计划、核对已完成项并恢复收尾。
             m["context_snapshot"] = ""
-            result["delivery_blocked"] = True
         if not readonly and for_task_id is not None and t["kind"] == "mcp_turn":
             _write_heartbeat(self.directory, meeting_id, t)
         return result
@@ -1143,7 +1149,7 @@ class RoundtableStore:
             else:
                 seat = _participants(m)[t["seat_id"]]
             _save(db, m)
-            t["prompt_text"] = delivery_prompt(t["prompt_text"], local=bool(local_workspace(m, seat)))
+            t["prompt_text"] = delivery_prompt(t["prompt_text"], local=local_cli(seat))
             return dict(t, status="running", started_at=stamp, updated_at=stamp,
                         meeting=m, seat=seat)
 
@@ -1630,19 +1636,6 @@ def _reserve(store, db, meeting_id, pending, commit, *, closing=False):
             live.execute("INSERT OR REPLACE INTO request_log VALUES(?,'reserved',?,?)", (rid, marker, now()))
 
 
-def _approved_sources(db, plan):
-    """只认同一计划中已落库的续写回执。未执行的预留不能证明背景版本推进。"""
-    for item in plan:
-        if item["tool"] != "memory_supersede":
-            continue
-        args = item["args"]
-        key = args["request_id"].strip()
-        if not reserved_request(db, key):
-            saved = lookup(db, key, request_digest("supersede", args, args.get("workspace_path")))
-            if saved and saved.get("_effects"):
-                yield {(ref["mid"], ref["vuid"]) for ref in saved["_effects"]}
-
-
 @contextmanager
 def claim_memory(hub, rid, digest, force, token):
     """调用方持有请求锁。圆桌认领、主库提交、释放在途标记依次完成，最后才允许视图同步。"""
@@ -1680,7 +1673,8 @@ def claim_memory(hub, rid, digest, force, token):
         try:
             # 非空计划与无主预留均需在写入时替换预留回执，只有前者可能引用背景。
             with hub.db.write() as live:
-                yield live, context_sources(hub, live, m, _approved_sources(live, plan)) if issued else ()
+                sources, _ = context_sources(hub, live, m) if issued else ((), False)
+                yield live, sources
         finally:
             if issued:
                 with store._write() as db:

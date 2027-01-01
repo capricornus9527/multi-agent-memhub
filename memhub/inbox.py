@@ -59,16 +59,16 @@ def _protected(paths, cloud):
 
 
 def _check_restore(paths, desktop, path, cloud):
-    if (path.parent != desktop or desktop.drive.casefold() == "g:" or ":" in path.name
+    if (path.parent != desktop or ":" in path.name
             or any(desktop.is_relative_to(p) or path == p for p in _protected(paths, cloud))):
-        invalid("原位置必须在锁定桌面，且不能位于 G 盘或受保护目录")
+        invalid("原位置必须在锁定桌面，且不能位于 受保护目录")
 
 
 def _destination(paths, raw, cloud):
-    if not isinstance(raw, (str, Path)) or Path(raw).drive.casefold() == "g:":
-        invalid("请指定非 G 盘的本机目标目录")
+    if not isinstance(raw, (str, Path)):
+        invalid("请指定本机目标目录")
     directory = plain_directory(paths.external(raw))
-    if (directory.drive.casefold() == "g:" or ".git" in (p.casefold() for p in directory.parts)
+    if (".git" in (p.casefold() for p in directory.parts)
             or is_protected(paths, directory) or overlaps(directory, paths.install_root)
             or cloud and overlaps(directory, Path(cloud))):
         invalid("目标目录不能与程序、用户数据、云盘或 Git 目录重叠")

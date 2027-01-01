@@ -39,7 +39,7 @@ from .roundtable.engine import RoundtableEngine
 from .roundtable.store import RoundtableStore
 from .scope import (display_workspace_path, is_reserved_scope, normalize_workspace_path,
                     project_path_key, validate_project_path)
-from .service import _can_remove, _project_names, _removal_blockers, _require_project, project_actors
+from .service import _can_remove, _project_names, _removal_blockers, _require_project, project_actors, retry_read
 from .sync import parse_conflict_snapshot
 
 _ASSETS = Path(__file__).with_name("web_assets")
@@ -302,11 +302,12 @@ def _project_rows(hub, conn, local):
     return scopes
 
 
+@retry_read
 def _overview(server):
+    from .eligibility import Eligibility, checked_sources
     hub = server.hub
-    local = hub.local_state.project_snapshot()
-    with hub.db.read_strict() as conn:
-        from .eligibility import Eligibility
+    with hub.db.read_strict() as conn, checked_sources(hub, conn):
+        local = hub.local_state.project_snapshot()
         visible = Eligibility(hub, conn).visible
         source = f"FROM memory m JOIN current_version v USING(mid) WHERE {visible}"
         actors = [r[0] for r in conn.execute(f"SELECT DISTINCT actor {source} ORDER BY actor")]
@@ -337,18 +338,10 @@ def _read_ideas(hub, mid, args):
             invalid("original 须为 0 或 1")
         item = hub.idea_detail(mid, original=original == "1", **args)
         if item["visibility"] == "shareable" and item["vuid"] == item["current_vuid"]:
-            agent = external_agent.get_agent(hub, external_agent.WEB)
+            from .external_ideas import _category
             preview = external_agent.preview(hub, external_agent.WEB)
-            scope = "domain:ideas" if item["scope"].startswith("domain:") else item["scope"]
-            grant = agent["idea_grants"].get(mid, {})
-            allowed = preview["ideas"].get(scope, {}).get("read")
-            if (allowed and grant.get("vuid") == item["vuid"] and grant.get("scope") == item["scope"]
-                    and grant.get("meta") == item["meta_revision"]):
-                item["visible_to"] = "个人网页可回读此待验证版本"
-            else:
-                item["visible_to"] = "当前仅本机可读"
-                if allowed:
-                    item["grant_generation"] = agent["auth_generation"]
+            allowed = preview["ideas"].get(_category(item["scope"]), {}).get("read")
+            item["visible_to"] = "个人网页可回读此待验证版本" if allowed else "当前仅本机可读"
         return item
     if "tags" in args:
         args["tags"] = args["tags"].split(",")
@@ -403,6 +396,7 @@ def _memories(hub, args):
     return data
 
 
+@retry_read
 def _memory_page(hub, offset, *, scope, query, kinds, actor, status, limit,
                  include_expired, include_archived_scopes):
     """给管理台提供深页查询，沿用记忆库的排序、检索与可见范围。"""
@@ -1379,10 +1373,10 @@ def _backup_status(hub, args):
     return state
 
 
-def _confirmed(hub, body):
+def _confirmed(hub, body, *, required=True):
     if not hub._writable:
         raise HubError("FORBIDDEN", "当前服务为只读")
-    if body.get("confirm") is not True:
+    if (required or "confirm" in body) and body.get("confirm") is not True:
         invalid("请确认本机操作")
     return {key: value for key, value in body.items() if key not in ("action", "confirm")}
 
@@ -1398,7 +1392,7 @@ def _external_available_scopes(hub):
 
 
 def _external_overview(hub):
-    # 不把本机逐项许可、内部绑定信息随管理台概览下发给浏览器。
+    # 不把内部绑定信息随管理台概览下发给浏览器。
     fields = {"agent_id", "display_name", "provider_family", "transport", "enabled", "account_label",
               "capabilities", "allowed_scopes", "approval_mode", "scope_state", "policy_version",
               "auth_generation", "ideas", "project_policies"}
@@ -1424,9 +1418,6 @@ def _external_platform_write(server, body):
                     preview=overview["external_previews"][agent["agent_id"]], **overview)
     if action == "preview" and params.keys() == {"agent_id"}:
         return external_agent.preview(hub, **params)
-    if action == "grant_idea" and params.keys() == {"mid", "expected_vuid", "expected_meta", "expected_generation"}:
-        from .external_ideas import grant_readback
-        return grant_readback(hub, **params)
     if action == "prompt" and params.keys() == {"agent_id"}:
         return external_agent.build_access_prompt(hub, **params)
     if action == "check" and params.keys() <= {"agent_id"}:
@@ -1476,8 +1467,8 @@ def _external_steward_write(server, body):
 def _archive_write(hub, body):
     from .archive import _SURFACES
     archive = hub.archive
-    args = _confirmed(hub, body)
     action = body.get("action")
+    args = _confirmed(hub, body, required=action != "sync")
     if action == "sync" and not args:
         report = archive.refresh()
         return dict(report, status="synced" if report["status"] == "ok" else report["status"])
@@ -1843,7 +1834,7 @@ def _write(server, route, key, body):
         invalid("请核对接力开关或核验范围")
     if route == "relay_check":
         from .history import History
-        if (body.keys() != {"workspace_path", "source", "reader", "confirm"} or body["confirm"] is not True
+        if (body.keys() - {"confirm"} != {"workspace_path", "source", "reader"} or body.get("confirm", True) is not True
                 or not any(d["source"] == body["source"] and d["reader"] == body["reader"]
                            for d in _RELAY_DIRECTIONS)):
             invalid("请确认本次核对的项目与接力方向")
@@ -1873,20 +1864,32 @@ def _write(server, route, key, body):
             invalid("扫描仅接受 source_id 与 rebuild")
         return catalog.scan(**body)
     if route == "catalog_open":
-        if (body.keys() - {"id", "mode", "expected_source_id", "expected_version"} or "id" not in body
-                or any(body[k] is None for k in ("expected_source_id", "expected_version") if k in body)):
-            invalid("须指定资料 id，可选 mode、expected_source_id 和 expected_version")
+        if (body.keys() - {"id", "mode", "expected_source_id", "expected_version", "expected_path"} or "id" not in body
+                or any(body[k] is None for k in ("expected_source_id", "expected_version", "expected_path") if k in body)):
+            invalid("须指定资料 id，可选打开方式、来源、路径和旧版版本号")
         mode = body.get("mode", "file")
+        refresh = []
         target = Catalog(hub.runtime).resolve_open_target(body["id"], mode=mode,
-            expected_source_id=body.get("expected_source_id"), expected_version=body.get("expected_version"))
+            expected_source_id=body.get("expected_source_id"), expected_path=body.get("expected_path"),
+            on_stale=refresh.append)
         server.md_opener(target)
+        if refresh and hub._writable:
+            def update_index():
+                with suppress(Exception), server.activity():
+                    refresh[0]()
+
+            with suppress(RuntimeError, OSError):
+                threading.Thread(target=update_index, daemon=True, name="MemoBridge-catalog").start()
         return dict(id=body["id"], mode=mode, opened=True, path=str(target))
     if route == "ui_prefs":
         return _save_ui_prefs(hub.root, body)
     if route == "updates":
         action = body.get("action")
         fields = {"action"}
-        if action in ("enable", "mcp_enable", "check", "defer", "skip", "install", "install_local"):
+        if action == "check":
+            if body.get("confirm") is True:
+                fields.add("confirm")
+        elif action in ("enable", "mcp_enable", "defer", "skip", "install", "install_local"):
             if body.get("confirm") is not True:
                 invalid("请先确认版本检查操作")
             fields.add("confirm")
@@ -2676,9 +2679,10 @@ class _Handler(BaseHTTPRequestHandler):
         server = self.server
         origins = self.headers.get_all("Origin", [])
         writing = self.command in ("POST", "DELETE")
-        if self.headers.get_all("Host") != [f"127.0.0.1:{server.server_port}"]:
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or hosts[0] not in (f"127.0.0.1:{server.server_port}", f"localhost:{server.server_port}"):
             _forbidden()
-        if (writing or origins) and origins != [server.origin]:
+        if (writing or origins) and origins != ["http://" + hosts[0]]:
             _forbidden()
         path, _, query = self.path.partition("?")
         if not path.startswith("/") or "#" in self.path or self.headers.defects:
